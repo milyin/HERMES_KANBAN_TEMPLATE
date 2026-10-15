@@ -1,0 +1,13 @@
+# Component projects are independent checkouts, never submodules.
+/zenoh/
+/zenoh-c/
+/zenoh-pico/
+/zenoh-cpp/
+/zenoh-python/
+
+# Local build products and machine-specific editor/AI state.
+/build/
+/.cache/
+/.claude/scheduled_tasks.lock
+/.claude/settings.local.json
+.DS_Store
