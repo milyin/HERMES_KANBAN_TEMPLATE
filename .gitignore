@@ -11,3 +11,6 @@
 /.claude/scheduled_tasks.lock
 /.claude/settings.local.json
 .DS_Store
+
+# Agent run logs.
+/logs/
