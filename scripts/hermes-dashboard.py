@@ -12,6 +12,7 @@ import sys
 
 def main():
     port = 9119
+    workspace = Path(__file__).resolve().parents[1]
     cache = Path(os.environ["HERMES_HOME"]) / "cache"
     log = cache / "dashboard.log"
 
@@ -29,6 +30,8 @@ def main():
                 stdin=subprocess.DEVNULL,
                 stdout=output,
                 stderr=subprocess.STDOUT,
+                cwd=workspace,
+                env={**os.environ, "HERMES_DASHBOARD_FILES_ROOT": str(workspace)},
                 close_fds=True,
                 start_new_session=True,
             )

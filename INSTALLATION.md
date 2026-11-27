@@ -22,21 +22,16 @@ Add this line to the end of `~/.bashrc`, then open a new terminal. [direnv shell
 eval "$(direnv hook bash)"
 ```
 
-From the repository root, create `.envrc` with the following contents if the file is missing. Hermes stores its local settings, credentials, and Kanban board in the Git-ignored `.hermes-local/` directory.
+The repository's `.envrc` keeps Hermes settings, credentials, and the Kanban board in the Git-ignored `.hermes-local/` directory. If `.hermes-local/bin/` exists, its commands take precedence over global ones while you're in the workspace.
 
-```bash
-export HERMES_HOME="$PWD/.hermes-local"
-export HERMES_KANBAN_HOME="$HERMES_HOME"
-
-unset HERMES_KANBAN_DB HERMES_KANBAN_BOARD \
-      HERMES_KANBAN_WORKSPACES_ROOT HERMES_KANBAN_ATTACHMENTS_ROOT
-```
+The dashboard starts in the background on loopback and direnv prints the SSH tunnel command. Its Files tab is rooted at the repository. This is a browsing default, not a sandbox for agent commands.
 
 ## 3. Configure Hermes and start Kanban
 
 Run `direnv allow` from the repository root. Once the shell loads `.envrc`, run `hermes pm install` to prepare the local runtime and `hermes model` to select a model and authenticate with its provider. [Hermes quickstart](https://hermes-agent.nousresearch.com/docs/getting-started/quickstart)
 
 ```bash
+hermes config set terminal.cwd "$PWD"
 hermes kanban init
 hermes gateway run
 ```
