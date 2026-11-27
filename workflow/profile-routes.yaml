@@ -1,0 +1,5 @@
+[
+  {name: zenoh-reproducer, description: "Reproduce a Zenoh regression and obtain failing CI evidence."},
+  {name: zenoh-developer, description: "Implement a fix, update its PR, and obtain passing CI evidence."},
+  {name: zenoh-reviewer, description: "Independently verify a Zenoh fix and report a review verdict."}
+]

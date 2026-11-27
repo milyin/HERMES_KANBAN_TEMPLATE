@@ -1,0 +1,5 @@
+name: zenoh-reproducer
+version: 0.1.0
+description: Reproduces Zenoh bugs and obtains failing CI evidence.
+hermes_requires: '>=0.22.5'
+distribution_owned: [SOUL.md]

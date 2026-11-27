@@ -8,7 +8,7 @@ Run outside the repository so Hermes installs to its usual location.
 
 ```bash
 sudo apt update
-sudo apt install ca-certificates curl direnv git libatomic1
+sudo apt install ca-certificates curl direnv gh git libatomic1 python3
 curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --non-interactive
 ```
 
@@ -43,3 +43,23 @@ hermes kanban create "Verify Kanban worker" --assignee default \
   --body "Complete this card with a short confirmation. No file changes are needed."
 hermes kanban list
 ```
+
+## 4. Install or update the Zenoh issue workflow
+
+Install from the workspace root. The workflow installer uses Bash on Linux, macOS, and WSL. [Hermes profile distributions](https://hermes-agent.nousresearch.com/docs/user-guide/profile-distributions)
+
+```bash
+./workflow/zenoh.sh install
+```
+
+Run the same command after pulling changes. It refreshes the four `zenoh-*` profile definitions, their delegation settings, and the manager’s Advanced Delegation plugin in `.hermes-local/`. The installation preserves local model settings, credentials, sessions, and the Kanban board. Start new runs after updating so they load the new workflow.
+
+For issue work, place a Zenoh checkout at `zenoh/`, install Rust via `rustup` for the checkout’s toolchain, and authenticate `gh` with access to publish branches and PRs. Select a working model with `hermes -p <profile> model` for any workflow profile that needs one.
+
+With the gateway running, submit an issue by number. Submitting the same issue again reuses its existing unarchived card.
+
+```bash
+./workflow/zenoh.sh submit 1234
+```
+
+The manager records each handoff on the card. Use the dashboard to see requests for input, or subscribe the card to a gateway chat. After you merge the approved PR, unblock the card so the manager can verify the merge and finish it. [Kanban notifications](https://hermes-agent.nousresearch.com/docs/user-guide/features/kanban#gateway-notifications)

@@ -1,0 +1,5 @@
+name: zenoh-reviewer
+version: 0.1.0
+description: Independently checks the proposed Zenoh fix and CI evidence.
+hermes_requires: '>=0.22.5'
+distribution_owned: [SOUL.md]

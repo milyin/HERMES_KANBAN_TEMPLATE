@@ -1,0 +1,5 @@
+name: zenoh-developer
+version: 0.1.0
+description: Fixes reproduced Zenoh issues and prepares stacked PRs.
+hermes_requires: '>=0.22.5'
+distribution_owned: [SOUL.md]
