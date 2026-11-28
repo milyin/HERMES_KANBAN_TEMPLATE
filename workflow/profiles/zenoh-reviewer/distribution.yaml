@@ -1,5 +1,0 @@
-name: zenoh-reviewer
-version: 0.3.0
-description: Independently reviews Zenoh reproduction tests and fixes.
-hermes_requires: '>=0.22.5'
-distribution_owned: [SOUL.md]

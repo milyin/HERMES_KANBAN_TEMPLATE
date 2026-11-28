@@ -1,0 +1,40 @@
+# Hermes Kanban workflow specification
+
+The workflow uses the standard Hermes dispatcher and one card from development through review. It supports repository work, PRs, and tasks with other deliverables. The repository contains reusable configuration and launch scripts. Each card supplies its own project context.
+
+## Profiles
+
+| Hermes profile | Work performed |
+| --- | --- |
+| `dev-codex-astra-6-2` | Runs Codex with `gpt-6.2-astra`. |
+| `dev-codex-sol-6-2` | Runs Codex with `gpt-6.2-sol`. |
+| `dev-codex-sol-6-1` | Runs Codex with `gpt-6.1-sol`. |
+| `reviewer` | Reviews the deliverable in native Hermes with a fixed model configured on the profile. |
+
+All three developer profiles use native Hermes with the same inexpensive model, a minimal prompt, and one shared Codex launcher. The assigned profile selects the Codex model on both new and resumed turns.
+
+## Intake and workspace
+
+The operator creates a free-form card in the Kanban dashboard or CLI and assigns a developer. The developer reads the card and checks that it contains a clear task or issue link and enough context to act. Repository work needs an identifiable repository and branch. If the card asks to update a PR, the developer verifies the PR and its actual head repository and branch, including forks. If anything essential is missing, ambiguous, or conflicting, the developer blocks the card with a specific question before starting Codex. The operator can clarify the card and unblock it.
+
+Use the native Hermes worktree when the card has one. Otherwise, use the Hermes scratch directory and clone the repository there if needed. Hermes owns workspace cleanup. Store Codex session state outside the workspace and preserve deliverables as card attachments or durable links before completion.
+
+## Codex session and operator access
+
+The launcher starts a Codex app server on a private Unix socket for each developer run. It starts or resumes the card’s thread in the card’s workspace, then saves the thread ID as soon as it is available. The card shows a copyable `workflow attach <card-id>` command for live access and a resume command for the saved session when the worker has stopped.
+
+The attach command opens the same live thread so the operator can watch, steer, or continue the conversation. The launcher tracks when the operator attaches and exits. It keeps collecting events and delays the handoff until the operator has disconnected and all active turns have finished. It then closes the server before verifying the result. If the run is cancelled, the launcher interrupts the active turn and shuts down the server. A retry, a review round, or a developer reassignment can resume the saved thread.
+
+## Handoff and review
+
+The launcher returns the final evidence and relevant decisions from the operator’s conversation to the developer. The developer summarizes them in `kanban_request_review` with `reviewer="reviewer"`. For a PR, the launcher verifies the open PR and its final head commit and reports CI status for that revision. Pending CI is recorded in the handoff. For other tasks, the handoff identifies the deliverable and how to verify it. If the requested result is missing or intended changes exist only locally, the developer blocks with a concrete reason.
+
+The reviewer checks the final deliverable and evidence. A PR must be mergeable at the revision reviewed. For any Git workspace, the reviewer returns staged or unstaged changes, untracked files that Git does not ignore, and unpushed commits to the developer as concrete findings.
+
+- **Approved.** Call `kanban_complete`. A PR card is Done once it passes review.
+- **Fixable problem.** Call `kanban_request_changes` with specific findings. Hermes returns the card to the developer, which resumes the saved Codex thread.
+- **Unclear requirement or disputed decision.** Block the card with a specific question for the operator.
+
+## Installation and updates
+
+The installer creates or refreshes the four profiles and the shared launcher. It configures a common coordinator model for the developers and a fixed reviewer model. The operator configures Hermes and Codex authentication separately and supplies repository access when the task requires it.
