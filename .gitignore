@@ -5,3 +5,4 @@
 /.hermes-local/
 /.worktrees/
 /logs/
+/workflow/__pycache__/
