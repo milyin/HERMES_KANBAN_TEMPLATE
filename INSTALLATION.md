@@ -52,7 +52,7 @@ Install the Codex CLI, then run the workflow installer from the workspace root. 
 ./workflow/zenoh.sh install
 ```
 
-Run the same command after pulling changes. It refreshes `zenoh-reproducer`, `zenoh-developer`, and `zenoh-reviewer` and configures them to use `codex_app_server`. Existing Codex model selections, credentials, sessions, and cards are preserved. Finish any cards from the old manager workflow before updating the profiles.
+Run the same command after pulling changes. It refreshes `zenoh-reproducer`, `zenoh-developer`, and `zenoh-reviewer` and sets them to `gpt-6.2-sol` via `codex_app_server` on every install. Finish any cards from the old manager workflow before updating the profiles.
 
 Sign in to Codex for the workflow’s shared Codex home. If Hermes also needs an OpenAI Codex provider login, run `hermes auth add openai-codex` from the workspace. The two logins are separate. [Codex authentication](https://hermes-agent.nousresearch.com/docs/user-guide/features/codex-app-server-runtime#prerequisites)
 

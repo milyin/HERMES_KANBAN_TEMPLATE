@@ -10,7 +10,7 @@ unset HERMES_KANBAN_DB HERMES_KANBAN_BOARD HERMES_KANBAN_WORKSPACES_ROOT HERMES_
 
 install_stamp="$HERMES_HOME/.zenoh-workflow-installed"
 workflow_lock="$HERMES_HOME/.zenoh-workflow-lock"
-workflow_version=0.3.0
+workflow_version=0.3.1
 checkout="$workspace/zenoh"
 issue_base=https://github.com/eclipse-zenoh/zenoh/issues
 profiles=(zenoh-reproducer zenoh-developer zenoh-reviewer)
@@ -32,7 +32,7 @@ lock_workflow() {
 }
 
 install_workflow() {
-    local profile provider codex_bin
+    local profile codex_bin
     local codex_home="$HERMES_HOME/codex"
 
     if ! codex_bin=$(command -v codex); then
@@ -43,11 +43,8 @@ install_workflow() {
     rm -f -- "$install_stamp"
     for profile in "${profiles[@]}"; do
         hermes profile install "$workflow_dir/profiles/$profile" --force --yes
-        provider=$(hermes -p "$profile" config get model.provider --json 2>/dev/null || :)
-        if [[ $provider != '"openai-codex"' ]]; then
-            hermes -p "$profile" config set model.default gpt-5.4
-        fi
         hermes -p "$profile" config set model.provider openai-codex
+        hermes -p "$profile" config set model.default gpt-6.2-sol
         hermes -p "$profile" config set model.openai_runtime codex_app_server
         hermes -p "$profile" config set model.codex_bin "$codex_bin"
         hermes -p "$profile" config set CODEX_HOME "$codex_home"
