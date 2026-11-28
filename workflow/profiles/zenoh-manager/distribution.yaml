@@ -1,5 +1,0 @@
-name: zenoh-manager
-version: 0.1.0
-description: Coordinates the Zenoh issue workflow on one Kanban card.
-hermes_requires: '>=0.22.5'
-distribution_owned: [SOUL.md]
