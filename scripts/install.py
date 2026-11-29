@@ -1,0 +1,224 @@
+"""Configure this checkout as an isolated Hermes Kanban workspace."""
+
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from hermes_dashboard import (
+    DEFAULT_PORT, DashboardPortInUse, dashboard_access, dashboard_home, dashboard_running,
+    parse_port, ssh_defaults,
+)
+
+
+WORKSPACE = Path(__file__).resolve().parents[1]
+HERMES_HOME = WORKSPACE / ".hermes-local"
+SETTINGS_FILE = HERMES_HOME / "dashboard.env"
+MIN_CODEX = (0, 172, 0)
+
+
+def check_prerequisites():
+    env = os.environ.copy()
+    local_bin = HERMES_HOME / "bin"
+    if local_bin.is_dir():
+        env["PATH"] = os.pathsep.join((str(local_bin), os.environ.get("PATH", os.defpath)))
+    missing = [name for name in ("bash", "direnv", "flock", "git", "hermes", "codex", "python3")
+               if not shutil.which(name, path=env.get("PATH"))]
+    if sys.version_info < (3, 9):
+        missing.append("Python 3.9 or later")
+    if any(importlib.util.find_spec(module) is None for module in ("venv", "ensurepip")):
+        missing.append("Python venv with pip support (python3-venv on Debian/Ubuntu)")
+    if missing:
+        raise RuntimeError("Missing prerequisites: " + ", ".join(missing))
+
+    def probe(*command):
+        result = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        if result.returncode:
+            raise RuntimeError(f"{shlex.join(command)} failed:\n{result.stdout.strip()}")
+        return result.stdout
+
+    if not re.search(r"\bdotenv_if_exists\s*\(", probe("direnv", "stdlib")):
+        raise RuntimeError("Upgrade direnv to a version with dotenv_if_exists support.")
+    if "--isolated" not in probe("hermes", "dashboard", "--help"):
+        raise RuntimeError("Upgrade Hermes to a version with hermes dashboard --isolated support.")
+    probe("hermes", "pm", "install", "--help")
+    version = re.search(r"\bcodex-cli (\d+)\.(\d+)\.(\d+)", probe("codex", "--version"))
+    if not version or tuple(map(int, version.groups())) < MIN_CODEX:
+        raise RuntimeError("Codex CLI 0.172.0 or later is required.")
+    return env
+
+
+def read_settings():
+    if not SETTINGS_FILE.exists():
+        return {}
+    return json.loads(subprocess.check_output(
+        ["direnv", "dotenv", "json", str(SETTINGS_FILE)], text=True,
+    ))
+
+
+def profile_model(profile, env):
+    if not (HERMES_HOME / "profiles" / profile / "config.yaml").is_file():
+        return {}
+    result = subprocess.run(
+        ["hermes", "-p", profile, "config", "get", "model", "--json"],
+        env={**env, "HERMES_HOME": str(HERMES_HOME)}, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True,
+    )
+    if result.returncode:
+        return {}
+    try:
+        model = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return {}
+    return model if isinstance(model, dict) else {}
+
+
+def ask(label, default, validate=str):
+    while True:
+        value = input(f"{label} [{default}]: ").strip() or str(default)
+        try:
+            return validate(value)
+        except (ValueError, DashboardPortInUse) as error:
+            print(error, file=sys.stderr)
+
+
+def access_mode(value):
+    value = value.lower()
+    if value not in ("local", "ssh"):
+        raise ValueError("Enter local or ssh.")
+    return value
+
+
+def ssh_host(value):
+    if not re.fullmatch(r"[\w:.%\-]+", value, re.ASCII):
+        raise ValueError("Enter a hostname, SSH alias, or IP address.")
+    return value
+
+
+def ssh_user(value):
+    if not re.fullmatch(r"[\w.][\w.\-]*", value, re.ASCII):
+        raise ValueError("Enter the username used to sign in to the Hermes host.")
+    return value
+
+
+def select_dashboard(settings):
+    try:
+        previous_port = parse_port(settings.get("HERMES_DASHBOARD_PORT") or DEFAULT_PORT)
+    except ValueError:
+        previous_port = DEFAULT_PORT
+
+    def available_port(value):
+        port = parse_port(value)
+        dashboard_running(HERMES_HOME, port)
+        return port
+
+    inferred_mode = "ssh" if settings.get("HERMES_DASHBOARD_SSH_HOST") or os.environ.get("SSH_CONNECTION") else "local"
+    mode = ask("Dashboard access (local/ssh)", settings.get("HERMES_DASHBOARD_ACCESS") or inferred_mode,
+               access_mode)
+    port = ask("Dashboard port on the Hermes host", previous_port, available_port)
+    settings["HERMES_DASHBOARD_ACCESS"] = mode
+    settings["HERMES_DASHBOARD_PORT"] = str(port)
+    if mode == "ssh":
+        host, ssh_port, user = ssh_defaults()
+        settings["HERMES_DASHBOARD_SSH_HOST"] = ask(
+            "SSH hostname or IP (as seen by your client)", settings.get("HERMES_DASHBOARD_SSH_HOST") or host,
+            ssh_host,
+        )
+        settings["HERMES_DASHBOARD_SSH_USER"] = ask(
+            "SSH username", settings.get("HERMES_DASHBOARD_SSH_USER") or user, ssh_user,
+        )
+        settings["HERMES_DASHBOARD_SSH_PORT"] = str(ask(
+            "SSH server port", settings.get("HERMES_DASHBOARD_SSH_PORT") or ssh_port, parse_port,
+        ))
+        settings["HERMES_DASHBOARD_FORWARD_PORT"] = str(ask(
+            "Forwarded port on your client", settings.get("HERMES_DASHBOARD_FORWARD_PORT") or port, parse_port,
+        ))
+    return previous_port, port
+
+
+def save_settings(settings):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=HERMES_HOME, delete=False) as output:
+        temp = Path(output.name)
+        try:
+            for key, value in settings.items():
+                output.write(f"{key}={shlex.quote(value)}\n")
+            output.close()
+            temp.replace(SETTINGS_FILE)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def prepare_workspace(previous_port, port, provider, developer_model, reviewer_provider, reviewer_model):
+    env = {**os.environ, "HERMES_DASHBOARD_AUTOSTART": "0"}
+    HERMES_HOME.mkdir(mode=0o700, exist_ok=True)
+    subprocess.run(["direnv", "allow", "."], check=True)
+    subprocess.run(["direnv", "exec", ".", "hermes", "pm", "install"], env=env, check=True)
+    venv = HERMES_HOME / "workflow-venv"
+    python = venv / "bin" / "python"
+    subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
+    subprocess.run([str(python), "-m", "pip", "install", "-r", "workflow/requirements.txt"], check=True)
+    subprocess.run([
+        "direnv", "exec", ".", str(python), "workflow/kanban.py", "install",
+        "--provider", provider, "--developer-model", developer_model,
+        "--reviewer-provider", reviewer_provider, "--reviewer-model", reviewer_model,
+    ], env=env, check=True)
+    dashboard_running(HERMES_HOME, port)
+    if previous_port != port and dashboard_home(previous_port) == str(HERMES_HOME.resolve()):
+        subprocess.run(["direnv", "exec", ".", "hermes", "dashboard", "--stop"], env=env, check=True)
+
+
+def show_next_steps(settings, port, provider, reviewer_provider):
+    url, tunnel = dashboard_access(port, settings)
+    print(f"\nWorkspace prepared. Dashboard settings saved to {SETTINGS_FILE}")
+    print("\nRun these on the Hermes host to load the workspace and start the dashboard.")
+    print(f"  {shlex.join(['cd', str(WORKSPACE)])}")
+    print("  direnv exec . true")
+    print("\nCheck authentication before running a card. For any Hermes profile that is logged out,")
+    print("run the sign-in command it displays through direnv exec .")
+    for profile, selected_provider in (("developer", provider), ("reviewer", reviewer_provider)):
+        print("  " + shlex.join(["direnv", "exec", ".", "hermes", "-p", profile, "auth", "status", selected_provider]))
+    print('  direnv exec . env CODEX_HOME="$PWD/.hermes-local/codex" codex login status')
+    print("\nSign in to Codex if it is logged out.")
+    print('  direnv exec . env CODEX_HOME="$PWD/.hermes-local/codex" codex login')
+    print("\nIf the workspace gateway is stopped, start it and leave it running.")
+    print("  direnv exec . hermes gateway run")
+    if tunnel:
+        print(f"\nRun this on your client machine and leave the tunnel open.\n  {tunnel}")
+    print(f"\nOpen {url}")
+
+
+def main():
+    argparse.ArgumentParser(description=__doc__).parse_args()
+    try:
+        os.chdir(WORKSPACE)
+        env = check_prerequisites()
+        settings = read_settings()
+        previous_port, port = select_dashboard(settings)
+        developer = profile_model("developer", env)
+        reviewer = profile_model("reviewer", env)
+        provider = ask("Hermes provider for the developer", developer.get("provider") or "openai-codex")
+        developer_model = ask("Developer coordinator model", developer.get("default") or "gpt-6.1-terra")
+        reviewer_provider = ask("Hermes provider for the reviewer", reviewer.get("provider") or provider)
+        reviewer_model = ask("Reviewer model", reviewer.get("default") or "gpt-6.2-sol")
+        prepare_workspace(previous_port, port, provider, developer_model, reviewer_provider, reviewer_model)
+        save_settings(settings)
+        show_next_steps(settings, port, provider, reviewer_provider)
+    except (EOFError, KeyboardInterrupt):
+        print("\nInstallation cancelled.", file=sys.stderr)
+        return 1
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"Installation failed: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

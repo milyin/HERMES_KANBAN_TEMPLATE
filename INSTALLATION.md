@@ -1,61 +1,49 @@
 # Hermes Kanban setup
 
-These steps use Bash on Debian or Ubuntu, including WSL.
+Run the installer from the repository root. It checks prerequisites, asks how you will connect, and prepares the Hermes runtime and workflow profiles for this checkout.
 
-## 1. Install Hermes Agent and direnv
+```bash
+./install.sh
+```
 
-Run outside the repository so Hermes installs to its usual location. If Hermes is already installed and `hermes dashboard --help` lists `--isolated`, reuse that installation and skip the Hermes installer. Each checkout has its own Hermes home and shares the installed CLI.
+## 1. Prerequisites
+
+Install Bash, direnv, Git, `flock`, Python 3.9 or later with `venv` and `ensurepip`, and [Codex CLI](https://learn.chatgpt.com/docs/quickstart) 0.172.0 or later. Hermes must support `hermes pm install` and `hermes dashboard --isolated`. You can reuse an existing Hermes installation.
+
+Use APT to install the system packages on Debian or Ubuntu, including WSL.
 
 ```bash
 sudo apt update
 sudo apt install ca-certificates curl direnv git libatomic1 python3 python3-venv util-linux
+```
+
+If you need to install Hermes, run its installer outside this repository. [Hermes installation guide](https://hermes-agent.nousresearch.com/docs/getting-started/installation)
+
+```bash
 curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --non-interactive
 ```
 
-The installer provisions Python, Node.js, and Hermes dependencies. [Hermes installation guide](https://hermes-agent.nousresearch.com/docs/getting-started/installation)
+## 2. Choose workspace settings
 
-## 2. Enable the repository environment
+Choose **local** if the browser runs on the Hermes host, or **ssh** if the browser connects through a tunnel from another machine. The dashboard binds to loopback in both modes. The default port is `9120`. If another process owns the port you enter, the installer asks for another. In SSH mode, the installer also asks for the address and login used by your client, the SSH server port, and the forwarded port on your client. Choose a different client port if you already use that port for another tunnel.
 
-Add this line to the end of `~/.bashrc`, then open a new terminal. [direnv shell setup](https://direnv.net/docs/hook.html)
+Choose a Hermes provider and model for each of the developer and reviewer profiles. The installer prepares the runtime, creates the workflow virtual environment, installs both profiles, and authorizes the checkout's `.envrc` with direnv. Settings, credentials, and Kanban data live in the Git-ignored `.hermes-local/` directory. Commands in `.hermes-local/bin/` take precedence inside the workspace when that directory exists.
+
+The installer saves dashboard settings to `.hermes-local/dashboard.env`. Run the installer again to change them. If you select a different dashboard port, the installer stops this checkout's running dashboard so you can start it on the new port.
+
+## 3. Start the dashboard and sign in
+
+Follow the commands printed by the installer. `direnv exec . true` loads the workspace and starts its dashboard in the background. If you chose SSH access, run the printed tunnel command on your client and leave it running while you use the dashboard. The Files tab opens at the repository root. Dashboard startup errors are logged to `.hermes-local/cache/dashboard.log`.
+
+To load the workspace automatically in Bash, add the following line to `~/.bashrc`, reopen your terminal, and run commands from the checkout. [direnv shell setup](https://direnv.net/docs/hook.html)
 
 ```bash
 eval "$(direnv hook bash)"
 ```
 
-The repository's `.envrc` keeps Hermes settings, credentials, and the Kanban board in the Git-ignored `.hermes-local/` directory. If `.hermes-local/bin/` exists, its commands take precedence over global ones while you're in the workspace.
+Check authentication for both Hermes profiles and sign in to the checkout's Codex home before assigning your first card. The printed commands use `direnv exec .` so they also work without a shell hook. The installer installs Hermes’s bundled `sdlc-review` skill for the reviewer and disables automatic card decomposition.
 
-The dashboard defaults to port `9120`, so it can run alongside a dashboard on Hermes's default port `9119`. If `9120` is already in use, choose a free port and put it in `.hermes-local/dashboard.env`. For example, from the repository root:
-
-```bash
-mkdir -p -m 700 .hermes-local
-printf '%s\n' 'HERMES_DASHBOARD_PORT=9121' > .hermes-local/dashboard.env
-```
-
-If this checkout's dashboard is already running, run `hermes dashboard --stop` from the loaded workspace before changing its port, then run `direnv reload` after the change.
-
-## 3. Configure Hermes
-
-Run `direnv allow` from the repository root. Once the shell loads `.envrc`, run `hermes pm install` to prepare the runtime. Run `python3 scripts/hermes-dashboard.py` to retry the dashboard if it could not start before the runtime was ready. The launcher uses `hermes dashboard --isolated` so it serves this checkout even when another Hermes dashboard is running.
-
-On the Hermes host, open the URL printed by direnv, typically `http://127.0.0.1:9120`. From another machine, run the printed SSH tunnel command on that machine and open the same URL there. The dashboard binds only to loopback and its Files tab is rooted at the repository. Startup errors are logged to `.hermes-local/cache/dashboard.log`.
-
-Run `hermes model` if you still need to select a model or authenticate with its provider in this Hermes home. [Hermes quickstart](https://hermes-agent.nousresearch.com/docs/getting-started/quickstart)
-
-## 4. Install the developer and reviewer profiles
-
-Install Codex CLI 0.172 or later. Choose two models available from your Hermes provider, one for the developer coordinator and one for the reviewer. [Codex installation](https://learn.chatgpt.com/docs/quickstart)
-
-```bash
-python3 -m venv .hermes-local/workflow-venv
-.hermes-local/workflow-venv/bin/pip install -r workflow/requirements.txt
-.hermes-local/workflow-venv/bin/python workflow/kanban.py install \
-  --provider openai-codex --developer-model gpt-6.1-terra --reviewer-model gpt-6.2-sol
-CODEX_HOME="$PWD/.hermes-local/codex" codex login status
-```
-
-If Codex reports no login, run `CODEX_HOME="$PWD/.hermes-local/codex" codex login`. The shared Codex home uses separate credentials and permission settings. The installer installs Hermes’s bundled `sdlc-review` skill for the reviewer and disables automatic card decomposition. Use `--reviewer-provider` if the reviewer uses a different Hermes provider.
-
-Check Hermes provider authentication for both profiles before assigning a card. For the example provider, run `hermes -p developer auth status openai-codex` and `hermes -p reviewer auth status openai-codex`. Follow the sign-in command shown for any profile that reports it is logged out.
+## 4. Optional GitHub setup
 
 For local GitHub PR work, install `gh` with `sudo apt install gh`, sign in with `gh auth login`, and configure Git credentials with `gh auth setup-git`. The account needs access to the target GitHub repository and a writable head branch. Configure `.hermes-local/codex/config.toml` for the workspace, network destinations, and Git metadata writes that the jobs require. The usual `:workspace` profile protects `.git`, so publishing with shell Git needs an explicit write grant to the appropriate Git metadata. Linked worktrees may use metadata outside the checkout. [Codex permission profiles](https://learn.chatgpt.com/docs/permissions)
 
@@ -94,7 +82,7 @@ enabled = true
 
 ## 5. Run a card
 
-If the workspace gateway is stopped, run `hermes gateway run` from the repository root and leave it running. Use the dashboard or a second terminal for the board. Cards in Triage wait for you to decide what to do. [Hermes Kanban guide](https://hermes-agent.nousresearch.com/docs/user-guide/features/kanban)
+If the workspace gateway is stopped, run `direnv exec . hermes gateway run` from the repository root and leave it running. Use the dashboard or a second terminal for the board. The remaining examples assume the shell hook has loaded the workspace. With no shell hook, prefix the `hermes` commands below with `direnv exec .`. Cards in Triage wait for you to decide what to do. [Hermes Kanban guide](https://hermes-agent.nousresearch.com/docs/user-guide/features/kanban)
 
 Create a card in the dashboard or with `hermes kanban create` and assign it to `developer`. Give a clear goal and expected deliverable. Include the repository and branch for repository work and the PR URL when updating one. For longer tasks or operator sessions, set an appropriate card runtime limit.
 
