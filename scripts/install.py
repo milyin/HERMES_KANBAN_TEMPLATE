@@ -204,9 +204,8 @@ def prepare_workspace(previous_port, port, developer_model, reviewer_model, code
         "--codex-model", codex_model,
     ], env=env, check=True)
     if repo != current_repo:
-        workdir = [repo] if repo is not None else []
         subprocess.run([
-            *workspace_shell, "hermes", "kanban", "boards", "set-default-workdir", "default", *workdir,
+            *workspace_shell, "hermes", "kanban", "boards", "set-default-workdir", "default", repo or "",
         ], env=env, check=True)
     dashboard_running(HERMES_HOME, port)
     if previous_port != port and dashboard_home(previous_port) == str(HERMES_HOME.resolve()):
