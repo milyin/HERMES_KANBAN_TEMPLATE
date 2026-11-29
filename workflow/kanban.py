@@ -23,13 +23,9 @@ from repository import command, git_evidence, prepare_workspace, verified_pr
 
 
 SOURCE = Path(__file__).resolve().parent
-DEFAULT_CODEX_MODEL = "gpt-6.2-sol"
-LEGACY_MODELS = {
-    "dev-codex-astra-6-2": "gpt-6.2-astra",
-    "dev-codex-sol-6-2": DEFAULT_CODEX_MODEL,
-    "dev-codex-sol-6-1": "gpt-6.1-sol",
-}
+CODEX_MODEL_FILE = "default-codex-model"
 OPERATOR_COMMENT_AUTHORS = {"dashboard", "desktop", "default", "user", "operator"}
+DESCRIPTION_MODEL = re.compile(r"^model:[ \t]*(\S+)[ \t\r]*$", re.MULTILINE)
 CARD_PATTERN = re.compile(r"t_[0-9a-f]+")
 BOARD_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]*")
 NETWORK_DENIAL = re.compile(
@@ -95,6 +91,8 @@ def codex_env(workspace=None):
 
 
 def cmd_install(args):
+    if len(args.codex_model.split()) != 1:
+        raise WorkflowError("Enter a single Codex model ID")
     for executable in ("hermes", "codex", "git"):
         if not shutil.which(executable):
             raise WorkflowError(f"Install {executable} before installing the workflow")
@@ -105,6 +103,7 @@ def cmd_install(args):
     codex_config = home / "codex" / "config.toml"
     if not codex_config.exists():
         write_file(codex_config, 'default_permissions = ":workspace"\n')
+    write_file(destination / CODEX_MODEL_FILE, args.codex_model.strip() + "\n")
     for name in ("codex_session.py", "repository.py", "kanban.py"):
         write_file(destination / name, (SOURCE / name).read_text())
 
@@ -153,11 +152,8 @@ def read_card(args):
 
 
 def verify_run(args, card):
-    assignee = card["assignee"]
-    if card["status"] != "running" or (assignee != "developer" and assignee not in LEGACY_MODELS):
-        raise WorkflowError("The card must be running under a developer profile")
-    if args.model is not None and LEGACY_MODELS.get(assignee) != args.model:
-        raise WorkflowError("The requested model does not match the legacy developer profile")
+    if card["status"] != "running" or card["assignee"] != "developer":
+        raise WorkflowError("The card must be running under the developer profile")
     if not isinstance(card.get("current_run_id"), int) or not card.get("workspace_path"):
         raise WorkflowError("The dispatcher has not prepared this card's run")
     if getattr(args, "run_id", card["current_run_id"]) != card["current_run_id"]:
@@ -182,7 +178,6 @@ def cmd_prepare(args):
     run_id = card["current_run_id"]
     run_dir = files_for_run(directory, run_id)
     board = ("--board", args.board)
-    model_arg = (args.model,) if args.model is not None else ()
     description_path = run_dir / "description.md"
     edit = shlex.join(["env", f"HERMES_HOME={hermes_home()}", "hermes", "kanban", *board, "edit", args.card])
     read_description = f"kanban_description=$(cat -- {shlex.quote(str(description_path))})"
@@ -191,23 +186,23 @@ def cmd_prepare(args):
         "description_path": str(description_path),
         "description_command": f'{read_description} && test -n "$kanban_description" && {edit} --body="$kanban_description"',
         "operator_command": operator_session_command(args),
-        "run_command": cli("run", *model_arg, args.card, run_id, *board),
+        "run_command": cli("run", args.card, run_id, *board),
         "session_command": cli("session", args.card, run_id, *board),
         "result_path": str(run_dir / "result.json"),
     })
 
 
-def codex_model(assignee, comments):
-    if assignee in LEGACY_MODELS:
-        return LEGACY_MODELS[assignee]
+def codex_model(card, comments, default):
+    if selection := DESCRIPTION_MODEL.search(card.get("body") or ""):
+        return selection.group(1)
     for comment in reversed(comments):
         if comment["author"] not in OPERATOR_COMMENT_AUTHORS:
             continue
         body = comment["body"].strip()
         if not body.startswith("model:") or len(body.splitlines()) != 1:
             continue
-        return body.removeprefix("model:").strip() or DEFAULT_CODEX_MODEL
-    return DEFAULT_CODEX_MODEL
+        return body.removeprefix("model:").strip() or default
+    return default
 
 
 def read_intake(path):
@@ -389,7 +384,8 @@ def cmd_run(args):
         try:
             card, comments = read_card(args)
             verify_run(args, card)
-            model = codex_model(card["assignee"], comments)
+            default_model = (hermes_home() / "kanban-workflow" / CODEX_MODEL_FILE).read_text().strip()
+            model = codex_model(card, comments, default_model)
             kind = card["workspace_kind"]
             if kind not in ("scratch", "worktree"):
                 raise WorkflowError("Choose a Hermes scratch or worktree workspace for this card")
@@ -401,10 +397,10 @@ def cmd_run(args):
             try:
                 result = run_codex(directory, args.run_id, work, instruction, model, log_path, lease)
             except RpcError as exc:
-                if card["assignee"] != "developer" or model == DEFAULT_CODEX_MODEL or not exc.model_rejected:
+                if model == default_model or not exc.model_rejected:
                     raise
                 fallback_from = model
-                result = run_codex(directory, args.run_id, work, instruction, DEFAULT_CODEX_MODEL, log_path, lease)
+                result = run_codex(directory, args.run_id, work, instruction, default_model, log_path, lease)
         except (WorkflowError, OSError, ValueError, KeyError, WebSocketException) as exc:
             reason = str(exc)
             if NETWORK_DENIAL.search(reason):
@@ -416,7 +412,7 @@ def cmd_run(args):
                 (directory / "live.json").unlink(missing_ok=True)
 
         if fallback_from is not None:
-            result["model_fallback"] = {"requested": fallback_from, "used": DEFAULT_CODEX_MODEL}
+            result["model_fallback"] = {"requested": fallback_from, "used": default_model}
         save(run_dir / "result.json", result)
         emit(result)
 
@@ -517,14 +513,12 @@ def main():
     install.add_argument("--provider", required=True)
     install.add_argument("--developer-model", required=True)
     install.add_argument("--reviewer-model", required=True)
+    install.add_argument("--codex-model", required=True, help="default Codex model for developer jobs")
     install.add_argument("--reviewer-provider")
     install.set_defaults(handler=cmd_install)
     for name, handler in (("prepare", cmd_prepare), ("run", cmd_run), ("session", cmd_session),
                           ("connect", cmd_connect), ("inspect", cmd_inspect)):
-        aliases = ["attach", "resume"] if name == "connect" else []
-        sub = subcommands.add_parser(name, aliases=aliases)
-        if name in ("prepare", "run"):
-            sub.add_argument("model", nargs="?", help=argparse.SUPPRESS)
+        sub = subcommands.add_parser(name)
         sub.add_argument("card")
         if name in ("run", "session"):
             sub.add_argument("run_id", type=int)

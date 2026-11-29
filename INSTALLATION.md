@@ -1,48 +1,76 @@
 # Hermes Kanban setup
 
-These steps use Bash on Debian or Ubuntu, including WSL.
+Run the installer in a Bash terminal from the project directory. It checks prerequisites, asks how you will connect, and prepares the Hermes runtime and workflow profiles.
 
-## 1. Install Hermes Agent and direnv
+```bash
+./install.sh
+```
 
-Run outside the repository so Hermes installs to its usual location.
+## 1. Prerequisites
+
+Install Bash, Git, `flock`, Python 3.9 or later with `venv` and `ensurepip`, and [Codex CLI](https://learn.chatgpt.com/docs/quickstart) 0.172.0 or later. Hermes must support `hermes pm install` and `hermes dashboard --isolated`. You can reuse an existing Hermes installation. Direnv is optional for automatic loading.
+
+Use APT to install the system packages on Debian or Ubuntu, including WSL.
 
 ```bash
 sudo apt update
-sudo apt install ca-certificates curl direnv git libatomic1 python3 python3-venv util-linux
+sudo apt install ca-certificates curl git libatomic1 python3 python3-venv util-linux
+```
+
+If you need to install Hermes, run its installer outside this repository. [Hermes installation guide](https://hermes-agent.nousresearch.com/docs/getting-started/installation)
+
+```bash
 curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --non-interactive
 ```
 
-The installer provisions Python, Node.js, and Hermes dependencies. [Hermes installation guide](https://hermes-agent.nousresearch.com/docs/getting-started/installation)
+## 2. Choose workspace settings
 
-## 2. Enable the repository environment
+Choose **local** if the browser runs on the Hermes host, or **ssh** if the browser connects through a tunnel from another machine. The dashboard binds to loopback in both modes. The installer suggests Hermes's default port `9119` for a fresh setup and the saved port for an existing checkout. If another process owns the selected port, the installer asks for a free one, such as `9120`. In SSH mode, the installer also asks for the address and login used by your client, the SSH server port, and the forwarded port on your client. Choose a different client port if you already use that port for another tunnel.
 
-Add this line to the end of `~/.bashrc`, then open a new terminal. [direnv shell setup](https://direnv.net/docs/hook.html)
+Both Hermes agents use the `openai-codex` provider. Choose a Hermes model for each agent. The card coordinator (`developer`) reads assigned cards and uses Codex to do the work. The `reviewer` checks the result and approves it or asks for changes.
+
+Choose a default Codex model for developer jobs. To override it for one job, put a line such as `model: gpt-6.2-astra` in the card description.
+
+The installer prepares the runtime, creates the workflow virtual environment, and installs both profiles. Settings, credentials, and Kanban data live in the Git-ignored `.hermes-local/` directory. Commands in `.hermes-local/bin/` take precedence inside the workspace when that directory exists.
+
+The installer saves dashboard settings to `.hermes-local/dashboard.env`. Run the installer again to change them. If you select a different dashboard port, the installer stops this checkout's running dashboard so you can start it on the new port.
+
+## 3. Start the dashboard and sign in
+
+To open a project shell manually, run this from the project directory.
+
+```bash
+./env.sh
+```
+
+Your prompt shows `(hermes)` while the project settings are active. Type `exit` to return to your previous shell and environment.
+
+For automatic activation, install direnv. On Debian or Ubuntu, you can install it with `sudo apt install direnv`. [direnv shell setup](https://direnv.net/docs/hook.html)
+
+For Bash, add these lines after your prompt setup in `~/.bashrc`.
 
 ```bash
 eval "$(direnv hook bash)"
+PS1='${HERMES_KANBAN_PROMPT-}'"$PS1"
 ```
 
-The repository's `.envrc` keeps Hermes settings, credentials, and the Kanban board in the Git-ignored `.hermes-local/` directory. If `.hermes-local/bin/` exists, its commands take precedence over global ones while you're in the workspace.
+For Zsh, add these lines after your prompt setup in `~/.zshrc`.
 
-The dashboard starts in the background on loopback and direnv prints the SSH tunnel command. Its Files tab is rooted at the repository.
-
-## 3. Configure Hermes
-
-Run `direnv allow` from the repository root. Once the shell loads `.envrc`, run `hermes pm install` to prepare the local runtime. Run `hermes model` if you still need to select a model or authenticate with its provider. [Hermes quickstart](https://hermes-agent.nousresearch.com/docs/getting-started/quickstart)
-
-## 4. Install the developer and reviewer profiles
-
-Install Codex CLI 0.172 or later. Choose two models available from your Hermes provider, one for the developer coordinator and one for the reviewer. [Codex installation](https://learn.chatgpt.com/docs/quickstart)
-
-```bash
-python3 -m venv .hermes-local/workflow-venv
-.hermes-local/workflow-venv/bin/pip install -r workflow/requirements.txt
-.hermes-local/workflow-venv/bin/python workflow/kanban.py install \
-  --provider openai-codex --developer-model gpt-6.1-terra --reviewer-model gpt-6.2-sol
-CODEX_HOME="$PWD/.hermes-local/codex" codex login status
+```zsh
+eval "$(direnv hook zsh)"
+setopt PROMPT_SUBST
+PS1='${HERMES_KANBAN_PROMPT-}'"$PS1"
 ```
 
-If Codex reports no login, run `CODEX_HOME="$PWD/.hermes-local/codex" codex login`. The shared Codex home uses separate credentials and permission settings. The installer installs Hermes’s bundled `sdlc-review` skill for the reviewer and disables automatic card decomposition. Use `--reviewer-provider` if the reviewer uses a different Hermes provider.
+Open a new terminal, enter the project directory, and run `direnv allow` to approve the project's `.envrc`. Direnv loads the settings on entry, your prompt shows `(hermes)`, and leaving the directory restores the previous environment and prompt.
+
+Both methods direct plain `hermes` and `codex` commands to the project's settings and credentials. When the environment loads, it starts the dashboard in the background and prints the browser URL. If you chose SSH access, it also prints the tunnel command to run on the machine with your browser. Leave the tunnel running while using the dashboard. The Files tab opens at the repository root. Dashboard startup errors are logged to `.hermes-local/cache/dashboard.log`.
+
+Run the authentication commands printed by the installer from the project shell. The developer and reviewer share the workspace's default Hermes login. If Hermes is logged out, sign in once with `hermes -p default auth add openai-codex --type oauth`. The Codex CLI that does the work on cards has its own session. Run `codex login` if its status reports that it is logged out. [Hermes profile authentication](https://hermes-agent.nousresearch.com/docs/user-guide/profiles)
+
+The installer installs Hermes’s bundled `sdlc-review` skill for the reviewer and disables automatic card decomposition.
+
+## 4. Optional GitHub setup
 
 For local GitHub PR work, install `gh` with `sudo apt install gh`, sign in with `gh auth login`, and configure Git credentials with `gh auth setup-git`. The account needs access to the target GitHub repository and a writable head branch. Configure `.hermes-local/codex/config.toml` for the workspace, network destinations, and Git metadata writes that the jobs require. The usual `:workspace` profile protects `.git`, so publishing with shell Git needs an explicit write grant to the appropriate Git metadata. Linked worktrees may use metadata outside the checkout. [Codex permission profiles](https://learn.chatgpt.com/docs/permissions)
 
@@ -85,7 +113,7 @@ If the workspace gateway is stopped, run `hermes gateway run` from the repositor
 
 Create a card in the dashboard or with `hermes kanban create` and assign it to `developer`. Give a clear goal and expected deliverable. Include the repository and branch for repository work and the PR URL when updating one. For longer tasks or operator sessions, set an appropriate card runtime limit.
 
-To select a Codex model, post a standalone comment such as `model: gpt-6.2-astra` in the dashboard before assigning or unblocking the card. The launcher passes the latest selection to Codex on the next developer run. With no selection or an empty `model:` comment, it uses `gpt-6.2-sol`. If Codex rejects the requested model, the launcher tries `gpt-6.2-sol` once. The card's built-in **Model** field controls Hermes.
+Add a standalone line such as `model: gpt-6.2-astra` to the card description to select the Codex model for the next developer run. This line takes precedence over operator comments. With no description override, the latest standalone `model:` operator comment selects the model. An empty `model:` comment clears the comment override. If there is no override, or if Codex rejects it, the launcher uses the default chosen during installation. The card's built-in **Model** field controls Hermes.
 
 ```bash
 hermes kanban comment CARD_ID 'model: gpt-6.2-astra' --author operator
