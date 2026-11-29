@@ -56,7 +56,7 @@ If Codex reports no login, run `CODEX_HOME="$PWD/.hermes-local/codex" codex logi
 
 For local PR work, sign in with `gh auth login` and configure Git credentials with `gh auth setup-git`. The account needs access to the target GitHub repository and a writable head branch. Configure `.hermes-local/codex/config.toml` for the workspace, network destinations, and Git metadata writes that the jobs require. The usual `:workspace` profile protects `.git`, so publishing with shell Git needs an explicit write grant to the appropriate Git metadata. Linked worktrees may use metadata outside the checkout. [Codex permission profiles](https://learn.chatgpt.com/docs/permissions)
 
-For scratch clones using GitHub over HTTPS, this example covers GitHub source and releases, common Actions downloads, and Rust dependencies and toolchains. Merge the settings into the existing `.hermes-local/codex/config.toml`. Add the exact hosts requested on blocked cards when the task needs them. Actions can redirect to a different storage hostname. [GitHub runner endpoints](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#communication-requirements-for-github-hosted-runners) · [Cargo registry](https://doc.rust-lang.org/cargo/reference/registry-index.html) · [Rustup downloads](https://rust-lang.github.io/rustup/environment-variables.html)
+For scratch clones using GitHub over HTTPS, this example covers GitHub source and releases, common Actions downloads, and Rust dependencies and toolchains. Merge the settings into the existing `.hermes-local/codex/config.toml`. The scoped glob covers the changing Azure Blob hostnames used by Actions. Add exact hostnames for other destinations requested on blocked cards when the task needs them. [GitHub runner endpoints](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#communication-requirements-for-github-hosted-runners) · [Cargo registry](https://doc.rust-lang.org/cargo/reference/registry-index.html) · [Rustup downloads](https://rust-lang.github.io/rustup/environment-variables.html)
 
 ```toml
 default_permissions = "kanban-github"
@@ -82,7 +82,7 @@ enabled = true
 "github-releases.githubusercontent.com" = "allow"
 "release-assets.githubusercontent.com" = "allow"
 "results-receiver.actions.githubusercontent.com" = "allow"
-"productionresultssa19.blob.core.windows.net" = "allow"
+"productionresultssa*.blob.core.windows.net" = "allow"
 "crates.io" = "allow"
 "index.crates.io" = "allow"
 "static.crates.io" = "allow"
