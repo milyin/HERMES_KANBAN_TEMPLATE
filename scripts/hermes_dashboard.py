@@ -1,11 +1,13 @@
 """Start the workspace's loopback-only dashboard and show how to connect."""
 
+import argparse
 import errno
 import getpass
 import http.client
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import socket
@@ -20,6 +22,31 @@ LOCK_BUSY = 75
 
 class DashboardPortInUse(RuntimeError):
     pass
+
+
+def read_dashboard_settings(path):
+    try:
+        contents = path.read_text()
+    except FileNotFoundError:
+        return {}
+
+    settings = {}
+    for number, line in enumerate(contents.splitlines(), start=1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, separator, value = line.partition("=")
+        name = name.rstrip()
+        if not separator or not re.fullmatch(r"HERMES_DASHBOARD_[A-Z0-9_]+", name):
+            raise ValueError(f"{path}:{number}: expected a HERMES_DASHBOARD_* setting")
+        try:
+            values = shlex.split(value, comments=True)
+        except ValueError as error:
+            raise ValueError(f"{path}:{number}: {error}") from error
+        if len(values) > 1:
+            raise ValueError(f"{path}:{number}: quote values that contain spaces")
+        settings[name] = values[0] if values else ""
+    return settings
 
 
 def parse_port(value):
@@ -111,6 +138,19 @@ def dashboard_access(port, settings):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--export-settings", type=Path, help="print dashboard settings as Bash exports")
+    args = parser.parse_args()
+    if args.export_settings is not None:
+        try:
+            settings = read_dashboard_settings(args.export_settings)
+        except (OSError, ValueError) as error:
+            print(error, file=sys.stderr)
+            return 1
+        for name, value in settings.items():
+            print(f"export {name}={shlex.quote(value)}")
+        return 0
+
     try:
         port = parse_port(os.environ.get("HERMES_DASHBOARD_PORT") or DEFAULT_PORT)
     except ValueError:

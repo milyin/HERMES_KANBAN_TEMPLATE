@@ -14,7 +14,7 @@ import tempfile
 
 from hermes_dashboard import (
     DEFAULT_PORT, DashboardPortInUse, dashboard_access, dashboard_home, dashboard_running,
-    parse_port, ssh_defaults,
+    parse_port, read_dashboard_settings, ssh_defaults,
 )
 
 
@@ -31,7 +31,7 @@ def check_prerequisites():
     local_bin = HERMES_HOME / "bin"
     if local_bin.is_dir():
         env["PATH"] = os.pathsep.join((str(local_bin), os.environ.get("PATH", os.defpath)))
-    missing = [name for name in ("bash", "direnv", "flock", "git", "hermes", "codex", "python3")
+    missing = [name for name in ("bash", "flock", "git", "hermes", "codex", "python3")
                if not shutil.which(name, path=env.get("PATH"))]
     if sys.version_info < (3, 9):
         missing.append("Python 3.9 or later")
@@ -47,8 +47,6 @@ def check_prerequisites():
             raise RuntimeError(f"{shlex.join(command)} failed:\n{result.stdout.strip()}")
         return result.stdout
 
-    if not re.search(r"\bsource_env\s*\(", probe("direnv", "stdlib")):
-        raise RuntimeError("Upgrade direnv to a version with source_env support.")
     if "--isolated" not in probe("hermes", "dashboard", "--help"):
         raise RuntimeError("Upgrade Hermes to a version with hermes dashboard --isolated support.")
     probe("hermes", "pm", "install", "--help")
@@ -61,14 +59,6 @@ def check_prerequisites():
 def direnv_active(env):
     envrc = env.get("DIRENV_FILE")
     return bool(envrc and env.get("DIRENV_DIFF") and Path(envrc).resolve() == WORKSPACE / ".envrc")
-
-
-def read_settings():
-    if not SETTINGS_FILE.exists():
-        return {}
-    return json.loads(subprocess.check_output(
-        ["direnv", "dotenv", "json", str(SETTINGS_FILE)], text=True,
-    ))
 
 
 def profile_model(profile, env):
@@ -173,33 +163,37 @@ def save_settings(settings):
 
 def prepare_workspace(previous_port, port, developer_model, reviewer_model, codex_model):
     env = {**os.environ, "HERMES_DASHBOARD_AUTOSTART": "0"}
+    workspace_shell = ["bash", "-c", 'source ./env.sh && exec "$@"', "hermes-setup"]
     HERMES_HOME.mkdir(mode=0o700, exist_ok=True)
-    subprocess.run(["direnv", "allow", "."], check=True)
-    subprocess.run(["direnv", "exec", ".", "hermes", "pm", "install"], env=env, check=True)
+    subprocess.run([*workspace_shell, "hermes", "pm", "install"], env=env, check=True)
     venv = HERMES_HOME / "workflow-venv"
     python = venv / "bin" / "python"
     subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
     subprocess.run([str(python), "-m", "pip", "install", "-r", "workflow/requirements.txt"], check=True)
     subprocess.run([
-        "direnv", "exec", ".", str(python), "workflow/kanban.py", "install",
+        *workspace_shell, str(python), "workflow/kanban.py", "install",
         "--provider", HERMES_PROVIDER, "--developer-model", developer_model, "--reviewer-model", reviewer_model,
         "--codex-model", codex_model,
     ], env=env, check=True)
     dashboard_running(HERMES_HOME, port)
     if previous_port != port and dashboard_home(previous_port) == str(HERMES_HOME.resolve()):
-        subprocess.run(["direnv", "exec", ".", "hermes", "dashboard", "--stop"], env=env, check=True)
+        subprocess.run([*workspace_shell, "hermes", "dashboard", "--stop"], env=env, check=True)
 
 
 def show_next_steps(settings, port, automatic_env):
     url, tunnel = dashboard_access(port, settings)
     print(f"\nWorkspace prepared. Dashboard settings saved to {SETTINGS_FILE}")
-    if automatic_env:
-        print("\nDirenv loads the project settings and starts the dashboard when the shell prompt returns.")
-    else:
+    if not automatic_env:
         print("\nLoad the project settings and start the dashboard in your Bash terminal.")
         print(f"  {shlex.join(['cd', str(WORKSPACE)])}")
         print("  source ./env.sh")
         print("Run this in each Bash terminal you use for the project.")
+        print("\nFor automatic loading, install direnv and add this line to ~/.bashrc once.")
+        print('  eval "$(direnv hook bash)"')
+        print("Open a new Bash terminal and enter the project directory.")
+    print("\nFor automatic loading, approve this project's .envrc from the project directory.")
+    print("  direnv allow")
+    print("Direnv then loads the settings and starts the dashboard when you enter the directory.")
     print("\nCheck authentication before running a card. If a Hermes profile is logged out,")
     print("run the sign-in command it displays.")
     for profile in ("developer", "reviewer"):
@@ -219,7 +213,7 @@ def main():
     try:
         os.chdir(WORKSPACE)
         env = check_prerequisites()
-        settings = read_settings()
+        settings = read_dashboard_settings(SETTINGS_FILE)
         previous_port, port = select_dashboard(settings)
         developer_default = profile_model("developer", env) or "gpt-6.1-terra"
         reviewer_default = profile_model("reviewer", env) or "gpt-6.2-sol"

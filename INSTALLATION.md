@@ -8,13 +8,13 @@ Run the installer in a Bash terminal from the project directory. It checks prere
 
 ## 1. Prerequisites
 
-Install Bash, direnv, Git, `flock`, Python 3.9 or later with `venv` and `ensurepip`, and [Codex CLI](https://learn.chatgpt.com/docs/quickstart) 0.172.0 or later. Hermes must support `hermes pm install` and `hermes dashboard --isolated`. You can reuse an existing Hermes installation.
+Install Bash, Git, `flock`, Python 3.9 or later with `venv` and `ensurepip`, and [Codex CLI](https://learn.chatgpt.com/docs/quickstart) 0.172.0 or later. Hermes must support `hermes pm install` and `hermes dashboard --isolated`. You can reuse an existing Hermes installation. Direnv is optional for automatic loading.
 
 Use APT to install the system packages on Debian or Ubuntu, including WSL.
 
 ```bash
 sudo apt update
-sudo apt install ca-certificates curl direnv git libatomic1 python3 python3-venv util-linux
+sudo apt install ca-certificates curl git libatomic1 python3 python3-venv util-linux
 ```
 
 If you need to install Hermes, run its installer outside this repository. [Hermes installation guide](https://hermes-agent.nousresearch.com/docs/getting-started/installation)
@@ -31,7 +31,7 @@ Both Hermes agents use the `openai-codex` provider. Choose a Hermes model for ea
 
 Choose a default Codex model for developer jobs. To override it for one job, put a line such as `model: gpt-6.2-astra` in the card description.
 
-The installer prepares the runtime, creates the workflow virtual environment, installs both profiles, and authorizes the checkout's `.envrc` with direnv. Settings, credentials, and Kanban data live in the Git-ignored `.hermes-local/` directory. Commands in `.hermes-local/bin/` take precedence inside the workspace when that directory exists.
+The installer prepares the runtime, creates the workflow virtual environment, and installs both profiles. Settings, credentials, and Kanban data live in the Git-ignored `.hermes-local/` directory. Commands in `.hermes-local/bin/` take precedence inside the workspace when that directory exists.
 
 The installer saves dashboard settings to `.hermes-local/dashboard.env`. Run the installer again to change them. If you select a different dashboard port, the installer stops this checkout's running dashboard so you can start it on the new port.
 
@@ -45,11 +45,13 @@ source ./env.sh
 
 Manual activation applies to the entire terminal session. Use a dedicated terminal for this project.
 
-For automatic activation, add this line to `~/.bashrc` once. Open a new Bash terminal and enter the project directory. Direnv loads the settings on entry and restores your previous environment when you leave. [direnv shell setup](https://direnv.net/docs/hook.html)
+For automatic activation, install direnv and add this line to `~/.bashrc` once. On Debian or Ubuntu, you can install it with `sudo apt install direnv`. [direnv shell setup](https://direnv.net/docs/hook.html)
 
 ```bash
 eval "$(direnv hook bash)"
 ```
+
+Open a new Bash terminal, enter the project directory, and run `direnv allow` to approve the project's `.envrc`. Direnv loads the settings on entry and restores your previous environment when you leave.
 
 Both methods direct plain `hermes` and `codex` commands to the project's settings and credentials and start the dashboard in the background. If you chose SSH access, run the printed tunnel command on your client and leave it running while using the dashboard. The Files tab opens at the repository root. Dashboard startup errors are logged to `.hermes-local/cache/dashboard.log`.
 

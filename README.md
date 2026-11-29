@@ -8,4 +8,4 @@ Run the interactive installer from the project directory.
 ./install.sh
 ```
 
-Load the project settings with `source ./env.sh` in your Bash terminal, or enable direnv's Bash hook to load them automatically. See the [installation guide](INSTALLATION.md) for prerequisites and startup instructions. The [workflow specification](doc/WORKFLOW.md) describes how cards, Codex sessions, and review work together.
+Load the project settings with `source ./env.sh` in your Bash terminal. For automatic loading, enable direnv's Bash hook and run `direnv allow` in the project directory. See the [installation guide](INSTALLATION.md) for prerequisites and startup instructions. The [workflow specification](doc/WORKFLOW.md) describes how cards, Codex sessions, and review work together.

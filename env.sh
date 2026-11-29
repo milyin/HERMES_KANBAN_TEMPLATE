@@ -8,7 +8,8 @@ fi
 hermes_workspace=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
 hermes_dashboard_exports=
 if [[ -f "$hermes_workspace/.hermes-local/dashboard.env" ]]; then
-    if ! hermes_dashboard_exports=$(direnv dotenv bash "$hermes_workspace/.hermes-local/dashboard.env"); then
+    if ! hermes_dashboard_exports=$(python3 "$hermes_workspace/scripts/hermes_dashboard.py" \
+            --export-settings "$hermes_workspace/.hermes-local/dashboard.env"); then
         unset hermes_workspace hermes_dashboard_exports
         return 1
     fi
