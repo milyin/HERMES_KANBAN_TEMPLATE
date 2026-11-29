@@ -183,8 +183,13 @@ def cmd_prepare(args):
     run_dir = files_for_run(directory, run_id)
     board = ("--board", args.board)
     model_arg = (args.model,) if args.model is not None else ()
+    description_path = run_dir / "description.md"
+    edit = shlex.join(["env", f"HERMES_HOME={hermes_home()}", "hermes", "kanban", *board, "edit", args.card])
+    read_description = f"kanban_description=$(cat -- {shlex.quote(str(description_path))})"
     emit({
         "intake_path": str(run_dir / "intake.json"),
+        "description_path": str(description_path),
+        "description_command": f'{read_description} && test -n "$kanban_description" && {edit} --body="$kanban_description"',
         "run_command": cli("run", *model_arg, args.card, run_id, *board),
         "session_command": cli("session", args.card, run_id, *board),
         "result_path": str(run_dir / "result.json"),
