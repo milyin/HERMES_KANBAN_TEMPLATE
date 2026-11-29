@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from urllib.parse import urlsplit
 
 from hermes_dashboard import (
     DEFAULT_PORT, DashboardPortInUse, dashboard_access, dashboard_home, dashboard_running,
@@ -50,6 +51,7 @@ def check_prerequisites():
     if "--isolated" not in probe("hermes", "dashboard", "--help"):
         raise RuntimeError("Upgrade Hermes to a version with hermes dashboard --isolated support.")
     probe("hermes", "pm", "install", "--help")
+    probe("hermes", "kanban", "boards", "set-default-workdir", "--help")
     version = re.search(r"\bcodex-cli (\d+)\.(\d+)\.(\d+)", probe("codex", "--version"))
     if not version or tuple(map(int, version.groups())) < MIN_CODEX:
         raise RuntimeError("Codex CLI 0.172.0 or later is required.")
@@ -81,8 +83,9 @@ def profile_model(profile, env):
 
 
 def ask(label, default, validate=str):
+    prompt = f"{label} [{default}]" if default else label
     while True:
-        value = input(f"{label} [{default}]: ").strip() or str(default)
+        value = input(f"{prompt}: ").strip() or str(default)
         try:
             return validate(value)
         except (ValueError, DashboardPortInUse) as error:
@@ -112,6 +115,54 @@ def codex_model_id(value):
     if len(value.split()) != 1 or value.startswith("-"):
         raise ValueError("Enter a single Codex model ID.")
     return value
+
+
+def worktree_repository(value):
+    if not value:
+        return None
+    if re.fullmatch(r"[\w.-]+/[\w.-]+", value, re.ASCII):
+        value = f"https://github.com/{value}"
+    parseable = "ssh://" + value.replace(":", "/", 1) if value.startswith("git@") and ":" in value else value
+    remote = urlsplit(parseable)
+    host = remote.hostname or ""
+    parts = remote.path.strip("/").split("/")
+    parts[-1] = parts[-1].removesuffix(".git")
+    allowed_user = (None, "git") if remote.scheme == "ssh" else (None,)
+    if (
+        remote.scheme not in ("https", "ssh") or remote.username not in allowed_user
+        or remote.password is not None or remote.query or remote.fragment
+        or any(char.isspace() for char in value)
+        or any(part in (".", "..") or not re.fullmatch(r"[\w.-]+", part, re.ASCII) for part in (host, *parts))
+    ):
+        raise ValueError("Enter a GitHub owner/repo or an HTTPS or SSH Git clone URL.")
+    location = f"{host}-{remote.port}" if remote.port is not None else host
+    return value, Path(location, *parts)
+
+
+def clone_worktree_repository(repository):
+    url, relative_path = repository
+    checkout = HERMES_HOME / "repos" / relative_path
+    if checkout.exists():
+        origin = subprocess.run(
+            ["git", "-C", str(checkout), "config", "--local", "--get", "remote.origin.url"],
+            capture_output=True, text=True,
+        )
+        if not (checkout / ".git").is_dir() or origin.returncode or origin.stdout.rstrip("\n") != url:
+            raise ValueError(f"{checkout} already exists and does not match the requested clone URL.")
+        return checkout
+
+    checkout.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=checkout.parent, prefix=".clone-") as staging:
+        staged_checkout = Path(staging) / "repository"
+        subprocess.run(["git", "clone", "--", url, str(staged_checkout)], check=True)
+        head = subprocess.run(
+            ["git", "-C", str(staged_checkout), "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+            capture_output=True,
+        )
+        if head.returncode:
+            raise ValueError("The repository needs a default branch with at least one commit.")
+        staged_checkout.rename(checkout)
+    return checkout
 
 
 def select_dashboard(settings):
@@ -161,7 +212,7 @@ def save_settings(settings):
             temp.unlink(missing_ok=True)
 
 
-def prepare_workspace(previous_port, port, developer_model, reviewer_model, codex_model):
+def prepare_workspace(previous_port, port, developer_model, reviewer_model, codex_model, repository):
     env = {**os.environ, "HERMES_DASHBOARD_AUTOSTART": "0"}
     workspace_shell = ["bash", "-c", 'source ./.hermes-env.sh && exec "$@"', "hermes-setup"]
     HERMES_HOME.mkdir(mode=0o700, exist_ok=True)
@@ -175,6 +226,14 @@ def prepare_workspace(previous_port, port, developer_model, reviewer_model, code
         "--provider", HERMES_PROVIDER, "--developer-model", developer_model, "--reviewer-model", reviewer_model,
         "--codex-model", codex_model,
     ], env=env, check=True)
+    if repository is not None:
+        checkout = clone_worktree_repository(repository)
+        subprocess.run([
+            *workspace_shell, "hermes", "kanban", "boards", "set-default-workdir", "default", str(checkout),
+        ], env=env, check=True)
+        subprocess.run([
+            *workspace_shell, "hermes", "kanban", "boards", "rename", "default", "--", checkout.name,
+        ], env=env, check=True)
     dashboard_running(HERMES_HOME, port)
     if previous_port != port and dashboard_home(previous_port) == str(HERMES_HOME.resolve()):
         subprocess.run([*workspace_shell, "hermes", "dashboard", "--stop"], env=env, check=True)
@@ -238,7 +297,10 @@ def main():
         developer_model = ask("Hermes model for the card coordinator", developer_default)
         reviewer_model = ask("Hermes model for the reviewer", reviewer_default)
         codex_model = ask("Default Codex model for developer jobs", codex_default, codex_model_id)
-        prepare_workspace(previous_port, port, developer_model, reviewer_model, codex_model)
+        print("\nHermes supports multiple boards. You can create a board for each additional repository later.")
+        print("Enter a repository to clone and use for the Default board, or press Enter to skip repository setup.")
+        repository = ask("Default repository (GitHub owner/repo or Git clone URL)", "", worktree_repository)
+        prepare_workspace(previous_port, port, developer_model, reviewer_model, codex_model, repository)
         save_settings(settings)
         show_next_steps(settings, port, direnv_active(env))
     except (EOFError, KeyboardInterrupt):
