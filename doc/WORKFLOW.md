@@ -29,6 +29,8 @@ The attach command opens the same live thread so the operator can watch, steer, 
 
 The launcher returns the final evidence and relevant decisions from the operator’s conversation to the developer. The developer summarizes them in `kanban_request_review` with `reviewer="reviewer"`. For a PR, the launcher verifies the open PR and its final head commit and reports CI status for that revision. Pending CI is recorded in the handoff. For other tasks, the handoff identifies the deliverable and how to verify it. If the requested result is missing or intended changes exist only locally, the developer blocks with a concrete reason.
 
+If the Codex network allowlist rejects a hostname, the developer blocks the card and asks the operator to add the exact hostname to the active allowlist and unblock the card.
+
 The reviewer checks the final deliverable and evidence. A PR must be mergeable at the revision reviewed. For any Git workspace, the reviewer returns staged or unstaged changes, untracked files that Git does not ignore, and unpushed commits to the developer as concrete findings.
 
 - **Approved.** Call `kanban_complete`. A PR card is Done once it passes review.

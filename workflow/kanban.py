@@ -30,6 +30,10 @@ MODELS = {
 }
 CARD_PATTERN = re.compile(r"t_[0-9a-f]+")
 BOARD_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]*")
+NETWORK_DENIAL = re.compile(
+    r'''Network access to \\?["']([a-z0-9][a-z0-9.-]*)\\?["'] was blocked: domain is not on the allowlist''',
+    re.IGNORECASE,
+)
 
 
 def hermes_home():
@@ -296,9 +300,29 @@ def resume_or_start(client, cwd, model, previous):
         return client.open_thread(cwd, model, None)
 
 
+def allowlist_block(log_path, error=""):
+    denied = set(NETWORK_DENIAL.findall(error))
+    try:
+        with log_path.open(errors="replace") as log:
+            for line in log:
+                denied.update(NETWORK_DENIAL.findall(line))
+    except FileNotFoundError:
+        pass
+    hosts = sorted({host.lower() for host in denied})
+    if not hosts:
+        return None
+    config = hermes_home() / "codex" / "config.toml"
+    return {
+        "status": "blocked",
+        "reason": f"Please add {', '.join(hosts)} to the active Codex network allowlist in {config}, then unblock the card.",
+        "allowlist_hosts": hosts,
+    }
+
+
 def cmd_run(args):
     directory = card_dir(args)
     run_dir = files_for_run(directory, args.run_id)
+    log_path = run_dir / "app-server.log"
     with lock(directory / "run.lock", blocking=False) as lease:
         if lease is None:
             raise WorkflowError("This card's launcher is already running or cleaning up its Codex session")
@@ -321,7 +345,7 @@ def cmd_run(args):
             previous = load(directory / "thread.json", {})
             if previous and previous["cwd"] != str(cwd):
                 raise WorkflowError("The saved Codex thread uses a different workspace")
-            with app_server(cwd, codex_env(cwd), run_dir / "app-server.log", lease_fd=lease.fileno()) as (client, endpoint):
+            with app_server(cwd, codex_env(cwd), log_path, lease_fd=lease.fileno()) as (client, endpoint):
                 thread_id = resume_or_start(client, cwd, args.model, previous)
                 thread = {"thread_id": thread_id, "cwd": str(cwd),
                           "started": thread_id == previous.get("thread_id") and previous.get("started", True)}
@@ -337,9 +361,15 @@ def cmd_run(args):
                     raise WorkflowError(error.get("message", "A turn in the Codex session failed"))
                 transcript = client.conversation(initial) if operator_attached else None
                 report = read_report(client.messages.get(initial))
-            result = finish(directory, work, thread_id, client.completed[initial], report, operator_attached, transcript)
+            result = allowlist_block(log_path) or finish(
+                directory, work, thread_id, client.completed[initial], report, operator_attached, transcript,
+            )
         except (WorkflowError, OSError, ValueError, KeyError, WebSocketException) as exc:
-            result = {"status": "blocked", "reason": str(exc)}
+            reason = str(exc)
+            if NETWORK_DENIAL.search(reason):
+                result = allowlist_block(log_path, reason)
+            else:
+                result = {"status": "blocked", "reason": reason}
         finally:
             with lock(directory / "join.lock"):
                 (directory / "live.json").unlink(missing_ok=True)
