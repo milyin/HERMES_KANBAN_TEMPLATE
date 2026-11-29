@@ -163,7 +163,7 @@ def save_settings(settings):
 
 def prepare_workspace(previous_port, port, developer_model, reviewer_model, codex_model):
     env = {**os.environ, "HERMES_DASHBOARD_AUTOSTART": "0"}
-    workspace_shell = ["bash", "-c", 'source ./env.sh && exec "$@"', "hermes-setup"]
+    workspace_shell = ["bash", "-c", 'source ./.hermes-env.sh && exec "$@"', "hermes-setup"]
     HERMES_HOME.mkdir(mode=0o700, exist_ok=True)
     subprocess.run([*workspace_shell, "hermes", "pm", "install"], env=env, check=True)
     venv = HERMES_HOME / "workflow-venv"
@@ -186,10 +186,10 @@ def show_next_steps(settings, port, automatic_env):
     startup_file = "~/.zshrc" if shell == "zsh" else "~/.bashrc"
     print(f"\nWorkspace prepared. Dashboard settings saved to {SETTINGS_FILE}")
     if not automatic_env:
-        print("\nLoad the project settings and start the dashboard in your terminal.")
+        print("\nOpen the project shell and start the dashboard.")
         print(f"  {shlex.join(['cd', str(WORKSPACE)])}")
-        print("  source ./env.sh")
-        print("Run this in each terminal you use for the project. Your prompt will show (hermes).")
+        print("  ./env.sh")
+        print("Your prompt will show (hermes). Type exit to return to your previous shell.")
         print(f"\nFor automatic loading, install direnv and add these lines once after your prompt setup in {startup_file}.")
         print(f'  eval "$(direnv hook {shell})"')
     else:

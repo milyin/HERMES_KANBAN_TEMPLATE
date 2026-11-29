@@ -1,46 +1,65 @@
 #!/usr/bin/env bash
 
-if [[ -n ${ZSH_VERSION-} ]]; then
-    hermes_env_file=${(%):-%x}
-else
-    hermes_env_file=${BASH_SOURCE[0]}
+if [[ -z ${BASH_VERSION-} || ${BASH_SOURCE[0]} != "$0" ]]; then
+    printf 'Run ./env.sh to open the project shell. Type exit to return.\n' >&2
+    return 1
 fi
 
-if [[ -n ${ZSH_VERSION-} && ${ZSH_EVAL_CONTEXT-} != *:file ||
-      -z ${ZSH_VERSION-} && $hermes_env_file == "$0" ]]; then
-    printf 'Load the project settings with source ./env.sh in your terminal.\n' >&2
-    exit 1
-fi
+set -euo pipefail
 
-hermes_workspace=$(CDPATH= cd -- "$(dirname -- "$hermes_env_file")" && pwd -P) || return 1
-unset hermes_env_file
-hermes_dashboard_exports=
-if [[ -f "$hermes_workspace/.hermes-local/dashboard.env" ]]; then
-    if ! hermes_dashboard_exports=$(python3 "$hermes_workspace/scripts/hermes_dashboard.py" \
-            --export-settings "$hermes_workspace/.hermes-local/dashboard.env"); then
-        unset hermes_workspace hermes_dashboard_exports
-        return 1
+workspace=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+cd -- "$workspace"
+export HERMES_KANBAN_SHELL_ROOT="$workspace"
+unset DIRENV_DIR DIRENV_FILE DIRENV_DIFF DIRENV_WATCHES DIRENV_DUMP_FILE_PATH
+
+startup=$(mktemp -d "${TMPDIR:-/tmp}/hermes-shell.XXXXXXXX")
+trap 'rm -rf -- "$startup"' EXIT
+
+user_shell=${SHELL:-bash}
+if [[ ${user_shell##*/} == zsh ]]; then
+    if [[ -n ${ZDOTDIR+x} ]]; then
+        export HERMES_KANBAN_ZDOTDIR="$ZDOTDIR"
+    else
+        unset HERMES_KANBAN_ZDOTDIR
     fi
+    cat > "$startup/.zshenv" <<'ZSHENV'
+hermes_startup_zdotdir=$ZDOTDIR
+if [[ -n ${HERMES_KANBAN_ZDOTDIR+x} ]]; then
+    export ZDOTDIR=$HERMES_KANBAN_ZDOTDIR
+else
+    unset ZDOTDIR
 fi
-
-export HERMES_HOME="$hermes_workspace/.hermes-local"
-export HERMES_KANBAN_HOME="$HERMES_HOME"
-export CODEX_HOME="$HERMES_HOME/codex"
-export HERMES_KANBAN_PROMPT='(hermes) '
-
-if [[ $- == *i* && ${PS1-} != "$HERMES_KANBAN_PROMPT"* && ${PS1-} != *'${HERMES_KANBAN_PROMPT-}'* ]]; then
-    PS1="$HERMES_KANBAN_PROMPT${PS1-}"
+unset HERMES_KANBAN_ZDOTDIR
+if [[ -r "${ZDOTDIR-$HOME}/.zshenv" ]]; then
+    source "${ZDOTDIR-$HOME}/.zshenv"
 fi
-
-unset HERMES_KANBAN_DB HERMES_KANBAN_BOARD \
-      HERMES_KANBAN_WORKSPACES_ROOT HERMES_KANBAN_ATTACHMENTS_ROOT
-
-if [[ -d "$HERMES_HOME/bin" && ${PATH%%:*} != "$HERMES_HOME/bin" ]]; then
-    export PATH="$HERMES_HOME/bin:$PATH"
+if [[ -n ${ZDOTDIR+x} ]]; then
+    hermes_user_zdotdir=$ZDOTDIR
+else
+    unset hermes_user_zdotdir
 fi
-
-eval "$hermes_dashboard_exports"
-if [[ ${HERMES_DASHBOARD_AUTOSTART:-1} != 0 || $- == *i* || ${DIRENV_IN_ENVRC:-0} == 1 ]]; then
-    python3 "$hermes_workspace/scripts/hermes_dashboard.py" || true
+ZDOTDIR=$hermes_startup_zdotdir
+unset hermes_startup_zdotdir
+ZSHENV
+    cat > "$startup/.zshrc" <<'ZSHRC'
+if [[ -n ${hermes_user_zdotdir+x} ]]; then
+    export ZDOTDIR=$hermes_user_zdotdir
+else
+    unset ZDOTDIR
 fi
-unset hermes_workspace hermes_dashboard_exports
+unset hermes_user_zdotdir
+if [[ -r "${ZDOTDIR-$HOME}/.zshrc" ]]; then
+    source "${ZDOTDIR-$HOME}/.zshrc"
+fi
+cd -- "$HERMES_KANBAN_SHELL_ROOT" && source "$HERMES_KANBAN_SHELL_ROOT/.hermes-env.sh" || exit 1
+ZSHRC
+    ZDOTDIR="$startup" "$user_shell" -i
+else
+    cat > "$startup/bashrc" <<'BASHRC'
+if [[ -r "$HOME/.bashrc" ]]; then
+    source "$HOME/.bashrc"
+fi
+cd -- "$HERMES_KANBAN_SHELL_ROOT" && source "$HERMES_KANBAN_SHELL_ROOT/.hermes-env.sh" || exit 1
+BASHRC
+    bash --rcfile "$startup/bashrc" -i
+fi

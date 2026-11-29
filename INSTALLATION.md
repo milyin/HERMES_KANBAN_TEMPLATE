@@ -37,13 +37,13 @@ The installer saves dashboard settings to `.hermes-local/dashboard.env`. Run the
 
 ## 3. Start the dashboard and sign in
 
-To load the project settings manually, run this from the project directory in Bash or Zsh.
+To open a project shell manually, run this from the project directory.
 
 ```bash
-source ./env.sh
+./env.sh
 ```
 
-Your prompt shows `(hermes)` while the project settings are active. Manual activation applies to the entire terminal session. Use a dedicated terminal for this project.
+Your prompt shows `(hermes)` while the project settings are active. Type `exit` to return to your previous shell and environment.
 
 For automatic activation, install direnv. On Debian or Ubuntu, you can install it with `sudo apt install direnv`. [direnv shell setup](https://direnv.net/docs/hook.html)
 
