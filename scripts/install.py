@@ -43,10 +43,11 @@ def check_prerequisites():
     envrc = env.get("DIRENV_FILE")
     if not envrc or not env.get("DIRENV_DIFF") or Path(envrc).resolve() != WORKSPACE / ".envrc":
         raise RuntimeError(
-            "The Bash direnv hook must process this checkout before installation.\n"
-            "Enable it from the repository root in your interactive Bash shell.\n"
+            "Turn on direnv in your Bash terminal so it can load this project's settings automatically.\n"
+            "Run these commands one at a time.\n"
+            f"  {shlex.join(['cd', str(WORKSPACE)])}\n"
             '  eval "$(direnv hook bash)"\n'
-            "When the shell prompt returns, run ./install.sh again."
+            "Wait for the prompt, then run ./install.sh again."
         )
 
     def probe(*command):

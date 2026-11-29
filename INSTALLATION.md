@@ -1,6 +1,6 @@
 # Hermes Kanban setup
 
-After enabling the Bash direnv hook, enter the repository and wait for the shell prompt. Run the installer from the repository root. It checks prerequisites, asks how you will connect, and prepares the Hermes runtime and workflow profiles for this checkout.
+Turn on direnv in your Bash terminal, go to the project directory, and wait for the prompt. Then run the installer. It checks prerequisites, asks how you will connect, and prepares the Hermes runtime and workflow profiles.
 
 ```bash
 ./install.sh
@@ -23,7 +23,7 @@ If you need to install Hermes, run its installer outside this repository. [Herme
 curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --non-interactive
 ```
 
-Enable the direnv hook in the current Bash terminal before running the installer. Add the same line to `~/.bashrc` to enable it in new terminals. [direnv shell setup](https://direnv.net/docs/hook.html)
+Run the following command in your Bash terminal before installing. It lets direnv load the project's settings automatically when you enter its directory. Add the same line to `~/.bashrc` to enable it in new terminals. [direnv shell setup](https://direnv.net/docs/hook.html)
 
 ```bash
 eval "$(direnv hook bash)"

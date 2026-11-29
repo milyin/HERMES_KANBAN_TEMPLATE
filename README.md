@@ -2,13 +2,13 @@
 
 This repository provides a project-independent Hermes Kanban workspace and dashboard setup.
 
-Enable the direnv hook in your interactive Bash shell.
+Turn on direnv in your Bash terminal so it loads the project's settings automatically.
 
 ```bash
 eval "$(direnv hook bash)"
 ```
 
-Enter the repository and wait for the shell prompt. Then run the interactive installer.
+Enter the project directory and wait for the prompt. Then run the interactive installer.
 
 ```bash
 ./install.sh
