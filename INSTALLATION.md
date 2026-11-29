@@ -66,7 +66,9 @@ Open a new terminal, enter the project directory, and run `direnv allow` to appr
 
 Both methods direct plain `hermes` and `codex` commands to the project's settings and credentials. When the environment loads, it starts the dashboard in the background and prints the browser URL. If you chose SSH access, it also prints the tunnel command to run on the machine with your browser. Leave the tunnel running while using the dashboard. The Files tab opens at the repository root. Dashboard startup errors are logged to `.hermes-local/cache/dashboard.log`.
 
-Run the authentication commands printed by the installer from the checkout. Check both Hermes profiles and run `codex login` if the workspace Codex CLI is logged out. The installer installs Hermes’s bundled `sdlc-review` skill for the reviewer and disables automatic card decomposition.
+Run the authentication commands printed by the installer from the project shell. The developer and reviewer share the workspace's default Hermes login. If Hermes is logged out, sign in once with `hermes -p default auth add openai-codex --type oauth`. The Codex CLI that does the work on cards has its own session. Run `codex login` if its status reports that it is logged out. [Hermes profile authentication](https://hermes-agent.nousresearch.com/docs/user-guide/profiles)
+
+The installer installs Hermes’s bundled `sdlc-review` skill for the reviewer and disables automatic card decomposition.
 
 ## 4. Optional GitHub setup
 
