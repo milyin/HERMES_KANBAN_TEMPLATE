@@ -182,18 +182,22 @@ def prepare_workspace(previous_port, port, developer_model, reviewer_model, code
 
 def show_next_steps(settings, port, automatic_env):
     url, tunnel = dashboard_access(port, settings)
+    shell = "zsh" if Path(os.environ.get("SHELL", "")).name == "zsh" else "bash"
+    startup_file = "~/.zshrc" if shell == "zsh" else "~/.bashrc"
     print(f"\nWorkspace prepared. Dashboard settings saved to {SETTINGS_FILE}")
     if not automatic_env:
-        print("\nLoad the project settings and start the dashboard in your Bash terminal.")
+        print("\nLoad the project settings and start the dashboard in your terminal.")
         print(f"  {shlex.join(['cd', str(WORKSPACE)])}")
         print("  source ./env.sh")
-        print("Run this in each Bash terminal you use for the project. Your prompt will show (hermes).")
-        print("\nFor automatic loading, install direnv and add these lines once after your prompt setup in ~/.bashrc.")
-        print('  eval "$(direnv hook bash)"')
+        print("Run this in each terminal you use for the project. Your prompt will show (hermes).")
+        print(f"\nFor automatic loading, install direnv and add these lines once after your prompt setup in {startup_file}.")
+        print(f'  eval "$(direnv hook {shell})"')
     else:
-        print("\nFor the (hermes) prompt, add this line once after your prompt setup in ~/.bashrc.")
+        print(f"\nFor the (hermes) prompt, update {startup_file} once after your prompt setup.")
+    if shell == "zsh":
+        print("  setopt PROMPT_SUBST")
     print("  PS1='${HERMES_KANBAN_PROMPT-}'\"$PS1\"")
-    print("Open a new Bash terminal and enter the project directory.")
+    print("Open a new terminal and enter the project directory.")
     print("\nFor automatic loading, approve this project's .envrc from the project directory.")
     print("  direnv allow")
     print("Direnv then loads the settings and starts the dashboard when you enter the directory.")

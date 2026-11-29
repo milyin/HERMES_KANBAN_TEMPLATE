@@ -37,22 +37,32 @@ The installer saves dashboard settings to `.hermes-local/dashboard.env`. Run the
 
 ## 3. Start the dashboard and sign in
 
-To load the project settings manually, run this from the project directory in your Bash terminal.
+To load the project settings manually, run this from the project directory in Bash or Zsh.
 
 ```bash
 source ./env.sh
 ```
 
-Your Bash prompt shows `(hermes)` while the project settings are active. Manual activation applies to the entire terminal session. Use a dedicated terminal for this project.
+Your prompt shows `(hermes)` while the project settings are active. Manual activation applies to the entire terminal session. Use a dedicated terminal for this project.
 
-For automatic activation, install direnv and add these lines after your prompt setup in `~/.bashrc` once. On Debian or Ubuntu, you can install it with `sudo apt install direnv`. [direnv shell setup](https://direnv.net/docs/hook.html)
+For automatic activation, install direnv. On Debian or Ubuntu, you can install it with `sudo apt install direnv`. [direnv shell setup](https://direnv.net/docs/hook.html)
+
+For Bash, add these lines after your prompt setup in `~/.bashrc`.
 
 ```bash
 eval "$(direnv hook bash)"
 PS1='${HERMES_KANBAN_PROMPT-}'"$PS1"
 ```
 
-Open a new Bash terminal, enter the project directory, and run `direnv allow` to approve the project's `.envrc`. Direnv loads the settings on entry, Bash shows `(hermes)`, and leaving the directory restores the previous environment and prompt.
+For Zsh, add these lines after your prompt setup in `~/.zshrc`.
+
+```zsh
+eval "$(direnv hook zsh)"
+setopt PROMPT_SUBST
+PS1='${HERMES_KANBAN_PROMPT-}'"$PS1"
+```
+
+Open a new terminal, enter the project directory, and run `direnv allow` to approve the project's `.envrc`. Direnv loads the settings on entry, your prompt shows `(hermes)`, and leaving the directory restores the previous environment and prompt.
 
 Both methods direct plain `hermes` and `codex` commands to the project's settings and credentials. When the environment loads, it starts the dashboard in the background and prints the browser URL. If you chose SSH access, it also prints the tunnel command to run on the machine with your browser. Leave the tunnel running while using the dashboard. The Files tab opens at the repository root. Dashboard startup errors are logged to `.hermes-local/cache/dashboard.log`.
 
