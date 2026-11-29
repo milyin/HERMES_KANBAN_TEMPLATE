@@ -91,9 +91,15 @@ enabled = true
 
 ## 5. Run a card
 
-Create a card in the dashboard or with `hermes kanban create` and assign one of the three developer profiles in the [workflow specification](doc/WORKFLOW.md). Give a clear goal and expected deliverable. Include the repository and branch for repository work and the PR URL when updating one. For longer tasks or operator sessions, set an appropriate card runtime limit.
+Create a card in the dashboard or with `hermes kanban create` and assign it to `developer`. Give a clear goal and expected deliverable. Include the repository and branch for repository work and the PR URL when updating one. For longer tasks or operator sessions, set an appropriate card runtime limit.
 
-To create a PR task from a GitHub issue, run the helper below. It assigns `dev-codex-sol-6-2` and prints the exact Kanban command it runs. The developer reads the issue path from the card to identify the repository and look up its default branch.
+To select a Codex model, post a standalone comment such as `model: gpt-6.2-astra` in the dashboard before assigning or unblocking the card. The launcher passes the latest selection to Codex on the next developer run. With no selection or an empty `model:` comment, it uses `gpt-6.2-sol`. If Codex rejects the requested model, the launcher tries `gpt-6.2-sol` once. The card's built-in **Model** field controls Hermes.
+
+```bash
+hermes kanban comment CARD_ID 'model: gpt-6.2-astra' --author operator
+```
+
+To create a PR task from a GitHub issue, run the helper below. It assigns `developer` and prints the exact Kanban command it runs. The developer reads the issue path from the card to identify the repository and look up its default branch.
 
 ```bash
 ./workflow/create-issue-task.sh https://github.com/owner/repo/issues/123
@@ -102,7 +108,7 @@ To create a PR task from a GitHub issue, run the helper below. It assigns `dev-c
 To verify a fresh installation, create a card that exercises the developer, Codex, and reviewer without needing GitHub access. Check that it reaches Done.
 
 ```bash
-hermes kanban create "Verify Hermes Codex workflow" --assignee dev-codex-sol-6-2 \
+hermes kanban create "Verify Hermes Codex workflow" --assignee developer \
   --workspace scratch --max-runtime 5m \
   --body "Explain in one sentence why six times seven equals 42. The sentence is the deliverable. No repository or PR is needed."
 hermes kanban list

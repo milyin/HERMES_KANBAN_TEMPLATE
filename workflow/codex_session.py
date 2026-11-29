@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import signal
@@ -25,9 +26,36 @@ class Cancelled(WorkflowError):
     pass
 
 
+MODEL_REJECTION = re.compile(
+    r"\b(?:model_not_found|unsupported_model|invalid_model)\b"
+    r"|\b(?:unknown|unsupported|invalid|unrecognized) model\b"
+    r"|\bmodel\b[^\n]{0,100}\b(?:not supported|not available|unavailable|not found|does not exist"
+    r"|do not have access|does not have access)\b",
+    re.IGNORECASE,
+)
+
+
+def is_model_rejection(error):
+    info = error.get("codexErrorInfo")
+    data = error.get("data")
+    if info is None and isinstance(data, dict):
+        info = data.get("codexErrorInfo") or data.get("code")
+    if info in ("modelNotFound", "model_not_found", "unsupported_model", "invalid_model"):
+        return True
+    # Older or synchronous errors can carry only a message.
+    return (
+        info in (None, "badRequest", "other")
+        and MODEL_REJECTION.search(error.get("message") or "") is not None
+    )
+
+
 class RpcError(WorkflowError):
     def __init__(self, method, error):
         self.message = error.get("message", "Codex error")
+        self.model_rejected = (
+            method in ("thread/start", "thread/resume", "turn/start", "turn/completed")
+            and is_model_rejection(error)
+        )
         super().__init__(f"{method}: {self.message}")
 
 
@@ -135,11 +163,11 @@ class CodexClient:
             self.active.add(turn["id"])
         return turn["id"]
 
-    def idle(self):
+    def settled(self):
         if self.active:
             return False
         thread = self.request("thread/read", {"threadId": self.thread_id})["thread"]
-        return not self.active and thread.get("status", {}).get("type") == "idle"
+        return not self.active and thread.get("status", {}).get("type") in ("idle", "systemError")
 
     def conversation(self, initial_turn):
         try:

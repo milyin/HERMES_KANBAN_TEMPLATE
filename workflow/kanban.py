@@ -23,11 +23,13 @@ from repository import command, git_evidence, prepare_workspace, verified_pr
 
 
 SOURCE = Path(__file__).resolve().parent
-MODELS = {
+DEFAULT_CODEX_MODEL = "gpt-6.2-sol"
+LEGACY_MODELS = {
     "dev-codex-astra-6-2": "gpt-6.2-astra",
-    "dev-codex-sol-6-2": "gpt-6.2-sol",
+    "dev-codex-sol-6-2": DEFAULT_CODEX_MODEL,
     "dev-codex-sol-6-1": "gpt-6.1-sol",
 }
+OPERATOR_COMMENT_AUTHORS = {"dashboard", "desktop", "default", "user", "operator"}
 CARD_PATTERN = re.compile(r"t_[0-9a-f]+")
 BOARD_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]*")
 NETWORK_DENIAL = re.compile(
@@ -103,22 +105,22 @@ def cmd_install(args):
     codex_config = home / "codex" / "config.toml"
     if not codex_config.exists():
         write_file(codex_config, 'default_permissions = ":workspace"\n')
-    for name in ("kanban.py", "codex_session.py", "repository.py", "developer.md", "reviewer.md", "requirements.txt"):
+    for name in ("codex_session.py", "repository.py", "kanban.py", "developer.md", "reviewer.md", "requirements.txt"):
         write_file(destination / name, (SOURCE / name).read_text())
     write_file(destination / "operator-launcher.sh", f'#!/usr/bin/env bash\nexec {launcher} "$@"\n')
 
-    for profile in (*MODELS, "reviewer"):
+    for profile in ("developer", "reviewer"):
         reviewer = profile == "reviewer"
         model = args.reviewer_model if reviewer else args.developer_model
         provider = (args.reviewer_provider or args.provider) if reviewer else args.provider
         directory = destination / "profiles" / profile
-        description = "Reviews Kanban deliverables." if reviewer else f"Runs Codex with {MODELS[profile]}."
+        description = "Reviews Kanban deliverables." if reviewer else "Runs Codex for Kanban development tasks."
         write_file(directory / "distribution.yaml", (
             f"name: {profile}\nversion: 1.0.0\ndescription: {description}\n"
             "distribution_owned:\n  - SOUL.md\n"
         ))
         template = (SOURCE / ("reviewer.md" if reviewer else "developer.md")).read_text()
-        text = template.replace("@LAUNCHER@", launcher).replace("@MODEL@", MODELS.get(profile, ""))
+        text = template.replace("@LAUNCHER@", launcher)
         write_file(directory / "SOUL.md", text)
         command(["hermes", "profile", "install", str(directory), "--force", "--yes"], env=env)
         profile_config = ["hermes", "-p", profile, "config", "set"]
@@ -132,7 +134,7 @@ def cmd_install(args):
 
     command(["hermes", "config", "set", "kanban.auto_decompose", "false"], env=env)
     command(["hermes", "kanban", "init"], env=env)
-    print(f"Installed {', '.join((*MODELS, 'reviewer'))} in {home}")
+    print(f"Installed developer and reviewer in {home}")
 
 
 def card_dir(args):
@@ -152,12 +154,15 @@ def read_card(args):
         running = [run for run in show["runs"] if run["status"] == "running" and run["profile"] == card["assignee"]]
         if len(running) == 1:
             card["current_run_id"] = running[0]["id"]
-    return card
+    return card, show["comments"]
 
 
 def verify_run(args, card):
-    if card["status"] != "running" or MODELS.get(card["assignee"]) != args.model:
-        raise WorkflowError("The card must be running under the matching developer profile")
+    assignee = card["assignee"]
+    if card["status"] != "running" or (assignee != "developer" and assignee not in LEGACY_MODELS):
+        raise WorkflowError("The card must be running under a developer profile")
+    if args.model is not None and LEGACY_MODELS.get(assignee) != args.model:
+        raise WorkflowError("The requested model does not match the legacy developer profile")
     if not isinstance(card.get("current_run_id"), int) or not card.get("workspace_path"):
         raise WorkflowError("The dispatcher has not prepared this card's run")
     if getattr(args, "run_id", card["current_run_id"]) != card["current_run_id"]:
@@ -172,17 +177,31 @@ def files_for_run(directory, run_id):
 
 def cmd_prepare(args):
     directory = card_dir(args)
-    card = read_card(args)
+    card, _ = read_card(args)
     verify_run(args, card)
     run_id = card["current_run_id"]
     run_dir = files_for_run(directory, run_id)
     board = ("--board", args.board)
+    model_arg = (args.model,) if args.model is not None else ()
     emit({
         "intake_path": str(run_dir / "intake.json"),
-        "run_command": cli("run", args.model, args.card, run_id, *board),
+        "run_command": cli("run", *model_arg, args.card, run_id, *board),
         "session_command": cli("session", args.card, run_id, *board),
         "result_path": str(run_dir / "result.json"),
     })
+
+
+def codex_model(assignee, comments):
+    if assignee in LEGACY_MODELS:
+        return LEGACY_MODELS[assignee]
+    for comment in reversed(comments):
+        if comment["author"] not in OPERATOR_COMMENT_AUTHORS:
+            continue
+        body = comment["body"].strip()
+        if not body.startswith("model:") or len(body.splitlines()) != 1:
+            continue
+        return body.removeprefix("model:").strip() or DEFAULT_CODEX_MODEL
+    return DEFAULT_CODEX_MODEL
 
 
 def read_intake(path):
@@ -233,7 +252,7 @@ def wait_for_handoff(client, initial, directory, live):
             continue
         with lock(directory / "join.lock"):
             with lock(directory / "operator.lock", blocking=False) as disconnected:
-                if disconnected and client.idle():
+                if disconnected and client.settled():
                     current = load(directory / "live.json", live)
                     operator_attached = current.get("operator_attached", False)
                     save(directory / "live.json", {**current, "accepting": False})
@@ -295,7 +314,7 @@ def resume_or_start(client, cwd, model, previous):
         return client.open_thread(cwd, model, previous.get("thread_id"))
     except RpcError as exc:
         missing = "not found" in exc.message or "no rollout" in exc.message
-        if not previous or previous.get("started", True) or not missing:
+        if exc.model_rejected or not previous or previous.get("started", True) or not missing:
             raise
         return client.open_thread(cwd, model, None)
 
@@ -319,6 +338,35 @@ def allowlist_block(log_path, error=""):
     }
 
 
+def run_codex(directory, run_id, work, instruction, model, log_path, lease):
+    cwd = Path(work["cwd"])
+    previous = load(directory / "thread.json", {})
+    if previous and previous["cwd"] != str(cwd):
+        raise WorkflowError("The saved Codex thread uses a different workspace")
+    with app_server(cwd, codex_env(cwd), log_path, lease_fd=lease.fileno()) as (client, endpoint):
+        thread_id = resume_or_start(client, cwd, model, previous)
+        thread = {"thread_id": thread_id, "cwd": str(cwd),
+                  "started": thread_id == previous.get("thread_id") and previous.get("started", True)}
+        save(directory / "thread.json", thread)
+        initial = client.start_turn(cwd, model, instruction)
+        save(directory / "thread.json", {**thread, "started": True})
+        live = {"run_id": run_id, "thread_id": thread_id, "socket": str(endpoint), "accepting": True}
+        save(directory / "live.json", live)
+        operator_attached = wait_for_handoff(client, initial, directory, live)
+        initial_turn = client.completed[initial]
+        failed = next((turn for turn in client.completed.values() if turn["status"] == "failed"), None)
+        if failed:
+            error = failed.get("error") or {"message": "A turn in the Codex session failed"}
+            if failed is initial_turn:
+                raise RpcError("turn/completed", error)
+            raise WorkflowError(error.get("message", "A turn in the Codex session failed"))
+        transcript = client.conversation(initial) if operator_attached else None
+        report = read_report(client.messages.get(initial))
+    return allowlist_block(log_path) or finish(
+        directory, work, thread_id, initial_turn, report, operator_attached, transcript,
+    )
+
+
 def cmd_run(args):
     directory = card_dir(args)
     run_dir = files_for_run(directory, args.run_id)
@@ -331,9 +379,11 @@ def cmd_run(args):
             return
         signal.signal(signal.SIGTERM, cancel_run)
         signal.signal(signal.SIGINT, cancel_run)
+        fallback_from = None
         try:
-            card = read_card(args)
+            card, comments = read_card(args)
             verify_run(args, card)
+            model = codex_model(card["assignee"], comments)
             kind = card["workspace_kind"]
             if kind not in ("scratch", "worktree"):
                 raise WorkflowError("Choose a Hermes scratch or worktree workspace for this card")
@@ -341,29 +391,14 @@ def cmd_run(args):
             workspace = Path(card["workspace_path"]).resolve(strict=True)
             work = prepare_workspace(workspace, kind, args.card, intake, load(directory / "work.json"))
             save(directory / "work.json", work)
-            cwd = Path(work["cwd"])
-            previous = load(directory / "thread.json", {})
-            if previous and previous["cwd"] != str(cwd):
-                raise WorkflowError("The saved Codex thread uses a different workspace")
-            with app_server(cwd, codex_env(cwd), log_path, lease_fd=lease.fileno()) as (client, endpoint):
-                thread_id = resume_or_start(client, cwd, args.model, previous)
-                thread = {"thread_id": thread_id, "cwd": str(cwd),
-                          "started": thread_id == previous.get("thread_id") and previous.get("started", True)}
-                save(directory / "thread.json", thread)
-                initial = client.start_turn(cwd, args.model, codex_instruction(card, intake, work))
-                save(directory / "thread.json", {**thread, "started": True})
-                live = {"run_id": args.run_id, "thread_id": thread_id, "socket": str(endpoint), "accepting": True}
-                save(directory / "live.json", live)
-                operator_attached = wait_for_handoff(client, initial, directory, live)
-                failed = next((turn for turn in client.completed.values() if turn["status"] == "failed"), None)
-                if failed:
-                    error = failed.get("error") or {}
-                    raise WorkflowError(error.get("message", "A turn in the Codex session failed"))
-                transcript = client.conversation(initial) if operator_attached else None
-                report = read_report(client.messages.get(initial))
-            result = allowlist_block(log_path) or finish(
-                directory, work, thread_id, client.completed[initial], report, operator_attached, transcript,
-            )
+            instruction = codex_instruction(card, intake, work)
+            try:
+                result = run_codex(directory, args.run_id, work, instruction, model, log_path, lease)
+            except RpcError as exc:
+                if card["assignee"] != "developer" or model == DEFAULT_CODEX_MODEL or not exc.model_rejected:
+                    raise
+                fallback_from = model
+                result = run_codex(directory, args.run_id, work, instruction, DEFAULT_CODEX_MODEL, log_path, lease)
         except (WorkflowError, OSError, ValueError, KeyError, WebSocketException) as exc:
             reason = str(exc)
             if NETWORK_DENIAL.search(reason):
@@ -374,6 +409,8 @@ def cmd_run(args):
             with lock(directory / "join.lock"):
                 (directory / "live.json").unlink(missing_ok=True)
 
+        if fallback_from is not None:
+            result["model_fallback"] = {"requested": fallback_from, "used": DEFAULT_CODEX_MODEL}
         save(run_dir / "result.json", result)
         emit(result)
 
@@ -482,7 +519,7 @@ def main():
         aliases = ["attach", "resume"] if name == "connect" else []
         sub = subcommands.add_parser(name, aliases=aliases)
         if name in ("prepare", "run"):
-            sub.add_argument("model", choices=MODELS.values())
+            sub.add_argument("model", nargs="?", help=argparse.SUPPRESS)
         sub.add_argument("card")
         if name in ("run", "session"):
             sub.add_argument("run_id", type=int)

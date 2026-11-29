@@ -6,12 +6,10 @@ The workflow uses the standard Hermes dispatcher and one card from development t
 
 | Hermes profile | Work performed |
 | --- | --- |
-| `dev-codex-astra-6-2` | Runs Codex with `gpt-6.2-astra`. |
-| `dev-codex-sol-6-2` | Runs Codex with `gpt-6.2-sol`. |
-| `dev-codex-sol-6-1` | Runs Codex with `gpt-6.1-sol`. |
+| `developer` | Coordinates Codex from a native Hermes worker. |
 | `reviewer` | Reviews the deliverable in native Hermes with a fixed model configured on the profile. |
 
-All three developer profiles use native Hermes with the same inexpensive model, a minimal prompt, and one shared Codex launcher. The assigned profile selects the Codex model on both new and resumed turns.
+The developer uses a fixed Hermes coordinator model. At the start of each run, the launcher passes the operator's latest standalone `model: MODEL` comment to Codex for a new or resumed turn. The default is `gpt-6.2-sol`. If Codex rejects the requested model, the launcher retries once with the default and reuses the saved thread when available.
 
 ## Intake and workspace
 
@@ -39,4 +37,4 @@ The reviewer checks the final deliverable and evidence. A PR must be mergeable a
 
 ## Installation and updates
 
-The installer creates or refreshes the four profiles and the shared launcher. It configures a common coordinator model for the developers and a fixed reviewer model. The operator configures Hermes and Codex authentication separately and supplies repository access when the task requires it.
+The installer creates or refreshes the `developer` and `reviewer` profiles and the shared launcher. It configures a fixed model for each Hermes profile. Existing cards assigned to an older `dev-codex-*` profile can finish using that profile’s fixed Codex model. The operator configures Hermes and Codex authentication separately and supplies repository access when the task requires it.

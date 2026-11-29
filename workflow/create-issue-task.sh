@@ -19,7 +19,7 @@ fi
 issue_path=$1
 printf -v body 'Work on this issue and prepare a pull request.\n\nIssue: %s' "$issue_path"
 command=(hermes kanban create "Work on issue $issue_path"
-    --assignee dev-codex-sol-6-2 --workspace scratch --body "$body")
+    --assignee developer --workspace scratch --body "$body")
 
 printf '%q' "${command[0]}"
 printf ' %q' "${command[@]:1}"
