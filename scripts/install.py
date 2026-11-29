@@ -40,16 +40,6 @@ def check_prerequisites():
     if missing:
         raise RuntimeError("Missing prerequisites: " + ", ".join(missing))
 
-    envrc = env.get("DIRENV_FILE")
-    if not envrc or not env.get("DIRENV_DIFF") or Path(envrc).resolve() != WORKSPACE / ".envrc":
-        raise RuntimeError(
-            "Turn on direnv in your Bash terminal so it can load this project's settings automatically.\n"
-            "Run these commands one at a time.\n"
-            f"  {shlex.join(['cd', str(WORKSPACE)])}\n"
-            '  eval "$(direnv hook bash)"\n'
-            "Wait for the prompt, then run ./install.sh again."
-        )
-
     def probe(*command):
         result = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
@@ -57,8 +47,8 @@ def check_prerequisites():
             raise RuntimeError(f"{shlex.join(command)} failed:\n{result.stdout.strip()}")
         return result.stdout
 
-    if not re.search(r"\bdotenv_if_exists\s*\(", probe("direnv", "stdlib")):
-        raise RuntimeError("Upgrade direnv to a version with dotenv_if_exists support.")
+    if not re.search(r"\bsource_env\s*\(", probe("direnv", "stdlib")):
+        raise RuntimeError("Upgrade direnv to a version with source_env support.")
     if "--isolated" not in probe("hermes", "dashboard", "--help"):
         raise RuntimeError("Upgrade Hermes to a version with hermes dashboard --isolated support.")
     probe("hermes", "pm", "install", "--help")
@@ -66,6 +56,11 @@ def check_prerequisites():
     if not version or tuple(map(int, version.groups())) < MIN_CODEX:
         raise RuntimeError("Codex CLI 0.172.0 or later is required.")
     return env
+
+
+def direnv_active(env):
+    envrc = env.get("DIRENV_FILE")
+    return bool(envrc and env.get("DIRENV_DIFF") and Path(envrc).resolve() == WORKSPACE / ".envrc")
 
 
 def read_settings():
@@ -195,11 +190,17 @@ def prepare_workspace(previous_port, port, developer_model, reviewer_model, code
         subprocess.run(["direnv", "exec", ".", "hermes", "dashboard", "--stop"], env=env, check=True)
 
 
-def show_next_steps(settings, port):
+def show_next_steps(settings, port, automatic_env):
     url, tunnel = dashboard_access(port, settings)
     print(f"\nWorkspace prepared. Dashboard settings saved to {SETTINGS_FILE}")
-    print("\nDirenv loads the workspace and starts the dashboard when the shell prompt returns.")
-    print("Check authentication before running a card. If a Hermes profile is logged out,")
+    if automatic_env:
+        print("\nDirenv loads the project settings and starts the dashboard when the shell prompt returns.")
+    else:
+        print("\nLoad the project settings and start the dashboard in your Bash terminal.")
+        print(f"  {shlex.join(['cd', str(WORKSPACE)])}")
+        print("  source ./env.sh")
+        print("Run this in each Bash terminal you use for the project.")
+    print("\nCheck authentication before running a card. If a Hermes profile is logged out,")
     print("run the sign-in command it displays.")
     for profile in ("developer", "reviewer"):
         print("  " + shlex.join(["hermes", "-p", profile, "auth", "status", HERMES_PROVIDER]))
@@ -237,7 +238,7 @@ def main():
         codex_model = ask("Default Codex model for developer jobs", codex_default, codex_model_id)
         prepare_workspace(previous_port, port, developer_model, reviewer_model, codex_model)
         save_settings(settings)
-        show_next_steps(settings, port)
+        show_next_steps(settings, port, direnv_active(env))
     except (EOFError, KeyboardInterrupt):
         print("\nInstallation cancelled.", file=sys.stderr)
         return 1

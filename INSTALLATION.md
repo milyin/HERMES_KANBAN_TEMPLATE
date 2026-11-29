@@ -1,6 +1,6 @@
 # Hermes Kanban setup
 
-Turn on direnv in your Bash terminal, go to the project directory, and wait for the prompt. Then run the installer. It checks prerequisites, asks how you will connect, and prepares the Hermes runtime and workflow profiles.
+Run the installer in a Bash terminal from the project directory. It checks prerequisites, asks how you will connect, and prepares the Hermes runtime and workflow profiles.
 
 ```bash
 ./install.sh
@@ -23,12 +23,6 @@ If you need to install Hermes, run its installer outside this repository. [Herme
 curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --non-interactive
 ```
 
-Run the following command in your Bash terminal before installing. It lets direnv load the project's settings automatically when you enter its directory. Add the same line to `~/.bashrc` to enable it in new terminals. [direnv shell setup](https://direnv.net/docs/hook.html)
-
-```bash
-eval "$(direnv hook bash)"
-```
-
 ## 2. Choose workspace settings
 
 Choose **local** if the browser runs on the Hermes host, or **ssh** if the browser connects through a tunnel from another machine. The dashboard binds to loopback in both modes. The installer suggests Hermes's default port `9119` for a fresh setup and the saved port for an existing checkout. If another process owns the selected port, the installer asks for a free one, such as `9120`. In SSH mode, the installer also asks for the address and login used by your client, the SSH server port, and the forwarded port on your client. Choose a different client port if you already use that port for another tunnel.
@@ -43,7 +37,21 @@ The installer saves dashboard settings to `.hermes-local/dashboard.env`. Run the
 
 ## 3. Start the dashboard and sign in
 
-When the shell prompt returns after installation, direnv starts the dashboard in the background and directs `hermes` and `codex` to this checkout's settings and credentials. If you chose SSH access, run the printed tunnel command on your client and leave it running while using the dashboard. The Files tab opens at the repository root. Dashboard startup errors are logged to `.hermes-local/cache/dashboard.log`.
+To load the project settings manually, run this from the project directory in your Bash terminal.
+
+```bash
+source ./env.sh
+```
+
+Manual activation applies to the entire terminal session. Use a dedicated terminal for this project.
+
+For automatic activation, add this line to `~/.bashrc` once. Open a new Bash terminal and enter the project directory. Direnv loads the settings on entry and restores your previous environment when you leave. [direnv shell setup](https://direnv.net/docs/hook.html)
+
+```bash
+eval "$(direnv hook bash)"
+```
+
+Both methods direct plain `hermes` and `codex` commands to the project's settings and credentials and start the dashboard in the background. If you chose SSH access, run the printed tunnel command on your client and leave it running while using the dashboard. The Files tab opens at the repository root. Dashboard startup errors are logged to `.hermes-local/cache/dashboard.log`.
 
 Run the authentication commands printed by the installer from the checkout. Check both Hermes profiles and run `codex login` if the workspace Codex CLI is logged out. The installer installs Hermes’s bundled `sdlc-review` skill for the reviewer and disables automatic card decomposition.
 

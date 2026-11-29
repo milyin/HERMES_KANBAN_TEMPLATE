@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    printf 'Load the project settings with source ./env.sh in your Bash terminal.\n' >&2
+    exit 1
+fi
+
+hermes_workspace=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+hermes_dashboard_exports=
+if [[ -f "$hermes_workspace/.hermes-local/dashboard.env" ]]; then
+    if ! hermes_dashboard_exports=$(direnv dotenv bash "$hermes_workspace/.hermes-local/dashboard.env"); then
+        unset hermes_workspace hermes_dashboard_exports
+        return 1
+    fi
+fi
+
+export HERMES_HOME="$hermes_workspace/.hermes-local"
+export HERMES_KANBAN_HOME="$HERMES_HOME"
+export CODEX_HOME="$HERMES_HOME/codex"
+
+unset HERMES_KANBAN_DB HERMES_KANBAN_BOARD \
+      HERMES_KANBAN_WORKSPACES_ROOT HERMES_KANBAN_ATTACHMENTS_ROOT
+
+if [[ -d "$HERMES_HOME/bin" && ${PATH%%:*} != "$HERMES_HOME/bin" ]]; then
+    export PATH="$HERMES_HOME/bin:$PATH"
+fi
+
+eval "$hermes_dashboard_exports"
+if [[ ${HERMES_DASHBOARD_AUTOSTART:-1} != 0 ]]; then
+    python3 "$hermes_workspace/scripts/hermes_dashboard.py" || true
+fi
+unset hermes_workspace hermes_dashboard_exports
