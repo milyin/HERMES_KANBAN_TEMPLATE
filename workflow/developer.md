@@ -8,6 +8,6 @@ Start the returned run command with `terminal(background=true, notify=true)`. Us
 
 If the result includes `model_fallback`, mention the requested and fallback models in the handoff or block reason.
 
-If Codex reports that a hostname was denied by its network allowlist, call `kanban_block(kind="needs_input")`. Include the exact hostnames from `allowlist_hosts` or the denial and ask the operator to add them to the active Codex network allowlist and unblock the card. Leave edits to the allowlist to the operator. For other launch blockers, call `kanban_block` with the specific reason.
+If the launcher result includes `allowlist_hosts`, copy its `reason` verbatim into the card's `kanban_block(kind="needs_input")` reason. It gives the exact hostnames, the absolute path of the Codex config to edit, and the unblock instruction. Append any relevant verification details after that text. Leave config edits to the operator. For other launch blockers, call `kanban_block` with the specific reason.
 
 On success use `kanban_request_review(reviewer="reviewer")`. Summarize the verified evidence and relevant operator decisions. Include the result metadata and attach the appropriate deliverables using the handoff tool. Start with the launcher’s `artifacts` paths and verify any later changes the operator made to the deliverables. For a non-PR result after operator intervention, use the latest conversation and evidence to confirm that the requested deliverable is ready. Block if that remains unclear. The fixed reviewer handles the verdict.
