@@ -71,9 +71,9 @@ def lock(path, *, blocking=True):
         try:
             fcntl.flock(file, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         except BlockingIOError:
-            yield False
+            yield None
         else:
-            yield True
+            yield file
 
 
 def cli(*args):
@@ -299,9 +299,9 @@ def resume_or_start(client, cwd, model, previous):
 def cmd_run(args):
     directory = card_dir(args)
     run_dir = files_for_run(directory, args.run_id)
-    with lock(directory / "run.lock", blocking=False) as acquired:
-        if not acquired:
-            raise WorkflowError("This card already has a running launcher")
+    with lock(directory / "run.lock", blocking=False) as lease:
+        if lease is None:
+            raise WorkflowError("This card's launcher is already running or cleaning up its Codex session")
         if (saved := load(run_dir / "result.json")) is not None:
             emit(saved)
             return
@@ -321,7 +321,7 @@ def cmd_run(args):
             previous = load(directory / "thread.json", {})
             if previous and previous["cwd"] != str(cwd):
                 raise WorkflowError("The saved Codex thread uses a different workspace")
-            with app_server(cwd, codex_env(cwd), run_dir / "app-server.log") as (client, endpoint):
+            with app_server(cwd, codex_env(cwd), run_dir / "app-server.log", lease_fd=lease.fileno()) as (client, endpoint):
                 thread_id = resume_or_start(client, cwd, args.model, previous)
                 thread = {"thread_id": thread_id, "cwd": str(cwd),
                           "started": thread_id == previous.get("thread_id") and previous.get("started", True)}

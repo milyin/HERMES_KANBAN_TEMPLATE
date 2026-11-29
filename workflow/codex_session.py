@@ -4,9 +4,12 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import select
+import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -166,49 +169,99 @@ class CodexClient:
         return "\n".join(exchange)[-9000:]
 
 
-def stop_server(server, client, cancel):
-    if server.poll() is not None:
-        return
-    if cancel and client:
-        for turn in tuple(client.active):
-            try:
-                client.request("turn/interrupt", {"threadId": client.thread_id, "turnId": turn}, timeout=4)
-            except (WorkflowError, WebSocketException, OSError):
-                break
-    server.terminate()
+SHUTDOWN_GRACE = 5
+
+
+def daemon_socket_root():
+    return Path("/tmp").resolve() / f"codex-daemon-{os.geteuid()}"
+
+
+def signal_group(group, signum):
     try:
-        server.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        # A second signal makes the socket server stop waiting for active turns.
-        server.terminate()
+        os.killpg(group, signum)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def supervise_server(control_fd, endpoint):
+    """Own the Codex process group until the launcher closes its lifetime pipe."""
+    if (endpoint.name != "app.sock" or endpoint.parent.parent != daemon_socket_root()
+            or not endpoint.parent.name.startswith("hermes-kanban-")):
+        raise WorkflowError("Expected a private workflow socket path")
+    with os.fdopen(control_fd, "rb", buffering=0) as control:
         try:
-            server.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            server.kill()
-            server.wait()
+            server = subprocess.Popen(
+                ["codex", "app-server", "--listen", f"unix://{endpoint}"],
+                start_new_session=True,
+            )
+            while server.poll() is None:
+                if select.select([control], [], [], 0.25)[0]:
+                    break  # The sole writer closed the pipe or its process died.
+
+            if signal_group(server.pid, signal.SIGTERM):
+                deadline = time.monotonic() + SHUTDOWN_GRACE
+                while time.monotonic() < deadline:
+                    server.poll()  # Reap the group leader once it leaves.
+                    if not signal_group(server.pid, 0):
+                        break
+                    time.sleep(0.05)
+                else:
+                    signal_group(server.pid, signal.SIGKILL)
+            return server.wait()
+        finally:
+            shutil.rmtree(endpoint.parent, ignore_errors=True)
+
+
+def stop_server(supervisor, control, client, cancel):
+    try:
+        if cancel and client and supervisor.poll() is None:
+            for turn in tuple(client.active):
+                try:
+                    client.request("turn/interrupt", {"threadId": client.thread_id, "turnId": turn}, timeout=4)
+                except (WorkflowError, WebSocketException, OSError):
+                    break
+    finally:
+        control.close()
+        try:
+            supervisor.wait(timeout=SHUTDOWN_GRACE + 5)
+        except subprocess.TimeoutExpired as exc:
+            raise WorkflowError("Codex is still shutting down. Its supervisor is retaining the card lock") from exc
 
 
 @contextmanager
-def app_server(workspace, environment, log_path):
+def supervised_server(endpoint, workspace, environment, log, lease_fd):
+    control_fd, launcher_fd = os.pipe()
+    with os.fdopen(launcher_fd, "wb") as control:
+        try:
+            # The inherited run lease prevents a retry from starting during cleanup.
+            supervisor = subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()), str(control_fd), str(endpoint)],
+                cwd=workspace, env=environment, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                start_new_session=True, pass_fds=(control_fd, lease_fd),
+            )
+        finally:
+            os.close(control_fd)
+        yield supervisor, control
+
+
+@contextmanager
+def app_server(workspace, environment, log_path, *, lease_fd):
     # Codex masks this reserved host directory from its own sandboxed commands.
-    socket_root = Path("/tmp").resolve() / f"codex-daemon-{os.geteuid()}"
+    socket_root = daemon_socket_root()
     socket_root.mkdir(mode=0o700, exist_ok=True)
     info = socket_root.lstat()
     if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != os.geteuid():
         raise WorkflowError("Run the workflow on the Hermes host. Codex's private socket directory is unavailable here")
     with tempfile.TemporaryDirectory(prefix="hermes-kanban-", dir=socket_root) as directory:
         endpoint = Path(directory) / "app.sock"
-        with log_path.open("ab") as log:
-            server = subprocess.Popen(
-                ["codex", "app-server", "--listen", f"unix://{endpoint}"],
-                cwd=workspace, env=environment, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-            )
+        with log_path.open("ab") as log, supervised_server(endpoint, workspace, environment, log, lease_fd) as (supervisor, control):
             client = None
             completed = False
             try:
                 deadline = time.monotonic() + 25
                 while True:
-                    if server.poll() is not None:
+                    if supervisor.poll() is not None:
                         raise WorkflowError(f"Codex app server exited during startup. See {log_path}")
                     try:
                         connection = unix_connect(str(endpoint), open_timeout=1, close_timeout=1, proxy=None)
@@ -228,10 +281,9 @@ def app_server(workspace, environment, log_path):
             except ConnectionClosed as exc:
                 raise WorkflowError(f"The Codex connection closed unexpectedly. See {log_path}") from exc
             finally:
-                # A terminal kill may signal the whole process group. Finish reaping the server.
                 handlers = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGTERM, signal.SIGINT)}
                 try:
-                    stop_server(server, client, cancel=not completed)
+                    stop_server(supervisor, control, client, cancel=not completed)
                 finally:
                     if client:
                         client.connection.close()
@@ -257,3 +309,7 @@ def read_report(message):
         return report
     except (TypeError, ValueError, KeyError):
         return None
+
+
+if __name__ == "__main__":
+    sys.exit(supervise_server(int(sys.argv[1]), Path(sys.argv[2])))
