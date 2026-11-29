@@ -22,6 +22,7 @@ WORKSPACE = Path(__file__).resolve().parents[1]
 HERMES_HOME = WORKSPACE / ".hermes-local"
 SETTINGS_FILE = HERMES_HOME / "dashboard.env"
 MIN_CODEX = (0, 172, 0)
+HERMES_PROVIDER = "openai-codex"
 
 
 def check_prerequisites():
@@ -66,19 +67,21 @@ def read_settings():
 
 def profile_model(profile, env):
     if not (HERMES_HOME / "profiles" / profile / "config.yaml").is_file():
-        return {}
+        return None
     result = subprocess.run(
         ["hermes", "-p", profile, "config", "get", "model", "--json"],
         env={**env, "HERMES_HOME": str(HERMES_HOME)}, stdin=subprocess.DEVNULL,
         capture_output=True, text=True,
     )
     if result.returncode:
-        return {}
+        return None
     try:
         model = json.loads(result.stdout)
     except json.JSONDecodeError:
-        return {}
-    return model if isinstance(model, dict) else {}
+        return None
+    if isinstance(model, dict) and model.get("provider") == HERMES_PROVIDER:
+        return model.get("default")
+    return None
 
 
 def ask(label, default, validate=str):
@@ -156,7 +159,7 @@ def save_settings(settings):
             temp.unlink(missing_ok=True)
 
 
-def prepare_workspace(previous_port, port, provider, developer_model, reviewer_provider, reviewer_model):
+def prepare_workspace(previous_port, port, developer_model, reviewer_model):
     env = {**os.environ, "HERMES_DASHBOARD_AUTOSTART": "0"}
     HERMES_HOME.mkdir(mode=0o700, exist_ok=True)
     subprocess.run(["direnv", "allow", "."], check=True)
@@ -167,15 +170,14 @@ def prepare_workspace(previous_port, port, provider, developer_model, reviewer_p
     subprocess.run([str(python), "-m", "pip", "install", "-r", "workflow/requirements.txt"], check=True)
     subprocess.run([
         "direnv", "exec", ".", str(python), "workflow/kanban.py", "install",
-        "--provider", provider, "--developer-model", developer_model,
-        "--reviewer-provider", reviewer_provider, "--reviewer-model", reviewer_model,
+        "--provider", HERMES_PROVIDER, "--developer-model", developer_model, "--reviewer-model", reviewer_model,
     ], env=env, check=True)
     dashboard_running(HERMES_HOME, port)
     if previous_port != port and dashboard_home(previous_port) == str(HERMES_HOME.resolve()):
         subprocess.run(["direnv", "exec", ".", "hermes", "dashboard", "--stop"], env=env, check=True)
 
 
-def show_next_steps(settings, port, provider, reviewer_provider):
+def show_next_steps(settings, port):
     url, tunnel = dashboard_access(port, settings)
     print(f"\nWorkspace prepared. Dashboard settings saved to {SETTINGS_FILE}")
     print("\nRun these on the Hermes host to load the workspace and start the dashboard.")
@@ -183,8 +185,8 @@ def show_next_steps(settings, port, provider, reviewer_provider):
     print("  direnv exec . true")
     print("\nCheck authentication before running a card. For any Hermes profile that is logged out,")
     print("run the sign-in command it displays through direnv exec .")
-    for profile, selected_provider in (("developer", provider), ("reviewer", reviewer_provider)):
-        print("  " + shlex.join(["direnv", "exec", ".", "hermes", "-p", profile, "auth", "status", selected_provider]))
+    for profile in ("developer", "reviewer"):
+        print("  " + shlex.join(["direnv", "exec", ".", "hermes", "-p", profile, "auth", "status", HERMES_PROVIDER]))
     print('  direnv exec . env CODEX_HOME="$PWD/.hermes-local/codex" codex login status')
     print("\nSign in to Codex if it is logged out.")
     print('  direnv exec . env CODEX_HOME="$PWD/.hermes-local/codex" codex login')
@@ -202,21 +204,19 @@ def main():
         env = check_prerequisites()
         settings = read_settings()
         previous_port, port = select_dashboard(settings)
-        developer = profile_model("developer", env)
-        reviewer = profile_model("reviewer", env)
+        developer_default = profile_model("developer", env) or "gpt-6.1-terra"
+        reviewer_default = profile_model("reviewer", env) or "gpt-6.2-sol"
         print("\nThe installer creates two Hermes agents for the Kanban board.")
         print("  The card coordinator (developer) reads assigned cards and uses Codex to do the work.")
         print("  The reviewer checks the result and approves it or asks for changes.")
-        print("\nChoose a model provider (the service Hermes connects to) and a Hermes model for each agent.")
+        print(f"\nBoth agents use the {HERMES_PROVIDER} provider. Choose a Hermes model for each agent.")
         print("The workflow selects the Codex model separately for each card.")
         print("Press Enter to accept the value in brackets.\n")
-        provider = ask("Model provider for the card coordinator", developer.get("provider") or "openai-codex")
-        developer_model = ask("Hermes model for the card coordinator", developer.get("default") or "gpt-6.1-terra")
-        reviewer_provider = ask("Model provider for the reviewer", reviewer.get("provider") or provider)
-        reviewer_model = ask("Hermes model for the reviewer", reviewer.get("default") or "gpt-6.2-sol")
-        prepare_workspace(previous_port, port, provider, developer_model, reviewer_provider, reviewer_model)
+        developer_model = ask("Hermes model for the card coordinator", developer_default)
+        reviewer_model = ask("Hermes model for the reviewer", reviewer_default)
+        prepare_workspace(previous_port, port, developer_model, reviewer_model)
         save_settings(settings)
-        show_next_steps(settings, port, provider, reviewer_provider)
+        show_next_steps(settings, port)
     except (EOFError, KeyboardInterrupt):
         print("\nInstallation cancelled.", file=sys.stderr)
         return 1
