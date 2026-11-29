@@ -14,7 +14,7 @@ import sys
 
 
 HOST = "127.0.0.1"
-DEFAULT_PORT = 9120
+DEFAULT_PORT = 9119
 LOCK_BUSY = 75
 
 

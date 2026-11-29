@@ -25,7 +25,7 @@ curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --non-i
 
 ## 2. Choose workspace settings
 
-Choose **local** if the browser runs on the Hermes host, or **ssh** if the browser connects through a tunnel from another machine. The dashboard binds to loopback in both modes. The default port is `9120`. If another process owns the port you enter, the installer asks for another. In SSH mode, the installer also asks for the address and login used by your client, the SSH server port, and the forwarded port on your client. Choose a different client port if you already use that port for another tunnel.
+Choose **local** if the browser runs on the Hermes host, or **ssh** if the browser connects through a tunnel from another machine. The dashboard binds to loopback in both modes. The installer suggests Hermes's default port `9119` for a fresh setup and the saved port for an existing checkout. If another process owns the selected port, the installer asks for a free one, such as `9120`. In SSH mode, the installer also asks for the address and login used by your client, the SSH server port, and the forwarded port on your client. Choose a different client port if you already use that port for another tunnel.
 
 Choose a Hermes provider and model for each of the developer and reviewer profiles. The installer prepares the runtime, creates the workflow virtual environment, installs both profiles, and authorizes the checkout's `.envrc` with direnv. Settings, credentials, and Kanban data live in the Git-ignored `.hermes-local/` directory. Commands in `.hermes-local/bin/` take precedence inside the workspace when that directory exists.
 
