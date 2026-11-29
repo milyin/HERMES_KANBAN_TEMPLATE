@@ -80,8 +80,12 @@ def cli(*args):
     return shlex.join([sys.executable, str(SOURCE / "kanban.py"), *map(str, args)])
 
 
-def codex_env():
-    return {**os.environ, "CODEX_HOME": str(hermes_home() / "codex"), "GIT_TERMINAL_PROMPT": "0"}
+def codex_env(workspace=None):
+    env = {**os.environ, "CODEX_HOME": str(hermes_home() / "codex"), "GIT_TERMINAL_PROMPT": "0"}
+    if workspace is not None:
+        # A Hermes scratch directory can sit inside the configuration repository.
+        env["GIT_CEILING_DIRECTORIES"] = str(workspace.parent)
+    return env
 
 
 def cmd_install(args):
@@ -118,6 +122,8 @@ def cmd_install(args):
             ("model.openai_runtime", "auto"), ("terminal.backend", "local"),
         ):
             command([*profile_config, key, value], env=env)
+        if reviewer:
+            command(["hermes", "-p", profile, "skills", "install", "sdlc-review", "--yes"], env=env)
 
     command(["hermes", "config", "set", "kanban.auto_decompose", "false"], env=env)
     command(["hermes", "kanban", "init"], env=env)
@@ -190,10 +196,14 @@ def read_intake(path):
 def codex_instruction(card, intake, work):
     instruction = (
         f"Implement the task for Hermes Kanban card {card['id']} in the current workspace. "
+        "Keep the work and its verification inside this card's workspace. "
         "Report a concise factual summary and verification evidence. Use blocked if the task cannot be completed. "
-        "List deliverable files as paths relative to the workspace. "
-        "Leave the Git checkout clean and publish any task commits for a PR.\n\n"
+        "List deliverable files as paths relative to the workspace.\n\n"
     )
+    if work["repository"]:
+        instruction += "Leave the task's Git checkout clean and publish any task commits for a PR.\n\n"
+    else:
+        instruction += "This card uses a standalone scratch directory. Verify the requested deliverable directly.\n\n"
     if work["target"]:
         pr = work.get("verified_pr") or work["initial_pr"]
         target = f"GitHub target {work['target']}, base branch {work['base_branch']}."
@@ -310,7 +320,7 @@ def cmd_run(args):
             previous = load(directory / "thread.json", {})
             if previous and previous["cwd"] != str(cwd):
                 raise WorkflowError("The saved Codex thread uses a different workspace")
-            with app_server(cwd, codex_env(), run_dir / "app-server.log") as (client, endpoint):
+            with app_server(cwd, codex_env(cwd), run_dir / "app-server.log") as (client, endpoint):
                 thread_id = resume_or_start(client, cwd, args.model, previous)
                 thread = {"thread_id": thread_id, "cwd": str(cwd),
                           "started": thread_id == previous.get("thread_id") and previous.get("started", True)}
@@ -394,7 +404,7 @@ def cmd_resume(args):
             workspace.mkdir(exist_ok=True, mode=0o700)
             options.extend(["--sandbox", "read-only", "--ask-for-approval", "never"])
         os.set_inheritable(lease.fileno(), True)
-        os.execvpe("codex", ["codex", "resume", *options, "-C", str(workspace), thread["thread_id"]], codex_env())
+        os.execvpe("codex", ["codex", "resume", *options, "-C", str(workspace), thread["thread_id"]], codex_env(workspace))
 
 
 def cmd_inspect(args):

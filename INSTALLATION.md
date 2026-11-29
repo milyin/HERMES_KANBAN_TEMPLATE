@@ -28,24 +28,16 @@ The dashboard starts in the background on loopback and direnv prints the SSH tun
 
 ## 3. Configure Hermes and start Kanban
 
-Run `direnv allow` from the repository root. Once the shell loads `.envrc`, run `hermes pm install` to prepare the local runtime and `hermes model` to select a model and authenticate with its provider. [Hermes quickstart](https://hermes-agent.nousresearch.com/docs/getting-started/quickstart)
+Run `direnv allow` from the repository root. Once the shell loads `.envrc`, run `hermes pm install` to prepare the local runtime. Run `hermes model` if you still need to select a model or authenticate with its provider. [Hermes quickstart](https://hermes-agent.nousresearch.com/docs/getting-started/quickstart)
 
 ```bash
 hermes config set terminal.cwd "$PWD"
 hermes config set kanban.auto_decompose false
 hermes kanban init
-hermes gateway run
+hermes gateway status
 ```
 
-With automatic decomposition disabled, cards in Triage wait for you to decide what to do. On an existing installation, set `kanban.auto_decompose` to `false` using the same command. The gateway picks it up on the next dispatcher tick.
-
-Leave the gateway running. In a second terminal at the repository root, queue a test card for the `default` profile and check that it reaches `done`. [Hermes Kanban guide](https://hermes-agent.nousresearch.com/docs/user-guide/features/kanban)
-
-```bash
-hermes kanban create "Verify Kanban worker" --assignee default \
-  --body "Complete this card with a short confirmation. No file changes are needed."
-hermes kanban list
-```
+If the gateway is stopped, run `hermes gateway run` and leave it running. Open a second terminal at the repository root for the remaining steps. With automatic decomposition disabled, cards in Triage wait for you to decide what to do. [Hermes Kanban guide](https://hermes-agent.nousresearch.com/docs/user-guide/features/kanban)
 
 ## 4. Install the developer and reviewer profiles
 
@@ -56,11 +48,11 @@ sudo apt install python3-venv gh
 python3 -m venv .hermes-local/workflow-venv
 .hermes-local/workflow-venv/bin/pip install -r workflow/requirements.txt
 .hermes-local/workflow-venv/bin/python workflow/kanban.py install \
-  --provider openai-codex --developer-model gpt-5.4-mini --reviewer-model gpt-6.2-sol
-CODEX_HOME="$PWD/.hermes-local/codex" codex login
+  --provider openai-codex --developer-model gpt-6.1-terra --reviewer-model gpt-6.2-sol
+CODEX_HOME="$PWD/.hermes-local/codex" codex login status
 ```
 
-Run the installer again after pulling workflow changes. Use `--reviewer-provider` if the reviewer uses a different Hermes provider. Configure Hermes credentials with `hermes model` or `hermes auth` as needed. The shared Codex home uses its own login and permission settings.
+If Codex reports no login, run `CODEX_HOME="$PWD/.hermes-local/codex" codex login`. The shared Codex home uses separate credentials and permission settings. The installer also restores Hermes’s bundled `sdlc-review` skill for the reviewer. Run the installer again after pulling workflow changes. Use `--reviewer-provider` if the reviewer uses a different Hermes provider.
 
 For local PR work, sign in with `gh auth login` and configure Git credentials with `gh auth setup-git`. The account needs access to the target GitHub repository and a writable head branch. Configure `.hermes-local/codex/config.toml` for the workspace, network destinations, and Git metadata writes that the jobs require. The usual `:workspace` profile protects `.git`, so publishing with shell Git needs an explicit write grant to the appropriate Git metadata. Linked worktrees may use metadata outside the checkout. [Codex permission profiles](https://learn.chatgpt.com/docs/permissions)
 
@@ -89,5 +81,14 @@ enabled = true
 ## 5. Run a card
 
 Create a card in the dashboard or with `hermes kanban create` and assign one of the three developer profiles in the [workflow specification](doc/WORKFLOW.md). Give a clear goal and expected deliverable. Include the repository and branch for repository work and the PR URL when updating one. For longer tasks or operator sessions, set an appropriate card runtime limit.
+
+To verify a fresh installation, create a card that exercises the developer, Codex, and reviewer without needing GitHub access. Check that it reaches Done.
+
+```bash
+hermes kanban create "Verify Hermes Codex workflow" --assignee dev-codex-sol-6-2 \
+  --workspace scratch --max-runtime 5m \
+  --body "Explain in one sentence why six times seven equals 42. The sentence is the deliverable. No repository or PR is needed."
+hermes kanban list
+```
 
 When the developer posts a live attach command, run it on the Hermes host to join that Codex thread. Use the saved resume command after the worker stops. If Hermes has cleaned up the original workspace, the saved conversation opens read-only. After the operator disconnects and Codex is idle, Hermes hands the result to `reviewer`. Review approval completes the card.
