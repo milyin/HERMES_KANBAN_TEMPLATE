@@ -105,9 +105,8 @@ def cmd_install(args):
     codex_config = home / "codex" / "config.toml"
     if not codex_config.exists():
         write_file(codex_config, 'default_permissions = ":workspace"\n')
-    for name in ("codex_session.py", "repository.py", "kanban.py", "developer.md", "reviewer.md", "requirements.txt"):
+    for name in ("codex_session.py", "repository.py", "kanban.py"):
         write_file(destination / name, (SOURCE / name).read_text())
-    write_file(destination / "operator-launcher.sh", f'#!/usr/bin/env bash\nexec {launcher} "$@"\n')
 
     for profile in ("developer", "reviewer"):
         reviewer = profile == "reviewer"
@@ -124,16 +123,12 @@ def cmd_install(args):
         write_file(directory / "SOUL.md", text)
         command(["hermes", "profile", "install", str(directory), "--force", "--yes"], env=env)
         profile_config = ["hermes", "-p", profile, "config", "set"]
-        for key, value in (
-            ("model.provider", provider), ("model.default", model),
-            ("model.openai_runtime", "auto"), ("terminal.backend", "local"),
-        ):
+        for key, value in (("model.provider", provider), ("model.default", model)):
             command([*profile_config, key, value], env=env)
         if reviewer:
             command(["hermes", "-p", profile, "skills", "install", "sdlc-review", "--yes"], env=env)
 
     command(["hermes", "config", "set", "kanban.auto_decompose", "false"], env=env)
-    command(["hermes", "kanban", "init"], env=env)
     print(f"Installed developer and reviewer in {home}")
 
 
@@ -175,6 +170,11 @@ def files_for_run(directory, run_id):
     return run_dir
 
 
+def operator_session_command(args):
+    board = () if args.board == "default" else ("--board", args.board)
+    return shlex.join(["./workflow/session.sh", args.card, *board])
+
+
 def cmd_prepare(args):
     directory = card_dir(args)
     card, _ = read_card(args)
@@ -190,6 +190,7 @@ def cmd_prepare(args):
         "intake_path": str(run_dir / "intake.json"),
         "description_path": str(description_path),
         "description_command": f'{read_description} && test -n "$kanban_description" && {edit} --body="$kanban_description"',
+        "operator_command": operator_session_command(args),
         "run_command": cli("run", *model_arg, args.card, run_id, *board),
         "session_command": cli("session", args.card, run_id, *board),
         "result_path": str(run_dir / "result.json"),
@@ -424,8 +425,7 @@ def cmd_session(args):
     directory = card_dir(args)
     result_path = files_for_run(directory, args.run_id) / "result.json"
     deadline = time.monotonic() + 15
-    board = () if args.board == "default" else ("--board", args.board)
-    session = shlex.join(["./workflow/session.sh", args.card, *board])
+    session = operator_session_command(args)
     while True:
         live = load(directory / "live.json", {})
         thread = load(directory / "thread.json", {})

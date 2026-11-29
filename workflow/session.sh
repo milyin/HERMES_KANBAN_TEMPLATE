@@ -17,10 +17,12 @@ case ${1:-} in
 esac
 
 workspace=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-runtime="${HERMES_HOME:-$workspace/.hermes-local}/kanban-workflow/operator-launcher.sh"
-if [[ ! -r "$runtime" ]]; then
+workflow_home="${HERMES_HOME:-$workspace/.hermes-local}"
+python="${HERMES_WORKFLOW_PYTHON:-$workflow_home/workflow-venv/bin/python}"
+runtime="$workflow_home/kanban-workflow/kanban.py"
+if [[ ! -x "$python" || ! -r "$runtime" ]]; then
     printf 'Install or update the Hermes Kanban workflow using INSTALLATION.md.\n' >&2
     exit 1
 fi
 
-HERMES_KANBAN_BOARD=default exec bash "$runtime" connect "$@"
+HERMES_KANBAN_BOARD=default exec "$python" "$runtime" connect "$@"

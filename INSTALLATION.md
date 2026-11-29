@@ -8,7 +8,7 @@ Run outside the repository so Hermes installs to its usual location.
 
 ```bash
 sudo apt update
-sudo apt install ca-certificates curl direnv git libatomic1 python3 util-linux
+sudo apt install ca-certificates curl direnv git libatomic1 python3 python3-venv util-linux
 curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --non-interactive
 ```
 
@@ -26,25 +26,15 @@ The repository's `.envrc` keeps Hermes settings, credentials, and the Kanban boa
 
 The dashboard starts in the background on loopback and direnv prints the SSH tunnel command. Its Files tab is rooted at the repository.
 
-## 3. Configure Hermes and start Kanban
+## 3. Configure Hermes
 
 Run `direnv allow` from the repository root. Once the shell loads `.envrc`, run `hermes pm install` to prepare the local runtime. Run `hermes model` if you still need to select a model or authenticate with its provider. [Hermes quickstart](https://hermes-agent.nousresearch.com/docs/getting-started/quickstart)
 
-```bash
-hermes config set terminal.cwd "$PWD"
-hermes config set kanban.auto_decompose false
-hermes kanban init
-hermes gateway status
-```
-
-If the gateway is stopped, run `hermes gateway run` and leave it running. Open a second terminal at the repository root for the remaining steps. With automatic decomposition disabled, cards in Triage wait for you to decide what to do. [Hermes Kanban guide](https://hermes-agent.nousresearch.com/docs/user-guide/features/kanban)
-
 ## 4. Install the developer and reviewer profiles
 
-Install Codex CLI 0.172 or later. Install `python3-venv` and, for GitHub PR tasks, `gh`. Choose two models available from your Hermes provider. The first is the inexpensive coordinator used by all developer profiles and the second is the review model. The coding models come from the developer profile names. [Codex installation](https://learn.chatgpt.com/docs/quickstart)
+Install Codex CLI 0.172 or later. Choose two models available from your Hermes provider, one for the developer coordinator and one for the reviewer. [Codex installation](https://learn.chatgpt.com/docs/quickstart)
 
 ```bash
-sudo apt install python3-venv gh
 python3 -m venv .hermes-local/workflow-venv
 .hermes-local/workflow-venv/bin/pip install -r workflow/requirements.txt
 .hermes-local/workflow-venv/bin/python workflow/kanban.py install \
@@ -52,9 +42,9 @@ python3 -m venv .hermes-local/workflow-venv
 CODEX_HOME="$PWD/.hermes-local/codex" codex login status
 ```
 
-If Codex reports no login, run `CODEX_HOME="$PWD/.hermes-local/codex" codex login`. The shared Codex home uses separate credentials and permission settings. The installer also restores Hermes’s bundled `sdlc-review` skill for the reviewer. Run the installer again after pulling workflow changes. Use `--reviewer-provider` if the reviewer uses a different Hermes provider.
+If Codex reports no login, run `CODEX_HOME="$PWD/.hermes-local/codex" codex login`. The shared Codex home uses separate credentials and permission settings. The installer installs Hermes’s bundled `sdlc-review` skill for the reviewer and disables automatic card decomposition. Use `--reviewer-provider` if the reviewer uses a different Hermes provider.
 
-For local PR work, sign in with `gh auth login` and configure Git credentials with `gh auth setup-git`. The account needs access to the target GitHub repository and a writable head branch. Configure `.hermes-local/codex/config.toml` for the workspace, network destinations, and Git metadata writes that the jobs require. The usual `:workspace` profile protects `.git`, so publishing with shell Git needs an explicit write grant to the appropriate Git metadata. Linked worktrees may use metadata outside the checkout. [Codex permission profiles](https://learn.chatgpt.com/docs/permissions)
+For local GitHub PR work, install `gh` with `sudo apt install gh`, sign in with `gh auth login`, and configure Git credentials with `gh auth setup-git`. The account needs access to the target GitHub repository and a writable head branch. Configure `.hermes-local/codex/config.toml` for the workspace, network destinations, and Git metadata writes that the jobs require. The usual `:workspace` profile protects `.git`, so publishing with shell Git needs an explicit write grant to the appropriate Git metadata. Linked worktrees may use metadata outside the checkout. [Codex permission profiles](https://learn.chatgpt.com/docs/permissions)
 
 For scratch clones using GitHub over HTTPS, this example covers GitHub source and releases, common Actions downloads, and Rust dependencies and toolchains. Merge the settings into the existing `.hermes-local/codex/config.toml`. The scoped glob covers the changing Azure Blob hostnames used by Actions. Add exact hostnames for other destinations requested on blocked cards when the task needs them. [GitHub runner endpoints](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#communication-requirements-for-github-hosted-runners) · [Cargo registry](https://doc.rust-lang.org/cargo/reference/registry-index.html) · [Rustup downloads](https://rust-lang.github.io/rustup/environment-variables.html)
 
@@ -91,6 +81,8 @@ enabled = true
 
 ## 5. Run a card
 
+If the workspace gateway is stopped, run `hermes gateway run` from the repository root and leave it running. Use the dashboard or a second terminal for the board. Cards in Triage wait for you to decide what to do. [Hermes Kanban guide](https://hermes-agent.nousresearch.com/docs/user-guide/features/kanban)
+
 Create a card in the dashboard or with `hermes kanban create` and assign it to `developer`. Give a clear goal and expected deliverable. Include the repository and branch for repository work and the PR URL when updating one. For longer tasks or operator sessions, set an appropriate card runtime limit.
 
 To select a Codex model, post a standalone comment such as `model: gpt-6.2-astra` in the dashboard before assigning or unblocking the card. The launcher passes the latest selection to Codex on the next developer run. With no selection or an empty `model:` comment, it uses `gpt-6.2-sol`. If Codex rejects the requested model, the launcher tries `gpt-6.2-sol` once. The card's built-in **Model** field controls Hermes.
@@ -114,4 +106,4 @@ hermes kanban create "Verify Hermes Codex workflow" --assignee developer \
 hermes kanban list
 ```
 
-From the workflow repository root on the Hermes host, run `./workflow/session.sh CARD_ID`. It connects to the live Codex session or resumes the saved session after the worker stops. It uses the `default` board unless you pass `--board BOARD`. If Hermes has cleaned up the original workspace, the saved conversation opens read-only. After the operator disconnects and Codex is idle, Hermes hands the result to `reviewer`. Review approval completes the card.
+From the workflow repository root on the Hermes host, run `./workflow/session.sh CARD_ID`. It connects to the live Codex session or resumes the saved session after the worker stops. It uses the `default` board unless you pass `--board BOARD`. If you installed the workflow with a Python interpreter outside `$HERMES_HOME/workflow-venv/bin/`, set `HERMES_WORKFLOW_PYTHON` to that interpreter's path. If Hermes has cleaned up the original workspace, the saved conversation opens read-only. After the operator disconnects and Codex is idle, Hermes hands the result to `reviewer`. Review approval completes the card.
