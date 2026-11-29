@@ -161,31 +161,32 @@ def main():
     home = Path(os.environ["HERMES_HOME"]).resolve()
     log = home / "cache" / "dashboard.log"
 
-    if not all(shutil.which(command) for command in ("hermes", "flock")):
-        print("Hermes dashboard not started: hermes and flock are required.", file=sys.stderr)
-        return 1
+    status = 0
+    if os.environ.get("HERMES_DASHBOARD_AUTOSTART") != "0":
+        try:
+            if not all(shutil.which(command) for command in ("hermes", "flock")):
+                raise RuntimeError("hermes and flock are required")
+            start_dashboard(workspace, home, port, log)
+        except DashboardPortInUse as error:
+            print(f"Hermes dashboard not started: {error} "
+                  f"Set HERMES_DASHBOARD_PORT in {home / 'dashboard.env'}.", file=sys.stderr)
+            status = 1
+        except (OSError, RuntimeError) as error:
+            print(f"Hermes dashboard not started: {error}", file=sys.stderr)
+            status = 1
 
-    try:
-        start_dashboard(workspace, home, port, log)
-    except DashboardPortInUse as error:
-        print(f"Hermes dashboard not started: {error} "
-              f"Set HERMES_DASHBOARD_PORT in {home / 'dashboard.env'}.", file=sys.stderr)
-        return 1
-    except (OSError, RuntimeError) as error:
-        print(f"Hermes dashboard not started: {error}", file=sys.stderr)
-        return 1
-
-    print(f"Hermes dashboard URL http://{HOST}:{port}/kanban (server log: {log})", file=sys.stderr)
     try:
         url, tunnel = dashboard_access(port, os.environ)
     except ValueError:
         print("HERMES_DASHBOARD_SSH_PORT and HERMES_DASHBOARD_FORWARD_PORT must be ports from 1 to 65535.",
               file=sys.stderr)
-        return 1
+        url, tunnel = f"http://{HOST}:{port}/kanban", None
+        status = 1
     if tunnel:
-        print(f"For remote access, run this on your client and keep SSH running.\n  {tunnel}\n  Open {url}",
-              file=sys.stderr)
-    return 0
+        print(f"For remote access, run this on your client and keep SSH running.\n  {tunnel}", file=sys.stderr)
+    label = "Configured Hermes dashboard URL" if status else "Hermes dashboard URL"
+    print(f"{label} {url} (server log: {log})", file=sys.stderr)
+    return status
 
 
 if __name__ == "__main__":
