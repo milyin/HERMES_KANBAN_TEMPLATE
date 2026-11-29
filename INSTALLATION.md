@@ -108,4 +108,4 @@ hermes kanban create "Verify Hermes Codex workflow" --assignee dev-codex-sol-6-2
 hermes kanban list
 ```
 
-Run the commands on the card from the workflow repository root on the Hermes host. Use `./workflow/session.sh attach CARD_ID` during a live run and `./workflow/session.sh resume CARD_ID` after the worker stops. Both commands use the `default` board unless you pass `--board BOARD`. If Hermes has cleaned up the original workspace, the saved conversation opens read-only. After the operator disconnects and Codex is idle, Hermes hands the result to `reviewer`. Review approval completes the card.
+From the workflow repository root on the Hermes host, run `./workflow/session.sh CARD_ID`. It connects to the live Codex session or resumes the saved session after the worker stops. It uses the `default` board unless you pass `--board BOARD`. If Hermes has cleaned up the original workspace, the saved conversation opens read-only. After the operator disconnects and Codex is idle, Hermes hands the result to `reviewer`. Review approval completes the card.

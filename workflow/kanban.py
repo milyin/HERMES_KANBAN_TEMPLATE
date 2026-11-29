@@ -383,18 +383,16 @@ def cmd_session(args):
     result_path = files_for_run(directory, args.run_id) / "result.json"
     deadline = time.monotonic() + 15
     board = () if args.board == "default" else ("--board", args.board)
-    target = (args.card, *board)
-    resume = shlex.join(["./workflow/session.sh", "resume", *target])
+    session = shlex.join(["./workflow/session.sh", args.card, *board])
     while True:
         live = load(directory / "live.json", {})
         thread = load(directory / "thread.json", {})
         if live.get("run_id") == args.run_id and live.get("accepting") and Path(live["socket"]).is_socket():
-            attach = shlex.join(["./workflow/session.sh", "attach", *target])
-            emit({"status": "active", "attach_command": attach,
-                  "resume_command": resume, "thread_id": live["thread_id"]})
+            emit({"status": "active", "operator_command": session, "thread_id": live["thread_id"]})
             return
         if result_path.exists():
-            emit({"status": "finished", "resume_command": resume if thread else None})
+            command = session if thread and thread.get("started", True) else None
+            emit({"status": "finished", "operator_command": command})
             return
         if time.monotonic() >= deadline:
             emit({"status": "starting"})
@@ -402,13 +400,12 @@ def cmd_session(args):
         time.sleep(0.25)
 
 
-def cmd_attach(args):
-    directory = card_dir(args)
+def attach_live(directory):
     with (directory / "operator.lock").open("a") as lease:
         with lock(directory / "join.lock"):
             live = load(directory / "live.json", {})
             if not live.get("accepting") or not Path(live["socket"]).is_socket():
-                raise WorkflowError("The card has no live attachable session. Use its saved resume command")
+                return
             try:
                 fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
@@ -420,25 +417,34 @@ def cmd_attach(args):
         os.execvpe("codex", ["codex", "--remote", f"unix://{live['socket']}", "resume", live["thread_id"]], env)
 
 
-def cmd_resume(args):
+def resume_saved(directory, lease):
+    thread = load(directory / "thread.json")
+    if not thread or not thread.get("started", True):
+        raise WorkflowError("This card has no saved Codex thread")
+    workspace = Path(thread["cwd"])
+    options = ["--no-daemon"]
+    if not workspace.is_dir():
+        print(f"Original workspace cleaned up: {workspace}. Opening the saved conversation read-only.", file=sys.stderr)
+        workspace = directory / "inspection"
+        workspace.mkdir(exist_ok=True, mode=0o700)
+        options.extend(["--sandbox", "read-only", "--ask-for-approval", "never"])
+    os.set_inheritable(lease.fileno(), True)
+    os.execvpe("codex", ["codex", "resume", *options, "-C", str(workspace), thread["thread_id"]], codex_env(workspace))
+
+
+def cmd_connect(args):
     directory = card_dir(args)
-    with (directory / "run.lock").open("a") as lease:
-        try:
-            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise WorkflowError("This card has a running launcher. Use the attach command for live access") from exc
-        thread = load(directory / "thread.json")
-        if not thread:
-            raise WorkflowError("This card has no saved Codex thread")
-        workspace = Path(thread["cwd"])
-        options = ["--no-daemon"]
-        if not workspace.is_dir():
-            print(f"Original workspace cleaned up: {workspace}. Opening the saved conversation read-only.", file=sys.stderr)
-            workspace = directory / "inspection"
-            workspace.mkdir(exist_ok=True, mode=0o700)
-            options.extend(["--sandbox", "read-only", "--ask-for-approval", "never"])
-        os.set_inheritable(lease.fileno(), True)
-        os.execvpe("codex", ["codex", "resume", *options, "-C", str(workspace), thread["thread_id"]], codex_env(workspace))
+    deadline = time.monotonic() + 15
+    while True:
+        # A free run lock lets us resume exclusively, even if a dead worker left live.json.
+        with lock(directory / "run.lock", blocking=False) as lease:
+            if lease is not None:
+                resume_saved(directory, lease)
+                return
+        attach_live(directory)
+        if time.monotonic() >= deadline:
+            raise WorkflowError("The card's Codex session is busy. Retry when the worker has finished starting or stopping, or the other operator has exited")
+        time.sleep(0.25)
 
 
 def cmd_inspect(args):
@@ -472,8 +478,9 @@ def main():
     install.add_argument("--reviewer-provider")
     install.set_defaults(handler=cmd_install)
     for name, handler in (("prepare", cmd_prepare), ("run", cmd_run), ("session", cmd_session),
-                          ("attach", cmd_attach), ("resume", cmd_resume), ("inspect", cmd_inspect)):
-        sub = subcommands.add_parser(name)
+                          ("connect", cmd_connect), ("inspect", cmd_inspect)):
+        aliases = ["attach", "resume"] if name == "connect" else []
+        sub = subcommands.add_parser(name, aliases=aliases)
         if name in ("prepare", "run"):
             sub.add_argument("model", choices=MODELS.values())
         sub.add_argument("card")
