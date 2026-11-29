@@ -1,6 +1,6 @@
 # Hermes Kanban setup
 
-Run the installer from the repository root. It checks prerequisites, asks how you will connect, and prepares the Hermes runtime and workflow profiles for this checkout.
+After enabling the Bash direnv hook, enter the repository and wait for the shell prompt. Run the installer from the repository root. It checks prerequisites, asks how you will connect, and prepares the Hermes runtime and workflow profiles for this checkout.
 
 ```bash
 ./install.sh
@@ -23,6 +23,12 @@ If you need to install Hermes, run its installer outside this repository. [Herme
 curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --non-interactive
 ```
 
+Enable the direnv hook in the current Bash terminal before running the installer. Add the same line to `~/.bashrc` to enable it in new terminals. [direnv shell setup](https://direnv.net/docs/hook.html)
+
+```bash
+eval "$(direnv hook bash)"
+```
+
 ## 2. Choose workspace settings
 
 Choose **local** if the browser runs on the Hermes host, or **ssh** if the browser connects through a tunnel from another machine. The dashboard binds to loopback in both modes. The installer suggests Hermes's default port `9119` for a fresh setup and the saved port for an existing checkout. If another process owns the selected port, the installer asks for a free one, such as `9120`. In SSH mode, the installer also asks for the address and login used by your client, the SSH server port, and the forwarded port on your client. Choose a different client port if you already use that port for another tunnel.
@@ -37,15 +43,9 @@ The installer saves dashboard settings to `.hermes-local/dashboard.env`. Run the
 
 ## 3. Start the dashboard and sign in
 
-Follow the commands printed by the installer. `direnv exec . true` loads the workspace and starts its dashboard in the background. If you chose SSH access, run the printed tunnel command on your client and leave it running while you use the dashboard. The Files tab opens at the repository root. Dashboard startup errors are logged to `.hermes-local/cache/dashboard.log`.
+When the shell prompt returns after installation, direnv starts the dashboard in the background and directs `hermes` and `codex` to this checkout's settings and credentials. If you chose SSH access, run the printed tunnel command on your client and leave it running while using the dashboard. The Files tab opens at the repository root. Dashboard startup errors are logged to `.hermes-local/cache/dashboard.log`.
 
-To load the workspace automatically in Bash, add the following line to `~/.bashrc`, reopen your terminal, and run commands from the checkout. [direnv shell setup](https://direnv.net/docs/hook.html)
-
-```bash
-eval "$(direnv hook bash)"
-```
-
-Check authentication for both Hermes profiles and sign in to the checkout's Codex home before assigning your first card. The printed commands use `direnv exec .` so they also work without a shell hook. The installer installs Hermes’s bundled `sdlc-review` skill for the reviewer and disables automatic card decomposition.
+Run the authentication commands printed by the installer from the checkout. Check both Hermes profiles and run `codex login` if the workspace Codex CLI is logged out. The installer installs Hermes’s bundled `sdlc-review` skill for the reviewer and disables automatic card decomposition.
 
 ## 4. Optional GitHub setup
 
@@ -86,7 +86,7 @@ enabled = true
 
 ## 5. Run a card
 
-If the workspace gateway is stopped, run `direnv exec . hermes gateway run` from the repository root and leave it running. Use the dashboard or a second terminal for the board. The remaining examples assume the shell hook has loaded the workspace. With no shell hook, prefix the `hermes` commands below with `direnv exec .`. Cards in Triage wait for you to decide what to do. [Hermes Kanban guide](https://hermes-agent.nousresearch.com/docs/user-guide/features/kanban)
+If the workspace gateway is stopped, run `hermes gateway run` from the repository root and leave it running. Use the dashboard or a second terminal for the board. Cards in Triage wait for you to decide what to do. [Hermes Kanban guide](https://hermes-agent.nousresearch.com/docs/user-guide/features/kanban)
 
 Create a card in the dashboard or with `hermes kanban create` and assign it to `developer`. Give a clear goal and expected deliverable. Include the repository and branch for repository work and the PR URL when updating one. For longer tasks or operator sessions, set an appropriate card runtime limit.
 

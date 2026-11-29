@@ -40,6 +40,15 @@ def check_prerequisites():
     if missing:
         raise RuntimeError("Missing prerequisites: " + ", ".join(missing))
 
+    envrc = env.get("DIRENV_FILE")
+    if not envrc or not env.get("DIRENV_DIFF") or Path(envrc).resolve() != WORKSPACE / ".envrc":
+        raise RuntimeError(
+            "The Bash direnv hook must process this checkout before installation.\n"
+            "Enable it from the repository root in your interactive Bash shell.\n"
+            '  eval "$(direnv hook bash)"\n'
+            "When the shell prompt returns, run ./install.sh again."
+        )
+
     def probe(*command):
         result = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
@@ -188,18 +197,16 @@ def prepare_workspace(previous_port, port, developer_model, reviewer_model, code
 def show_next_steps(settings, port):
     url, tunnel = dashboard_access(port, settings)
     print(f"\nWorkspace prepared. Dashboard settings saved to {SETTINGS_FILE}")
-    print("\nRun these on the Hermes host to load the workspace and start the dashboard.")
-    print(f"  {shlex.join(['cd', str(WORKSPACE)])}")
-    print("  direnv exec . true")
-    print("\nCheck authentication before running a card. For any Hermes profile that is logged out,")
-    print("run the sign-in command it displays through direnv exec .")
+    print("\nDirenv loads the workspace and starts the dashboard when the shell prompt returns.")
+    print("Check authentication before running a card. If a Hermes profile is logged out,")
+    print("run the sign-in command it displays.")
     for profile in ("developer", "reviewer"):
-        print("  " + shlex.join(["direnv", "exec", ".", "hermes", "-p", profile, "auth", "status", HERMES_PROVIDER]))
-    print('  direnv exec . env CODEX_HOME="$PWD/.hermes-local/codex" codex login status')
+        print("  " + shlex.join(["hermes", "-p", profile, "auth", "status", HERMES_PROVIDER]))
+    print("  codex login status")
     print("\nSign in to Codex if it is logged out.")
-    print('  direnv exec . env CODEX_HOME="$PWD/.hermes-local/codex" codex login')
+    print("  codex login")
     print("\nIf the workspace gateway is stopped, start it and leave it running.")
-    print("  direnv exec . hermes gateway run")
+    print("  hermes gateway run")
     if tunnel:
         print(f"\nRun this on your client machine and leave the tunnel open.\n  {tunnel}")
     print(f"\nOpen {url}")
