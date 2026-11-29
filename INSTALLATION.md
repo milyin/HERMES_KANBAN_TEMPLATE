@@ -8,7 +8,7 @@ Run the installer in a Bash terminal from the project directory. It checks prere
 
 ## 1. Prerequisites
 
-Install Bash, Git, `flock`, Python 3.9 or later with `venv` and `ensurepip`, and [Codex CLI](https://learn.chatgpt.com/docs/quickstart) 0.172.0 or later. Hermes must support `hermes pm install` and `hermes dashboard --isolated`. You can reuse an existing Hermes installation. Direnv is optional for automatic loading.
+Install Bash, Git, `flock`, Python 3.9 or later with `venv` and `ensurepip`, and [Codex CLI](https://learn.chatgpt.com/docs/quickstart) 0.172.0 or later. Hermes must support `hermes pm install`, `hermes dashboard --isolated`, and `hermes kanban boards set-default-workdir`. You can reuse an existing Hermes installation. Direnv is optional for automatic loading.
 
 Use APT to install the system packages on Debian or Ubuntu, including WSL.
 
@@ -30,6 +30,8 @@ Choose **local** if the browser runs on the Hermes host, or **ssh** if the brows
 Both Hermes agents use the `openai-codex` provider. Choose a Hermes model for each agent. The card coordinator (`developer`) reads assigned cards and uses Codex to do the work. The `reviewer` checks the result and approves it or asks for changes.
 
 Choose a default Codex model for developer jobs. To override it for one job, put a line such as `model: gpt-6.2-astra` in the card description.
+
+For worktree cards on the `default` board, enter the path to the project’s Git checkout on the Hermes host. The checkout must have a commit. Choose the repository the cards will work on. The template checkout is appropriate for cards about this template. Press Enter to keep a valid existing board default on reinstall, or type `none` to leave the board without a fallback checkout.
 
 The installer prepares the runtime, creates the workflow virtual environment, and installs both profiles. Settings, credentials, and Kanban data live in the Git-ignored `.hermes-local/` directory. Commands in `.hermes-local/bin/` take precedence inside the workspace when that directory exists.
 
@@ -113,6 +115,8 @@ If the workspace gateway is stopped, run `hermes gateway run` from the repositor
 
 Create a card in the dashboard or with `hermes kanban create` and assign it to `developer`. Give a clear goal and expected deliverable. Include the repository and branch for repository work and the PR URL when updating one. For longer tasks or operator sessions, set an appropriate card runtime limit.
 
+A worktree card uses its board's configured checkout when no repository path is given. Hermes creates a separate branch and checkout under that repository's `.worktrees/` directory. For a different repository on the same board, pass `--workspace worktree:/absolute/path/to/checkout` when creating the card. If you handle several repositories regularly, give each repository its own board and default checkout. To change an existing board's checkout from the project shell, run `hermes kanban boards set-default-workdir BOARD /absolute/path/to/checkout`.
+
 Add a standalone line such as `model: gpt-6.2-astra` to the card description to select the Codex model for the next developer run. This line takes precedence over operator comments. With no description override, the latest standalone `model:` operator comment selects the model. An empty `model:` comment clears the comment override. If there is no override, or if Codex rejects it, the launcher uses the default chosen during installation. The card's built-in **Model** field controls Hermes.
 
 ```bash
@@ -133,5 +137,15 @@ hermes kanban create "Verify Hermes Codex workflow" --assignee developer \
   --body "Explain in one sentence why six times seven equals 42. The sentence is the deliverable. No repository or PR is needed."
 hermes kanban list
 ```
+
+If you configured a worktree checkout, also run a card with `--workspace worktree` and no path to test the board default. Use a checkout with a configured remote and access to the starting branch. Replace the example repository and branch with yours.
+
+```bash
+hermes kanban --board default create "Verify worktree setup" --assignee developer \
+  --workspace worktree --max-runtime 5m \
+  --body "Use owner/repo and its main branch. Report the HEAD commit and one tracked file. Leave the checkout clean."
+```
+
+Check that the card uses a linked checkout under the configured repository's `.worktrees/` directory and reaches Done.
 
 From the workflow repository root on the Hermes host, run `./workflow/session.sh CARD_ID`. It connects to the live Codex session or resumes the saved session after the worker stops. It uses the `default` board unless you pass `--board BOARD`. If you installed the workflow with a Python interpreter outside `$HERMES_HOME/workflow-venv/bin/`, set `HERMES_WORKFLOW_PYTHON` to that interpreter's path. If Hermes has cleaned up the original workspace, the saved conversation opens read-only. After the operator disconnects and Codex is idle, Hermes hands the result to `reviewer`. Review approval completes the card.

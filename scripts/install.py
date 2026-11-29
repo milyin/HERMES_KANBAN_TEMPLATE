@@ -50,6 +50,7 @@ def check_prerequisites():
     if "--isolated" not in probe("hermes", "dashboard", "--help"):
         raise RuntimeError("Upgrade Hermes to a version with hermes dashboard --isolated support.")
     probe("hermes", "pm", "install", "--help")
+    probe("hermes", "kanban", "boards", "set-default-workdir", "--help")
     version = re.search(r"\bcodex-cli (\d+)\.(\d+)\.(\d+)", probe("codex", "--version"))
     if not version or tuple(map(int, version.groups())) < MIN_CODEX:
         raise RuntimeError("Codex CLI 0.172.0 or later is required.")
@@ -81,8 +82,9 @@ def profile_model(profile, env):
 
 
 def ask(label, default, validate=str):
+    prompt = f"{label} [{default}]" if default else label
     while True:
-        value = input(f"{label} [{default}]: ").strip() or str(default)
+        value = input(f"{prompt}: ").strip() or str(default)
         try:
             return validate(value)
         except (ValueError, DashboardPortInUse) as error:
@@ -112,6 +114,25 @@ def codex_model_id(value):
     if len(value.split()) != 1 or value.startswith("-"):
         raise ValueError("Enter a single Codex model ID.")
     return value
+
+
+def worktree_repository(value):
+    if value == "none":
+        return None
+    if not value:
+        raise ValueError("Enter a local Git checkout path or type none.")
+    try:
+        path = Path(value).expanduser()
+    except RuntimeError as error:
+        raise ValueError(str(error)) from error
+    git = ["git", "-C", str(path), "rev-parse"]
+    root = subprocess.run([*git, "--show-toplevel"], capture_output=True, text=True)
+    if root.returncode:
+        raise ValueError("Enter a directory inside a local Git checkout.")
+    head = subprocess.run([*git, "--verify", "--quiet", "HEAD^{commit}"], capture_output=True)
+    if head.returncode:
+        raise ValueError("Choose a Git checkout with at least one commit.")
+    return str(Path(root.stdout.rstrip("\n")).resolve())
 
 
 def select_dashboard(settings):
@@ -166,6 +187,13 @@ def prepare_workspace(previous_port, port, developer_model, reviewer_model, code
     workspace_shell = ["bash", "-c", 'source ./.hermes-env.sh && exec "$@"', "hermes-setup"]
     HERMES_HOME.mkdir(mode=0o700, exist_ok=True)
     subprocess.run([*workspace_shell, "hermes", "pm", "install"], env=env, check=True)
+    boards = json.loads(subprocess.check_output(
+        [*workspace_shell, "hermes", "kanban", "boards", "list", "--json"], env=env, text=True,
+    ))
+    current_repo = next(board["default_workdir"] for board in boards if board["slug"] == "default")
+    print("\nChoose the local Git checkout that the default board should use for worktree cards.")
+    print("Use the repository the cards will work on, or type none to leave the board without a fallback checkout.")
+    repo = ask("Worktree repository on the Hermes host", current_repo or "", worktree_repository)
     venv = HERMES_HOME / "workflow-venv"
     python = venv / "bin" / "python"
     subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
@@ -175,6 +203,11 @@ def prepare_workspace(previous_port, port, developer_model, reviewer_model, code
         "--provider", HERMES_PROVIDER, "--developer-model", developer_model, "--reviewer-model", reviewer_model,
         "--codex-model", codex_model,
     ], env=env, check=True)
+    if repo != current_repo:
+        workdir = [repo] if repo is not None else []
+        subprocess.run([
+            *workspace_shell, "hermes", "kanban", "boards", "set-default-workdir", "default", *workdir,
+        ], env=env, check=True)
     dashboard_running(HERMES_HOME, port)
     if previous_port != port and dashboard_home(previous_port) == str(HERMES_HOME.resolve()):
         subprocess.run([*workspace_shell, "hermes", "dashboard", "--stop"], env=env, check=True)
