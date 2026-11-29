@@ -31,7 +31,9 @@ Both Hermes agents use the `openai-codex` provider. Choose a Hermes model for ea
 
 Choose a default Codex model for developer jobs. To override it for one job, put a line such as `model: gpt-6.2-astra` in the card description.
 
-For worktree cards on the `default` board, enter the path to the project’s Git checkout on the Hermes host. The checkout must have a commit. Choose the repository the cards will work on. The template checkout is appropriate for cards about this template. Press Enter to keep a valid existing board default on reinstall, or type `none` to leave the board without a fallback checkout.
+To set up the Default board for a project, enter a GitHub `owner/repo` or an HTTPS or SSH Git clone URL. The installer clones it under `.hermes-local/repos/`, uses the clone for the board’s worktree cards, and names the board after the repository. For example, `milyin/prebindgen` produces a board displayed as **prebindgen** with the internal ID `default`. Set up Git credentials on the Hermes host before cloning a private repository.
+
+Press Enter to skip cloning and keep the **Default** board as-is. On reinstall, Enter keeps the current board setup, and entering the same clone URL reuses the local clone. You can create multiple boards, each with its own repository checkout.
 
 The installer prepares the runtime, creates the workflow virtual environment, and installs both profiles. Settings, credentials, and Kanban data live in the Git-ignored `.hermes-local/` directory. Commands in `.hermes-local/bin/` take precedence inside the workspace when that directory exists.
 
