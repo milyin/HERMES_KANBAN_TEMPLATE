@@ -101,6 +101,7 @@ def cmd_install(args):
         write_file(codex_config, 'default_permissions = ":workspace"\n')
     for name in ("kanban.py", "codex_session.py", "repository.py", "developer.md", "reviewer.md", "requirements.txt"):
         write_file(destination / name, (SOURCE / name).read_text())
+    write_file(destination / "operator-launcher.sh", f'#!/usr/bin/env bash\nexec {launcher} "$@"\n')
 
     for profile in (*MODELS, "reviewer"):
         reviewer = profile == "reviewer"
@@ -351,16 +352,19 @@ def cmd_session(args):
     directory = card_dir(args)
     result_path = files_for_run(directory, args.run_id) / "result.json"
     deadline = time.monotonic() + 15
-    board = ("--board", args.board)
+    board = () if args.board == "default" else ("--board", args.board)
+    target = (args.card, *board)
+    resume = shlex.join(["./workflow/session.sh", "resume", *target])
     while True:
         live = load(directory / "live.json", {})
         thread = load(directory / "thread.json", {})
         if live.get("run_id") == args.run_id and live.get("accepting") and Path(live["socket"]).is_socket():
-            emit({"status": "active", "attach_command": cli("attach", args.card, *board),
-                  "resume_command": cli("resume", args.card, *board), "thread_id": live["thread_id"]})
+            attach = shlex.join(["./workflow/session.sh", "attach", *target])
+            emit({"status": "active", "attach_command": attach,
+                  "resume_command": resume, "thread_id": live["thread_id"]})
             return
         if result_path.exists():
-            emit({"status": "finished", "resume_command": cli("resume", args.card, *board) if thread else None})
+            emit({"status": "finished", "resume_command": resume if thread else None})
             return
         if time.monotonic() >= deadline:
             emit({"status": "starting"})

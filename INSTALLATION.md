@@ -82,6 +82,12 @@ enabled = true
 
 Create a card in the dashboard or with `hermes kanban create` and assign one of the three developer profiles in the [workflow specification](doc/WORKFLOW.md). Give a clear goal and expected deliverable. Include the repository and branch for repository work and the PR URL when updating one. For longer tasks or operator sessions, set an appropriate card runtime limit.
 
+To create a PR task from a GitHub issue, run the helper below. It assigns `dev-codex-sol-6-2` and prints the exact Kanban command it runs. The developer reads the issue path from the card to identify the repository and look up its default branch.
+
+```bash
+./workflow/create-issue-task.sh https://github.com/owner/repo/issues/123
+```
+
 To verify a fresh installation, create a card that exercises the developer, Codex, and reviewer without needing GitHub access. Check that it reaches Done.
 
 ```bash
@@ -91,4 +97,4 @@ hermes kanban create "Verify Hermes Codex workflow" --assignee dev-codex-sol-6-2
 hermes kanban list
 ```
 
-When the developer posts a live attach command, run it on the Hermes host to join that Codex thread. Use the saved resume command after the worker stops. If Hermes has cleaned up the original workspace, the saved conversation opens read-only. After the operator disconnects and Codex is idle, Hermes hands the result to `reviewer`. Review approval completes the card.
+Run the commands on the card from the workflow repository root on the Hermes host. Use `./workflow/session.sh attach CARD_ID` during a live run and `./workflow/session.sh resume CARD_ID` after the worker stops. Both commands use the `default` board unless you pass `--board BOARD`. If Hermes has cleaned up the original workspace, the saved conversation opens read-only. After the operator disconnects and Codex is idle, Hermes hands the result to `reviewer`. Review approval completes the card.

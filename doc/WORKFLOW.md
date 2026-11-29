@@ -15,13 +15,13 @@ All three developer profiles use native Hermes with the same inexpensive model, 
 
 ## Intake and workspace
 
-The operator creates a free-form card in the Kanban dashboard or CLI and assigns a developer. The developer reads the card and checks that it contains a clear task or issue link and enough context to act. Repository work needs an identifiable repository and branch. If the card asks to update a PR, the developer verifies the PR and its actual head repository and branch, including forks. If anything essential is missing, ambiguous, or conflicting, the developer blocks the card with a specific question before starting Codex. The operator can clarify the card and unblock it.
+The operator creates a free-form card in the Kanban dashboard or CLI and assigns a developer. The developer reads the card and checks that it contains a clear task or issue link and enough context to act. Repository work needs an identifiable repository and branch. For a GitHub issue card, the developer identifies the repository from the issue path and checks its default branch if the card gives no starting branch. If the card asks to update a PR, the developer verifies the PR and its actual head repository and branch, including forks. If anything essential is missing, ambiguous, or conflicting, the developer blocks the card with a specific question before starting Codex. The operator can clarify the card and unblock it.
 
 Use the native Hermes worktree when the card has one. Otherwise, use the Hermes scratch directory and clone the repository there if needed. Hermes owns workspace cleanup. Store Codex session state outside the workspace and preserve deliverables as card attachments or durable links before completion.
 
 ## Codex session and operator access
 
-The launcher starts a Codex app server on a private Unix socket for each developer run. It starts or resumes the card’s thread in the card’s workspace, then saves the thread ID as soon as it is available. The card shows a copyable `workflow attach <card-id>` command for live access and a resume command for the saved session when the worker has stopped.
+The launcher starts a Codex app server on a private Unix socket for each developer run. It starts or resumes the card’s thread in the card’s workspace, then saves the thread ID as soon as it is available. The card shows copyable `./workflow/session.sh attach <card-id>` and `./workflow/session.sh resume <card-id>` commands for the operator to run from the repository root.
 
 The attach command opens the same live thread so the operator can watch, steer, or continue the conversation. The launcher tracks when the operator attaches and exits. It keeps collecting events and delays the handoff until the operator has disconnected and all active turns have finished. It then closes the server before verifying the result. If the run is cancelled, the launcher interrupts the active turn and shuts down the server. A retry, a review round, or a developer reassignment can resume the saved thread.
 
