@@ -2,10 +2,6 @@
 set -euo pipefail
 
 case ${1:-} in
-    attach|resume) shift ;; # Commands in older card comments still work.
-esac
-
-case ${1:-} in
     -h|--help)
         printf 'Usage: %s <card-id> [--board <board>]\n' "$0"
         exit 0

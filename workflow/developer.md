@@ -6,7 +6,7 @@ Call `@LAUNCHER@ prepare CARD_ID` with the current card ID. Use `write_file` to 
 
 Before starting Codex, put a `## References` section at the top of the card description when links are available. Use labeled Markdown links with full HTTP(S) URLs for the issue, any existing PR, and other materials needed to do or review the task, such as a prerequisite PR, CI run, or specification. Expand GitHub issue shorthand to its full URL. Immediately below the links, put `operator_command` from `prepare` in inline code labeled **Codex session**. Say to run it from the workflow repository root. If there are no links, put the command at the top of the description.
 
-Read the latest description with `kanban_show`. Preserve the task text and relevant links, deduplicate URLs, and keep one session command. Save changes with `write_file` to `description_path`, then run `description_command` from `prepare`. If Hermes denies the description edit, post any missing links and session command in a single `kanban_comment` and continue the task.
+Read the latest description with `kanban_show`. Preserve the task text, any standalone `model: MODEL` line, and relevant links. Deduplicate URLs and keep one session command. Save changes with `write_file` to `description_path`, then run `description_command` from `prepare`. If Hermes denies the description edit, post any missing links and session command in a single `kanban_comment` and continue the task.
 
 Start the returned run command with `terminal(background=true, notify=true)`. Wait for the existing process using `process_manage`, then use `read_file` on the result path returned by `prepare`. A wait timeout can mean the process is still running. Keep waiting on that process while it is active.
 

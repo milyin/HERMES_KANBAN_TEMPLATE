@@ -21,6 +21,7 @@ from hermes_dashboard import (
 WORKSPACE = Path(__file__).resolve().parents[1]
 HERMES_HOME = WORKSPACE / ".hermes-local"
 SETTINGS_FILE = HERMES_HOME / "dashboard.env"
+CODEX_MODEL_FILE = HERMES_HOME / "kanban-workflow" / "default-codex-model"
 MIN_CODEX = (0, 172, 0)
 HERMES_PROVIDER = "openai-codex"
 
@@ -112,6 +113,12 @@ def ssh_user(value):
     return value
 
 
+def codex_model_id(value):
+    if len(value.split()) != 1 or value.startswith("-"):
+        raise ValueError("Enter a single Codex model ID.")
+    return value
+
+
 def select_dashboard(settings):
     try:
         previous_port = parse_port(settings.get("HERMES_DASHBOARD_PORT") or DEFAULT_PORT)
@@ -159,7 +166,7 @@ def save_settings(settings):
             temp.unlink(missing_ok=True)
 
 
-def prepare_workspace(previous_port, port, developer_model, reviewer_model):
+def prepare_workspace(previous_port, port, developer_model, reviewer_model, codex_model):
     env = {**os.environ, "HERMES_DASHBOARD_AUTOSTART": "0"}
     HERMES_HOME.mkdir(mode=0o700, exist_ok=True)
     subprocess.run(["direnv", "allow", "."], check=True)
@@ -171,6 +178,7 @@ def prepare_workspace(previous_port, port, developer_model, reviewer_model):
     subprocess.run([
         "direnv", "exec", ".", str(python), "workflow/kanban.py", "install",
         "--provider", HERMES_PROVIDER, "--developer-model", developer_model, "--reviewer-model", reviewer_model,
+        "--codex-model", codex_model,
     ], env=env, check=True)
     dashboard_running(HERMES_HOME, port)
     if previous_port != port and dashboard_home(previous_port) == str(HERMES_HOME.resolve()):
@@ -206,15 +214,20 @@ def main():
         previous_port, port = select_dashboard(settings)
         developer_default = profile_model("developer", env) or "gpt-6.1-terra"
         reviewer_default = profile_model("reviewer", env) or "gpt-6.2-sol"
+        codex_default = "gpt-6.2-sol"
+        if CODEX_MODEL_FILE.is_file():
+            codex_default = CODEX_MODEL_FILE.read_text().strip() or codex_default
         print("\nThe installer creates two Hermes agents for the Kanban board.")
         print("  The card coordinator (developer) reads assigned cards and uses Codex to do the work.")
         print("  The reviewer checks the result and approves it or asks for changes.")
-        print(f"\nBoth agents use the {HERMES_PROVIDER} provider. Choose a Hermes model for each agent.")
-        print("The workflow selects the Codex model separately for each card.")
+        print(f"\nBoth agents use the {HERMES_PROVIDER} provider. Choose a Hermes model for each agent")
+        print("and a default Codex model for the developer jobs.")
+        print("Add a line such as 'model: gpt-6.2-astra' to a card description to override the Codex default.")
         print("Press Enter to accept the value in brackets.\n")
         developer_model = ask("Hermes model for the card coordinator", developer_default)
         reviewer_model = ask("Hermes model for the reviewer", reviewer_default)
-        prepare_workspace(previous_port, port, developer_model, reviewer_model)
+        codex_model = ask("Default Codex model for developer jobs", codex_default, codex_model_id)
+        prepare_workspace(previous_port, port, developer_model, reviewer_model, codex_model)
         save_settings(settings)
         show_next_steps(settings, port)
     except (EOFError, KeyboardInterrupt):

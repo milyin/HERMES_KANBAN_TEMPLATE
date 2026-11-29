@@ -27,7 +27,9 @@ curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --non-i
 
 Choose **local** if the browser runs on the Hermes host, or **ssh** if the browser connects through a tunnel from another machine. The dashboard binds to loopback in both modes. The installer suggests Hermes's default port `9119` for a fresh setup and the saved port for an existing checkout. If another process owns the selected port, the installer asks for a free one, such as `9120`. In SSH mode, the installer also asks for the address and login used by your client, the SSH server port, and the forwarded port on your client. Choose a different client port if you already use that port for another tunnel.
 
-Both Hermes agents use the `openai-codex` provider. Choose a Hermes model for each agent. The card coordinator (`developer`) reads assigned cards and uses Codex to do the work. The `reviewer` checks the result and approves it or asks for changes. The workflow selects the Codex model separately for each card.
+Both Hermes agents use the `openai-codex` provider. Choose a Hermes model for each agent. The card coordinator (`developer`) reads assigned cards and uses Codex to do the work. The `reviewer` checks the result and approves it or asks for changes.
+
+Choose a default Codex model for developer jobs. To override it for one job, put a line such as `model: gpt-6.2-astra` in the card description.
 
 The installer prepares the runtime, creates the workflow virtual environment, installs both profiles, and authorizes the checkout's `.envrc` with direnv. Settings, credentials, and Kanban data live in the Git-ignored `.hermes-local/` directory. Commands in `.hermes-local/bin/` take precedence inside the workspace when that directory exists.
 
@@ -88,7 +90,7 @@ If the workspace gateway is stopped, run `direnv exec . hermes gateway run` from
 
 Create a card in the dashboard or with `hermes kanban create` and assign it to `developer`. Give a clear goal and expected deliverable. Include the repository and branch for repository work and the PR URL when updating one. For longer tasks or operator sessions, set an appropriate card runtime limit.
 
-To select a Codex model, post a standalone comment such as `model: gpt-6.2-astra` in the dashboard before assigning or unblocking the card. The launcher passes the latest selection to Codex on the next developer run. With no selection or an empty `model:` comment, it uses `gpt-6.2-sol`. If Codex rejects the requested model, the launcher tries `gpt-6.2-sol` once. The card's built-in **Model** field controls Hermes.
+Add a standalone line such as `model: gpt-6.2-astra` to the card description to select the Codex model for the next developer run. This line takes precedence over operator comments. With no description override, the latest standalone `model:` operator comment selects the model. An empty `model:` comment clears the comment override. If there is no override, or if Codex rejects it, the launcher uses the default chosen during installation. The card's built-in **Model** field controls Hermes.
 
 ```bash
 hermes kanban comment CARD_ID 'model: gpt-6.2-astra' --author operator
