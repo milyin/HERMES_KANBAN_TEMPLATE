@@ -1,0 +1,191 @@
+# Copyright (c) 2026
+
+import errno
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+
+
+BOOTSTRAP = Path(__file__).resolve().parents[2] / "bootstrap.sh"
+ORIGIN = "https://github.com/milyin/HERMES_KANBAN_TEMPLATE.git"
+CURRENT = "project-aware-kanban"
+TEMPLATE = "HERMES_KANBAN_TEMPLATE"
+
+
+class BootstrapTest(unittest.TestCase):
+    def setUp(self):
+        area = tempfile.TemporaryDirectory()
+        self.addCleanup(area.cleanup)
+        self.area = Path(area.name).resolve()
+        self.remote = self.area / "remote"
+        self.remote.mkdir()
+        self.receipt = self.area / "receipt"
+        self.env = {
+            **os.environ,
+            "BOOTSTRAP_SCRIPT": str(BOOTSTRAP),
+            "BOOTSTRAP_RECEIPT": str(self.receipt),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"url.{self.remote.as_uri()}.insteadOf",
+            "GIT_CONFIG_VALUE_0": ORIGIN,
+            "GIT_TERMINAL_PROMPT": "1",
+        }
+        self.git(self.remote, "init", "-b", CURRENT)
+        (self.remote / "install.sh").write_text(
+            "#!/usr/bin/env bash\nset -eu\n[[ -t 0 ]]\n"
+            "printf '%s\\n' \"$PWD\" \"$HERMES_INSTALL_PARENT\" \"$GIT_TERMINAL_PROMPT\" > \"$BOOTSTRAP_RECEIPT\"\n"
+        )
+        (self.remote / ".gitignore").write_text("/.hermes-local/\n")
+        (self.remote / "version").write_text("first\n")
+        self.commit("First release")
+        self.git(self.remote, "branch", "main")
+
+    def git(self, checkout, *args):
+        return subprocess.check_output(
+            ["git", "-C", str(checkout), "-c", "user.name=Bootstrap Test",
+             "-c", "user.email=bootstrap@example.invalid", *args],
+            env=self.env, text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+
+    def commit(self, message):
+        self.git(self.remote, "add", "-A")
+        self.git(self.remote, "commit", "-m", message)
+
+    def run_bootstrap(self, *args, parent_input=None):
+        child, terminal = pty.fork()
+        if child == 0:
+            os.chdir(self.area)
+            os.execvpe("bash", ["bash", "-c", 'cat "$BOOTSTRAP_SCRIPT" | bash -s -- "$@"',
+                                "bootstrap-test", *map(str, args)], self.env)
+        output = bytearray()
+        sent = parent_input is None
+        deadline = time.monotonic() + 15
+        try:
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([terminal], [], [], max(0, deadline - time.monotonic()))
+                if not ready:
+                    break
+                try:
+                    data = os.read(terminal, 4096)
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    data = b""
+                if not data:
+                    break
+                output.extend(data)
+                if not sent and b"Installation directory (" in output:
+                    os.write(terminal, f"{parent_input}\n".encode())
+                    sent = True
+            else:
+                os.kill(child, signal.SIGKILL)
+            if time.monotonic() >= deadline:
+                try:
+                    os.kill(child, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        finally:
+            os.close(terminal)
+            _, status = os.waitpid(child, 0)
+        return os.waitstatus_to_exitcode(status), output.decode(errors="replace")
+
+    def test_pipe_prompts_and_hands_interactive_terminal_to_selected_parent(self):
+        parent = self.area / "a new parent"
+        code, output = self.run_bootstrap(parent_input=parent.name)
+        self.assertEqual(code, 0, output)
+        checkout = parent / TEMPLATE
+        self.assertEqual(self.git(checkout, "branch", "--show-current"), CURRENT)
+        self.assertEqual(self.git(checkout, "config", "remote.origin.url"), ORIGIN)
+        self.assertEqual(self.receipt.read_text().splitlines(), [str(parent), str(parent), "1"])
+        self.assertFalse(list(parent.glob(".hermes-template.*")))
+
+    def test_fast_forward_preserves_deployment_and_refuses_local_changes(self):
+        parent = self.area / "existing"
+        code, output = self.run_bootstrap("--parent", parent)
+        self.assertEqual(code, 0, output)
+        checkout = parent / TEMPLATE
+        state = checkout / ".hermes-local"
+        state.mkdir()
+        (state / "memory").write_bytes(b"existing state")
+        (self.remote / "version").write_text("second\n")
+        self.commit("Second release")
+        code, output = self.run_bootstrap("--parent", parent)
+        self.assertEqual(code, 0, output)
+        self.assertEqual((checkout / "version").read_text(), "second\n")
+        self.assertEqual((state / "memory").read_bytes(), b"existing state")
+
+        self.receipt.unlink()
+        (checkout / "version").write_text("local change\n")
+        code, output = self.run_bootstrap("--parent", parent)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("local changes", output)
+        self.assertEqual((checkout / "version").read_text(), "local change\n")
+        self.assertFalse(self.receipt.exists())
+
+    def test_refuses_local_commits_and_merge_over_ignored_files(self):
+        ahead = self.area / "ahead"
+        code, output = self.run_bootstrap("--parent", ahead)
+        self.assertEqual(code, 0, output)
+        ahead_checkout = ahead / TEMPLATE
+        self.git(ahead_checkout, "commit", "--allow-empty", "-m", "Local commit")
+        revision = self.git(ahead_checkout, "rev-parse", "HEAD")
+        code, output = self.run_bootstrap("--parent", ahead)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("local commits absent", output)
+        self.assertEqual(self.git(ahead_checkout, "rev-parse", "HEAD"), revision)
+
+        collision = self.area / "collision"
+        code, output = self.run_bootstrap("--parent", collision)
+        self.assertEqual(code, 0, output)
+        checkout = collision / TEMPLATE
+        state = checkout / ".hermes-local"
+        state.mkdir()
+        (state / "memory").write_bytes(b"existing state")
+        remote_state = self.remote / ".hermes-local"
+        remote_state.mkdir()
+        (remote_state / "memory").write_bytes(b"published file")
+        self.git(self.remote, "add", "-f", ".hermes-local/memory")
+        self.commit("Accidentally track a previously ignored file")
+        code, output = self.run_bootstrap("--parent", collision)
+        self.assertNotEqual(code, 0, output)
+        self.assertEqual((state / "memory").read_bytes(), b"existing state")
+
+    def test_existing_unrelated_path_and_failed_download_are_preserved(self):
+        parent = self.area / "existing"
+        occupied = parent / TEMPLATE
+        occupied.mkdir(parents=True)
+        (occupied / "keep").touch()
+        code, output = self.run_bootstrap("--parent", parent)
+        self.assertNotEqual(code, 0, output)
+        self.assertTrue((occupied / "keep").is_file())
+        self.assertFalse(self.receipt.exists())
+        missing = self.area / "missing"
+        code, output = self.run_bootstrap("--parent", missing, "--ref", "nonexistent")
+        self.assertNotEqual(code, 0, output)
+        self.assertFalse((missing / TEMPLATE).exists())
+        self.assertEqual(list(missing.iterdir()), [])
+
+    def test_explicit_main_and_no_terminal_behavior(self):
+        parent = self.area / "future"
+        code, output = self.run_bootstrap("--parent", parent, "--ref", "main")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.git(parent / TEMPLATE, "branch", "--show-current"), "main")
+        unattended = self.area / "unattended"
+        result = subprocess.run(
+            ["bash", "-s", "--", "--parent", str(unattended)], input=BOOTSTRAP.read_bytes(),
+            capture_output=True, env=self.env, start_new_session=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"interactive terminal", result.stderr)
+        self.assertFalse(unattended.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

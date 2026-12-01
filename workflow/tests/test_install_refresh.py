@@ -133,7 +133,9 @@ class ManagedSkillLockTest(unittest.TestCase):
             custom_file.parent.mkdir()
             custom = b"---\nname: local-decision-process\ndescription: Local project decisions.\n---\n"
             custom_file.write_bytes(custom)
-            (profile_home / "config.yaml").write_text("{}\n")
+            settings = "security:\n  allow_lazy_installs: false\n"
+            (workspace / ".hermes-local" / "config.yaml").write_text(settings)
+            (profile_home / "config.yaml").write_text(settings)
             sidecar = skills / ".usage.json"
             custom_usage = {"locked": False, "pinned": True, "uses": 4}
             sidecar.write_text(json.dumps({"local-decision-process": custom_usage}))

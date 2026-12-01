@@ -6,18 +6,16 @@ else
 fi
 
 hermes_template=$(CDPATH= cd -- "$(dirname -- "$hermes_env_file")" && pwd -P) || return 1
-hermes_workspace="${HERMES_KANBAN_SHELL_ROOT:-$hermes_template}"
-hermes_home="$hermes_workspace/.hermes-local"
-if [[ -L "$hermes_home" ]]; then
-    printf 'The Hermes home must be local to %s.\n' "$hermes_workspace" >&2
-    unset hermes_env_file hermes_template hermes_workspace hermes_home
-    return 1
-fi
 unset hermes_env_file
+hermes_workspace=${HERMES_KANBAN_SHELL_ROOT:-}
+if [[ -z "$hermes_workspace" ]]; then
+    hermes_workspace=$(python3 "$hermes_template/scripts/project.py" --default-workspace "$hermes_template") || return 1
+fi
+hermes_home=$(python3 "$hermes_template/scripts/project.py" --home "$hermes_workspace") || return 1
 hermes_dashboard_exports=
-if [[ -f "$hermes_workspace/.hermes-local/dashboard.env" ]]; then
+if [[ -f "$hermes_home/dashboard.env" ]]; then
     if ! hermes_dashboard_exports=$(python3 "$hermes_template/scripts/hermes_dashboard.py" \
-            --export-settings "$hermes_workspace/.hermes-local/dashboard.env"); then
+            --export-settings "$hermes_home/dashboard.env"); then
         unset hermes_template hermes_workspace hermes_dashboard_exports hermes_home
         return 1
     fi
@@ -32,9 +30,16 @@ if [[ -f "$hermes_home/kanban-workflow/project-ref" ]]; then
 fi
 
 if [[ -n ${HERMES_KANBAN_HOME-} && "$HERMES_KANBAN_HOME" != "$hermes_home" ]]; then
-    if [[ "${PATH%%:*}" == "$HERMES_KANBAN_HOME/bin" ]]; then
-        export PATH="${PATH#*:}"
-    fi
+    hermes_previous_bin="$HERMES_KANBAN_HOME/bin"
+    hermes_path=":$PATH:"
+    while [[ "$hermes_path" == *":$hermes_previous_bin:"* ]]; do
+        hermes_path=${hermes_path//":$hermes_previous_bin:"/:}
+    done
+    hermes_path=${hermes_path#:}
+    export PATH="${hermes_path%:}"
+    unset hermes_previous_bin hermes_path
+    unset HERMES_DASHBOARD_ACCESS HERMES_DASHBOARD_PORT HERMES_DASHBOARD_SSH_HOST \
+          HERMES_DASHBOARD_SSH_USER HERMES_DASHBOARD_SSH_PORT HERMES_DASHBOARD_FORWARD_PORT
 fi
 export HERMES_HOME="$hermes_home"
 export HERMES_KANBAN_HOME="$HERMES_HOME"

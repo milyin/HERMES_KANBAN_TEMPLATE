@@ -1,0 +1,158 @@
+# Copyright (c) 2026
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import hermes_dashboard
+import project
+from test_project import checkout, git, MANIFEST
+
+
+TEMPLATE = Path(__file__).resolve().parents[2]
+
+
+class ExternalLayoutTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.parent = Path(temp.name).resolve()
+        self.workspace = self.parent / "workspace checkout"
+        self.template = self.parent / "template checkout"
+        self.template.mkdir()
+        self.home = self.parent / ".hermes-local"
+        checkout(self.workspace, MANIFEST["workspace"]["url"])
+        self.policy = {**MANIFEST, "repositories": []}
+        (self.workspace / ".gitignore").write_text("/.worktrees/\n")
+        (self.workspace / project.MANIFEST_FILE).write_text(json.dumps(self.policy))
+        (self.workspace / "AGENTS.md").write_text("Approved policy.\n")
+        git(self.workspace, "add", ".")
+        git(self.workspace, "commit", "-m", "Approve project")
+        git(self.workspace, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def initialize_external(self):
+        self.assertEqual(self.home, project.deployment_home(self.workspace, external=True))
+        project.validate_workspace(self.workspace, self.policy, home=self.home)
+        with project.installation_lock(self.workspace, external=True) as home:
+            project.bind_workspace(self.workspace, home)
+        (self.home / project.PROJECT_REF_FILE).write_text("refs/remotes/origin/main\n")
+        (self.home / project.PROJECT_SOURCE_FILE).write_text(MANIFEST["workspace"]["url"] + "\n")
+
+    def test_external_workspace_is_bound_and_other_siblings_cannot_claim_runtime(self):
+        self.initialize_external()
+        other = self.parent / "another workspace"
+        other.mkdir()
+        self.assertEqual(self.home, project.deployment_home(self.workspace))
+        self.assertEqual(self.workspace, project.workspace_from_home(self.home))
+        self.assertEqual(self.workspace, project.default_workspace(self.template))
+        self.assertEqual(str(self.home), project.environment(self.workspace)["HERMES_HOME"])
+        self.assertEqual(str(self.workspace), project.environment(self.workspace)["HERMES_KANBAN_WORKSPACE"])
+        self.assertEqual(self.policy, project.load_manifest(self.workspace))
+        self.assertEqual(other / ".hermes-local", project.deployment_home(other))
+        with self.assertRaisesRegex(ValueError, "already bound"):
+            project.deployment_home(other, external=True)
+        self.assertFalse((self.workspace / ".hermes-local").exists())
+        self.assertFalse((other / ".hermes-local").exists())
+
+    def test_legacy_home_is_preserved_and_unbound_sibling_state_is_never_adopted(self):
+        local = self.workspace / ".hermes-local"
+        local.mkdir()
+        self.home.mkdir()
+        (self.home / "state.db").write_text("unbound external state")
+        self.assertEqual(local, project.deployment_home(self.workspace, external=True))
+        self.assertEqual(self.workspace, project.workspace_from_home(local))
+        with self.assertRaisesRegex(ValueError, "unbound deployment"):
+            project.deployment_home(self.template, external=True)
+        self.assertFalse((self.home / project.WORKSPACE_ROOT_FILE).exists())
+
+    @unittest.skipUnless(os.environ.get("TEST_HERMES_PROJECT_CLI") == "1", "requires installed Hermes CLI")
+    def test_native_architect_card_uses_the_bound_workspace_and_external_board(self):
+        self.initialize_external()
+        architect = self.home / "profiles" / "architect"
+        architect.mkdir(parents=True)
+        settings = "security:\n  allow_lazy_installs: false\n"
+        (self.home / "config.yaml").write_text(settings)
+        (architect / "config.yaml").write_text(settings)
+        project_id = project.register(self.workspace, self.policy)
+        self.assertEqual(project_id, project.verify_registration(self.workspace, self.policy))
+        card = json.loads(project.hermes(
+            self.workspace, "kanban", "--board", self.policy["board"], "create",
+            "--json", "--triage", "--assignee", "coordinator", "Verify external project linkage",
+            profile="architect", capture=True,
+        ))
+        self.assertEqual(project_id, card["project_id"])
+        self.assertEqual(self.workspace / ".worktrees" / card["id"], Path(card["workspace_path"]))
+        self.assertTrue((self.home / "kanban" / "boards" / self.policy["board"] / "kanban.db").is_file())
+        self.assertFalse((self.workspace / ".hermes-local").exists())
+
+    def test_dashboard_defaults_and_shell_select_the_same_external_deployment(self):
+        self.initialize_external()
+        for source in (".hermes-env.sh", "scripts/project.py", "scripts/hermes_dashboard.py", "workflow/session.sh"):
+            destination = self.template / source
+            destination.parent.mkdir(exist_ok=True, parents=True)
+            shutil.copyfile(TEMPLATE / source, destination)
+        env = {"PATH": os.environ.get("PATH", os.defpath), "HERMES_DASHBOARD_AUTOSTART": "0"}
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual((self.workspace, self.home), hermes_dashboard.dashboard_context(self.template))
+            log = self.home / "cache" / "dashboard.log"
+            popen = Mock()
+            popen.return_value.wait.side_effect = subprocess.TimeoutExpired("hermes", 1)
+            process = SimpleNamespace(Popen=popen, DEVNULL=subprocess.DEVNULL, STDOUT=subprocess.STDOUT,
+                                      TimeoutExpired=subprocess.TimeoutExpired)
+            with patch.object(hermes_dashboard, "dashboard_running", return_value=False), \
+                    patch.object(hermes_dashboard, "subprocess", process):
+                hermes_dashboard.start_dashboard(self.workspace, self.home, 9120, log)
+            self.assertEqual(self.workspace, popen.call_args.kwargs["cwd"])
+            spawned = popen.call_args.kwargs["env"]
+            self.assertEqual(str(self.home), spawned["HERMES_HOME"])
+            self.assertEqual(str(self.workspace), spawned["HERMES_DASHBOARD_FILES_ROOT"])
+            self.assertEqual(self.policy["board"], spawned["HERMES_KANBAN_BOARD"])
+        with patch.dict(os.environ, {**env, "HERMES_KANBAN_HOME": str(self.home)}, clear=True):
+            with self.assertRaisesRegex(ValueError, "is bound to"):
+                hermes_dashboard.dashboard_context(self.template, self.template)
+        shell = subprocess.run(
+            ["bash", "-ec", 'source "$1"; printf "%s\\n" "$HERMES_KANBAN_HOME" "$HERMES_KANBAN_WORKSPACE" '
+             '"$CODEX_HOME" "$HERMES_KANBAN_BOARD"', "test-shell", str(self.template / ".hermes-env.sh")],
+            env=env, text=True, capture_output=True, check=True,
+        )
+        self.assertEqual([str(self.home), str(self.workspace), str(self.home / "codex"), self.policy["board"]],
+                         shell.stdout.splitlines())
+        runtime = self.home / "kanban-workflow" / "kanban.py"
+        runtime.touch()
+        python = self.home / "workflow-venv" / "bin" / "python"
+        python.parent.mkdir(parents=True)
+        python.write_text('#!/bin/sh\nprintf "%s\\n" "$HERMES_KANBAN_BOARD" "$@"\n')
+        python.chmod(0o700)
+        session = subprocess.run(
+            ["bash", str(self.template / "workflow" / "session.sh"), "t_123"],
+            env=env, text=True, capture_output=True, check=True,
+        )
+        self.assertEqual([self.policy["board"], str(runtime), "connect", "t_123"], session.stdout.splitlines())
+
+    def test_explicit_project_shell_clears_another_runtime_environment(self):
+        self.initialize_external()
+        other = self.parent / "other" / ".hermes-local"
+        env = {
+            "PATH": f"/usr/bin:{other / 'bin'}:{os.environ.get('PATH', os.defpath)}",
+            "HERMES_KANBAN_HOME": str(other), "HERMES_KANBAN_DB": str(other / "kanban.db"),
+            "HERMES_KANBAN_BOARD": "other", "HERMES_DASHBOARD_PORT": "9421",
+            "HERMES_DASHBOARD_AUTOSTART": "0", "HERMES_KANBAN_SHELL_ROOT": str(self.workspace),
+        }
+        shell = subprocess.run(
+            ["bash", "-ec", 'source "$1"; printf "%s\n" "$PATH" '
+             '"${HERMES_KANBAN_DB:-cleared}" "$HERMES_KANBAN_BOARD" "${HERMES_DASHBOARD_PORT:-cleared}"',
+             "test-shell", str(TEMPLATE / ".hermes-env.sh")],
+            env=env, text=True, capture_output=True, check=True,
+        )
+        path, database, board, dashboard_port = shell.stdout.splitlines()
+        self.assertNotIn(str(other / "bin"), path.split(os.pathsep))
+        self.assertEqual(("cleared", self.policy["board"], "cleared"), (database, board, dashboard_port))

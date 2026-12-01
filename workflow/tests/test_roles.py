@@ -10,6 +10,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import project
 import roles
 from codex_session import WorkflowError
 
@@ -128,9 +130,11 @@ class RolesTest(unittest.TestCase):
     def test_scheduled_role_uses_a_clean_context_outside_the_dirty_workspace(self):
         manifest = {**MANIFEST, "slug": "example"}
         with TemporaryDirectory() as temporary:
-            workspace = Path(temporary).resolve()
+            workspace = Path(temporary).resolve() / "workspace"
+            workspace.mkdir()
             (workspace / "AGENTS.md").write_text("UNAPPROVED LOCAL DIRECTIONS")
-            home = workspace / ".hermes-local"
+            with project.installation_lock(workspace, external=True) as home:
+                project.bind_workspace(workspace, home)
 
             def launch(argv, *, cwd, env, timeout):
                 self.assertFalse(cwd.is_relative_to(workspace))
@@ -139,17 +143,19 @@ class RolesTest(unittest.TestCase):
                 self.assertIn("--no-restore-cwd", argv)
                 self.assertEqual(env["TERMINAL_CWD"], str(cwd))
                 self.assertEqual(env["HERMES_KANBAN_APPROVED_SHA"], HEAD)
+                self.assertEqual(env["HERMES_KANBAN_HOME"], str(home))
+                self.assertEqual(env["HERMES_KANBAN_WORKSPACE"], str(workspace))
                 return '{"type":"result","exit_code":0,"text":"Reconciled the board"}'
 
-            project = SimpleNamespace(approved_ref=lambda workspace: "refs/remotes/origin/main")
-            with patch.dict(sys.modules, {"project": project}), \
+            with patch.object(project, "approved_ref", return_value="refs/remotes/origin/main"), \
                     patch.object(roles, "hermes_home", return_value=home), \
                     patch.object(roles, "lock", return_value=nullcontext(object())), \
                     patch.object(roles, "policy_and_revision", return_value=(manifest, HEAD)), \
-                    patch.object(roles, "git", side_effect=["https://github.com/example/project.git", ""]), \
+                    patch.object(roles, "git", side_effect=["https://github.com/example/project.git", ""]) as git, \
                     patch.object(roles, "read_quota", return_value={"windows": []}), \
                     patch.object(roles, "command", side_effect=launch):
                 self.assertEqual(roles.scheduled_run("coordinator")["status"], "reconciled")
+            self.assertTrue(all(call.args[0] == workspace for call in git.call_args_list))
 
     def test_report_retry_reuses_approved_ancestor_and_preserves_exact_bytes(self):
         manifest = {**MANIFEST, "slug": "example", "report_path": "reports",

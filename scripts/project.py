@@ -17,6 +17,7 @@ MANIFEST_FILE = "hermes-project.json"
 HOME_NAME = ".hermes-local"
 PROJECT_REF_FILE = Path("kanban-workflow/project-ref")
 PROJECT_SOURCE_FILE = Path("kanban-workflow/project-source")
+WORKSPACE_ROOT_FILE = Path("kanban-workflow/workspace-root")
 SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 GITHUB_REPO = re.compile(
     r"(?:(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:))?"
@@ -194,15 +195,98 @@ def parse_manifest(contents):
     return manifest
 
 
-def deployment_home(workspace):
-    home = Path(workspace) / HOME_NAME
+def check_home_directory(home):
     if home.is_symlink() or home.exists() and not home.is_dir():
-        raise ValueError(f"{home} must be a directory local to this workspace")
-    return home
+        raise ValueError(f"{home} must be a regular Hermes runtime directory")
 
 
-def environment(workspace):
-    home = deployment_home(Path(workspace).resolve())
+def bound_workspace(home):
+    marker = home / WORKSPACE_ROOT_FILE
+    if marker.is_symlink() or marker.parent.resolve() != marker.parent:
+        raise ValueError(f"The workspace binding must be a regular file inside {home}")
+    try:
+        value = marker.read_text(encoding="utf-8").removesuffix("\n")
+    except FileNotFoundError:
+        return None
+    workspace = Path(value)
+    if (not workspace.is_absolute() or "\n" in value or workspace.resolve() != workspace
+            or workspace.parent != home.parent or workspace == home):
+        raise ValueError(f"Invalid workspace binding in {marker}")
+    return workspace
+
+
+def deployment_home(workspace, *, external=False):
+    workspace = Path(workspace).resolve()
+    local = workspace / HOME_NAME
+    shared = workspace.parent / HOME_NAME
+    if shared == workspace:
+        raise ValueError("The runtime directory cannot also be the workspace checkout")
+    if shared.is_dir() and not shared.is_symlink():
+        binding = bound_workspace(shared)
+        if binding == workspace:
+            return shared
+    else:
+        binding = None
+    check_home_directory(local)
+    if local.is_dir():
+        return local
+    if not external:
+        return local
+    check_home_directory(shared)
+    if binding:
+        raise ValueError(f"Hermes runtime {shared} is already bound to {binding}")
+    if shared.is_dir() and any(entry.name != "deployment.lock" for entry in shared.iterdir()):
+        raise ValueError(f"Hermes runtime {shared} already contains an unbound deployment")
+    return shared
+
+
+def bind_workspace(workspace, home):
+    """Claim an external runtime while the caller holds its deployment lock."""
+    workspace, home = Path(workspace).resolve(), Path(home)
+    if home == workspace / HOME_NAME:
+        return
+    if home != workspace.parent / HOME_NAME or deployment_home(workspace, external=True) != home:
+        raise ValueError(f"Hermes runtime {home} is unavailable for {workspace}")
+    if bound_workspace(home) == workspace:
+        return
+    value = str(workspace)
+    if "\n" in value:
+        raise ValueError("The workspace path cannot contain a newline")
+    marker = home / WORKSPACE_ROOT_FILE
+    marker.parent.mkdir(mode=0o700, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=marker.parent, delete=False) as output:
+        staged = Path(output.name)
+        try:
+            output.write(value + "\n")
+            output.close()
+            staged.replace(marker)
+        finally:
+            staged.unlink(missing_ok=True)
+
+
+def workspace_from_home(home):
+    home = Path(home).resolve()
+    workspace = bound_workspace(home)
+    if workspace is None:
+        return home.parent
+    if not workspace.is_dir():
+        raise ValueError(f"The workspace bound to {home} is missing: {workspace}")
+    return workspace
+
+
+def default_workspace(template):
+    template = Path(template).resolve()
+    if (template / HOME_NAME).exists() or (template / HOME_NAME).is_symlink():
+        return template
+    home = template.parent / HOME_NAME
+    if home.is_dir() and not home.is_symlink() and bound_workspace(home) is not None:
+        return workspace_from_home(home)
+    return template
+
+
+def environment(workspace, *, home=None):
+    workspace = Path(workspace).resolve()
+    home = deployment_home(workspace) if home is None else Path(home)
     env = os.environ.copy()
     for key in KANBAN_PINS:
         env.pop(key, None)
@@ -214,7 +298,7 @@ def environment(workspace):
     if (home / "bin").is_dir():
         path.insert(0, str(home / "bin"))
     env.update(HERMES_HOME=str(home), HERMES_KANBAN_HOME=str(home), CODEX_HOME=str(home / "codex"),
-               HERMES_DASHBOARD_AUTOSTART="0", PATH=os.pathsep.join(path))
+               HERMES_KANBAN_WORKSPACE=str(workspace), HERMES_DASHBOARD_AUTOSTART="0", PATH=os.pathsep.join(path))
     return env
 
 
@@ -243,10 +327,11 @@ def require_ignored(workspace, path):
         raise ValueError(f"Add /{path}/ to {workspace / '.gitignore'} before deploying")
 
 
-def validate_workspace(workspace, manifest):
+def validate_workspace(workspace, manifest, *, home=None):
     repo = manifest["workspace"]
     validate_checkout(workspace, repo.get("source_url", repo["url"]))
-    require_ignored(workspace, HOME_NAME)
+    if (home if home is not None else deployment_home(workspace)).parent == workspace:
+        require_ignored(workspace, HOME_NAME)
     require_ignored(workspace, ".worktrees")
     for repo in manifest.get("repositories", []):
         path = workspace / repo["path"]
@@ -274,12 +359,12 @@ def prepare_repositories(workspace, manifest, *, clone=False):
 
 
 @contextmanager
-def installation_lock(workspace):
-    home = deployment_home(workspace)
+def installation_lock(workspace, *, external=False):
+    home = deployment_home(workspace, external=external)
     home.mkdir(mode=0o700, exist_ok=True)
     with (home / "deployment.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+        yield home
 
 
 def hermes(workspace, *args, profile="default", capture=False):
@@ -381,11 +466,14 @@ def verify_registration(workspace, manifest):
 
 
 def main():
-    if len(sys.argv) != 3 or sys.argv[1] != "--board":
-        print(f"Usage: {sys.argv[0]} --board WORKSPACE", file=sys.stderr)
+    actions = {"--board": lambda workspace: load_manifest(workspace)["board"],
+               "--home": deployment_home, "--default-workspace": default_workspace,
+               "--workspace": workspace_from_home}
+    if len(sys.argv) != 3 or sys.argv[1] not in actions:
+        print(f"Usage: {sys.argv[0]} (--board | --home | --workspace | --default-workspace) PATH", file=sys.stderr)
         return 2
     try:
-        print(load_manifest(Path(sys.argv[2]))["board"])
+        print(actions[sys.argv[1]](Path(sys.argv[2])))
     except (OSError, ValueError) as error:
         print(error, file=sys.stderr)
         return 1

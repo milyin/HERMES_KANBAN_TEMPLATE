@@ -1,5 +1,7 @@
 # Copyright (c) 2026
 
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -7,9 +9,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import install
 import project
 
 
@@ -41,6 +45,101 @@ def checkout(path, remote):
     git(path, "config", "core.hooksPath", "/dev/null")
     git(path, "commit", "--allow-empty", "-m", "Create repository")
     git(path, "remote", "add", "origin", remote)
+
+
+class InstallerWizardTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        self.template = root / "template"
+        self.template.mkdir()
+        self.workspace = root / "workspace"
+        checkout(self.workspace, "git@github.com:example/workspace.git")
+        git(self.workspace, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(self.workspace, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        git(self.workspace, "checkout", "-b", "project/definition")
+        (self.workspace / project.MANIFEST_FILE).write_text(json.dumps(MANIFEST))
+        (self.workspace / "AGENTS.md").write_text("Approved project instructions.\n")
+        git(self.workspace, "add", ".")
+        git(self.workspace, "commit", "-m", "Add project definition")
+        self.ref = "refs/remotes/origin/project/definition"
+        git(self.workspace, "update-ref", self.ref, "HEAD")
+        git(self.workspace, "checkout", "main")
+
+    def run_installer(self, argv, answers=(), *, tty=True):
+        output = StringIO()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(install, "TEMPLATE", self.template))
+            stack.enter_context(patch.object(sys.stdin, "isatty", return_value=tty))
+            prompt = stack.enter_context(patch("builtins.input", side_effect=answers))
+            install_call = stack.enter_context(patch.object(install, "install"))
+            stack.enter_context(redirect_stdout(output))
+            stack.enter_context(redirect_stderr(StringIO()))
+            self.assertEqual(0, install.main(argv))
+        return prompt, install_call, output.getvalue()
+
+    def test_discovers_manifest_on_feature_origin_ref_and_confirms_defaults(self):
+        self.assertFalse((self.workspace / project.MANIFEST_FILE).exists())
+        prompt, install_call, output = self.run_installer([], ("", "refs/heads/main", ""))
+        self.assertIn(str(self.workspace), prompt.call_args_list[0].args[0])
+        self.assertIn(self.ref, prompt.call_args_list[1].args[0])
+        self.assertEqual(3, prompt.call_count)
+        self.assertIn("example/workspace", output)
+        install_call.assert_called_once_with(self.workspace, MANIFEST, "init", False, False, self.ref)
+
+    def test_existing_deployment_keeps_its_pinned_ref(self):
+        git(self.workspace, "update-ref", "refs/remotes/origin/main", self.ref)
+        pin = self.workspace / project.HOME_NAME / project.PROJECT_REF_FILE
+        pin.parent.mkdir(parents=True)
+        pin.write_text(self.ref + "\n")
+        prompt, install_call, _ = self.run_installer([], ("", "main", "project/definition"))
+        self.assertIn(self.ref, prompt.call_args_list[1].args[0])
+        self.assertEqual(3, prompt.call_count)
+        install_call.assert_called_once_with(self.workspace, MANIFEST, "init", False, False, self.ref)
+
+    def test_standalone_can_be_selected_when_sibling_is_detected(self):
+        prompt, install_call, _ = self.run_installer([], ("standalone",))
+        self.assertEqual(1, prompt.call_count)
+        install_call.assert_called_once_with(self.template, None, "init", False, True, None)
+
+    def test_standalone_is_default_with_no_sibling_manifest(self):
+        git(self.workspace, "update-ref", "-d", self.ref)
+        prompt, install_call, _ = self.run_installer([], ("",))
+        self.assertIn("[standalone]", prompt.call_args.args[0])
+        install_call.assert_called_once_with(self.template, None, "init", False, True, None)
+
+    def test_non_tty_no_arguments_skips_workspace_prompt(self):
+        prompt, install_call, _ = self.run_installer([], tty=False)
+        prompt.assert_not_called()
+        install_call.assert_called_once_with(self.template, None, "init", False, True, None)
+
+    def test_update_and_check_default_to_the_bound_sibling(self):
+        with project.installation_lock(self.workspace, external=True) as home:
+            project.bind_workspace(self.workspace, home)
+            pin = home / project.PROJECT_REF_FILE
+            pin.write_text(self.ref + "\n")
+        for mode in ("update", "check"):
+            with self.subTest(mode=mode):
+                prompt, install_call, _ = self.run_installer([mode])
+                prompt.assert_not_called()
+                install_call.assert_called_once_with(self.workspace, MANIFEST, mode, False, False, self.ref)
+
+    def test_explicit_commands_skip_workspace_prompt(self):
+        git(self.workspace, "update-ref", "refs/remotes/origin/main", self.ref)
+        git(self.workspace, "checkout", "project/definition")
+        for mode, option, requested in (
+            ("init", ("--project-ref", self.ref), self.ref),
+            ("init", ("--non-interactive",), "refs/remotes/origin/main"),
+            ("update", (), "refs/remotes/origin/main"),
+            ("check", (), "refs/remotes/origin/main"),
+        ):
+            with self.subTest(mode=mode, option=option):
+                prompt, install_call, _ = self.run_installer([mode, str(self.workspace), *option])
+                prompt.assert_not_called()
+                install_call.assert_called_once_with(
+                    self.workspace, MANIFEST, mode, "--non-interactive" in option, False, requested,
+                )
 
 
 class ProjectTest(unittest.TestCase):
@@ -96,7 +195,9 @@ class ProjectTest(unittest.TestCase):
         home = project.deployment_home(self.workspace)
         profile = home / "profiles" / "architect"
         profile.mkdir(parents=True)
-        (profile / "config.yaml").write_text("{}\n")
+        settings = "security:\n  allow_lazy_installs: false\n"
+        (home / "config.yaml").write_text(settings)
+        (profile / "config.yaml").write_text(settings)
         first = project.register(self.workspace, MANIFEST)
         self.assertEqual(first, project.register(self.workspace, MANIFEST))
         self.assertEqual(first, project.verify_registration(self.workspace, MANIFEST))

@@ -12,8 +12,23 @@ case ${1:-} in
         ;;
 esac
 
-workspace=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-workflow_home="${HERMES_HOME:-$workspace/.hermes-local}"
+template=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+workflow_home=${HERMES_KANBAN_HOME:-${HERMES_HOME:-}}
+if [[ -z "$workflow_home" ]]; then
+    workspace=$(python3 "$template/scripts/project.py" --default-workspace "$template")
+    workflow_home=$(python3 "$template/scripts/project.py" --home "$workspace")
+fi
+board_option=
+for argument in "$@"; do
+    case $argument in
+        --board|--board=*) board_option=1 ;;
+    esac
+done
+if [[ -z "$board_option" && -z ${HERMES_KANBAN_BOARD-} && -f "$workflow_home/kanban-workflow/project-ref" ]]; then
+    workspace=$(python3 "$template/scripts/project.py" --workspace "$workflow_home")
+    HERMES_KANBAN_BOARD=$(python3 "$template/scripts/project.py" --board "$workspace")
+    export HERMES_KANBAN_BOARD
+fi
 python="${HERMES_WORKFLOW_PYTHON:-$workflow_home/workflow-venv/bin/python}"
 runtime="$workflow_home/kanban-workflow/kanban.py"
 if [[ ! -x "$python" || ! -r "$runtime" ]]; then

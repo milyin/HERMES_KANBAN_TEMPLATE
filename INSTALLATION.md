@@ -2,11 +2,13 @@
 
 For a GitHub-backed project, keep the workspace and template in separate checkouts. Follow the [project deployment guide](doc/PROJECT.md) for initialization, registration and upgrades. Configure the [host GitHub App](doc/GITHUB_APP.md) for PR and report publication.
 
-The following interactive setup runs inside a standalone template checkout. It is also available for existing single-repository installations.
+For the guided GitHub project setup, start the harness installer in an interactive terminal:
 
 ```bash
-./install.sh
+curl -fsSL https://raw.githubusercontent.com/milyin/HERMES_KANBAN_TEMPLATE/project-aware-kanban/bootstrap.sh | bash
 ```
+
+The installer asks for a parent directory and a project workspace. Place each project in its own parent. The template and workspace are sibling Git checkouts alongside a private `.hermes-local/` runtime. An existing template checkout can start the same wizard with `./install.sh`. Cloning a private workspace requires Git access to it. Creating a workspace repository requires an authenticated GitHub CLI (`gh`) and permission to create a repository in the selected account.
 
 ## 1. Prerequisites
 
@@ -33,17 +35,17 @@ The installer creates four profiles using the `openai-codex` provider. The Devel
 
 Choose a default Codex model for developer jobs. To override it for one job, put a line such as `model: gpt-6.2-astra` in the card description.
 
-To set up the Default board for a project, enter a GitHub `owner/repo` or an HTTPS or SSH Git clone URL. The installer clones it under `.hermes-local/repos/`, uses the clone for the board’s worktree cards, and names the board after the repository. For example, `milyin/prebindgen` produces a board displayed as **prebindgen** with the internal ID `default`. Set up Git credentials on the Hermes host before cloning a private repository.
+For a standalone installation, you can configure the Default board by entering a GitHub `owner/repo` or an HTTPS or SSH Git clone URL. The installer clones it under `.hermes-local/repos/`, uses the clone for the board’s worktree cards, and names the board after the repository. For example, `milyin/prebindgen` produces a board displayed as **prebindgen** with the internal ID `default`. Set up Git credentials on the Hermes host before cloning a private repository.
 
-Press Enter to skip cloning and keep the **Default** board as-is. On reinstall, Enter keeps the current board setup, and entering the same clone URL reuses the local clone. You can create multiple boards, each with its own repository checkout.
+In standalone setup, press Enter to skip cloning and keep the **Default** board as-is. On reinstall, Enter keeps the current board setup, and entering the same clone URL reuses the local clone. You can create multiple boards, each with its own repository checkout.
 
-The installer prepares the runtime, creates the workflow virtual environment, and installs the workflow profiles. Settings, credentials, and Kanban data live in the Git-ignored `.hermes-local/` directory. Commands in `.hermes-local/bin/` take precedence inside the workspace when that directory exists.
+The installer prepares the runtime, creates the workflow virtual environment, and installs the workflow profiles. Settings, credentials, and Kanban data live in the installation parent’s `.hermes-local/` directory for a new project, or the checkout’s existing runtime for a standalone installation. Commands in `.hermes-local/bin/` take precedence inside the workspace when that directory exists.
 
 The installer saves dashboard settings to `.hermes-local/dashboard.env`. Run the installer again to change them. If you select a different dashboard port, the installer stops this checkout's running dashboard so you can start it on the new port.
 
 ## 3. Start the dashboard and sign in
 
-To open a project shell manually, run this from the project directory.
+To open a project shell manually, run this from the template checkout. It opens the workspace bound to the installation.
 
 ```bash
 ./env.sh

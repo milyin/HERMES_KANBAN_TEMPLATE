@@ -9,9 +9,14 @@ if [[ $# -ne 1 || -z ${1:-} || $1 == --help || $1 == -h ]]; then
     exit 2
 fi
 
-workspace=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-export HERMES_HOME="${HERMES_HOME:-$workspace/.hermes-local}"
-export HERMES_KANBAN_HOME="${HERMES_KANBAN_HOME:-$HERMES_HOME}"
+template=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+runtime_home=${HERMES_KANBAN_HOME:-${HERMES_HOME:-}}
+if [[ -z "$runtime_home" ]]; then
+    workspace=$(python3 "$template/scripts/project.py" --default-workspace "$template")
+    runtime_home=$(python3 "$template/scripts/project.py" --home "$workspace")
+fi
+export HERMES_HOME="$runtime_home"
+export HERMES_KANBAN_HOME="$runtime_home"
 if [[ -d "$HERMES_HOME/bin" ]]; then
     export PATH="$HERMES_HOME/bin:$PATH"
 fi

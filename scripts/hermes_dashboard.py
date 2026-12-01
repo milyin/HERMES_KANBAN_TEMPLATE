@@ -14,6 +14,8 @@ import socket
 import subprocess
 import sys
 
+from project import PROJECT_REF_FILE, bound_workspace, default_workspace, deployment_home, environment, load_manifest
+
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 9119
@@ -92,6 +94,13 @@ def start_dashboard(workspace, home, port, log):
     if dashboard_running(home, port):
         return
 
+    env = environment(workspace, home=home)
+    board = os.environ.get("HERMES_KANBAN_BOARD")
+    if not board and (home / PROJECT_REF_FILE).is_file():
+        board = load_manifest(workspace)["board"]
+    if board:
+        env["HERMES_KANBAN_BOARD"] = board
+    env["HERMES_DASHBOARD_FILES_ROOT"] = str(workspace)
     log.parent.mkdir(parents=True, exist_ok=True)
     with os.fdopen(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "ab") as output:
         # Keep direnv's export pipe out of the child and give this home its own backend.
@@ -102,7 +111,7 @@ def start_dashboard(workspace, home, port, log):
             stdout=output,
             stderr=subprocess.STDOUT,
             cwd=workspace,
-            env={**os.environ, "HERMES_DASHBOARD_FILES_ROOT": str(workspace)},
+            env=env,
             close_fds=True,
             start_new_session=True,
         )
@@ -137,11 +146,22 @@ def dashboard_access(port, settings):
     return f"http://{HOST}:{forward_port}/kanban", tunnel
 
 
+def dashboard_context(template, workspace=None):
+    configured = os.environ.get("HERMES_KANBAN_HOME") or os.environ.get("HERMES_HOME")
+    home = Path(configured).expanduser().resolve() if configured else None
+    bound = bound_workspace(home) if home is not None else None
+    if workspace is None:
+        workspace = bound if bound is not None else default_workspace(template)
+    workspace = Path(workspace).resolve()
+    if bound is not None and (bound != workspace or not bound.is_dir()):
+        raise ValueError(f"Hermes runtime {home} is bound to {bound}")
+    return workspace, home if home is not None else deployment_home(workspace)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--export-settings", type=Path, help="print dashboard settings as Bash exports")
-    parser.add_argument("--workspace", type=Path, default=Path(__file__).resolve().parents[1],
-                        help="checkout shown in dashboard Files")
+    parser.add_argument("--workspace", type=Path, help="checkout shown in dashboard Files")
     args = parser.parse_args()
     if args.export_settings is not None:
         try:
@@ -154,31 +174,31 @@ def main():
         return 0
 
     try:
-        port = parse_port(os.environ.get("HERMES_DASHBOARD_PORT") or DEFAULT_PORT)
-    except ValueError:
-        print("HERMES_DASHBOARD_PORT must be an integer from 1 to 65535.", file=sys.stderr)
+        workspace, home = dashboard_context(Path(__file__).resolve().parents[1], args.workspace)
+        settings = {**read_dashboard_settings(home / "dashboard.env"), **os.environ}
+        port = parse_port(settings.get("HERMES_DASHBOARD_PORT") or DEFAULT_PORT)
+    except (OSError, ValueError) as error:
+        print(error, file=sys.stderr)
         return 1
-
-    workspace = args.workspace.resolve()
-    home = Path(os.environ["HERMES_HOME"]).resolve()
     log = home / "cache" / "dashboard.log"
 
     status = 0
-    if os.environ.get("HERMES_DASHBOARD_AUTOSTART") != "0":
+    if settings.get("HERMES_DASHBOARD_AUTOSTART") != "0":
         try:
-            if not all(shutil.which(command) for command in ("hermes", "flock")):
+            path = environment(workspace, home=home)["PATH"]
+            if not all(shutil.which(command, path=path) for command in ("hermes", "flock")):
                 raise RuntimeError("hermes and flock are required")
             start_dashboard(workspace, home, port, log)
         except DashboardPortInUse as error:
             print(f"Hermes dashboard not started: {error} "
                   f"Set HERMES_DASHBOARD_PORT in {home / 'dashboard.env'}.", file=sys.stderr)
             status = 1
-        except (OSError, RuntimeError) as error:
+        except (OSError, RuntimeError, ValueError) as error:
             print(f"Hermes dashboard not started: {error}", file=sys.stderr)
             status = 1
 
     try:
-        url, tunnel = dashboard_access(port, os.environ)
+        url, tunnel = dashboard_access(port, settings)
     except ValueError:
         print("HERMES_DASHBOARD_SSH_PORT and HERMES_DASHBOARD_FORWARD_PORT must be ports from 1 to 65535.",
               file=sys.stderr)

@@ -6,7 +6,7 @@ The Coordinator publishes verified work through a GitHub App installation. The s
 
 1. Create a GitHub App and install it on the selected publication repositories in your project manifest. Grant repository **Contents** and **Pull requests** read/write. Grant **Workflows** write if the project publishes changes under `.github/workflows/`.
 2. Save the private key in a host-only directory with mode `0700`. Set the key to mode `0600`. Verify that the developer and reviewer sandboxes cannot read the key and do not receive it through their environment. File ownership protects the key from other OS accounts. Use a sandbox or OS identity to isolate processes that run under the same account.
-3. Save the local configuration as `.hermes-local/kanban-workflow/github-app.json` in the workspace with mode `0600`. The workspace installer and updates preserve this file. List the repositories where the project App may publish.
+3. Save the local configuration as `$HERMES_HOME/kanban-workflow/github-app.json` using the project shell with mode `0600`. The workspace installer and updates preserve this file. List the repositories where the project App may publish.
 
 ```json
 {

@@ -43,7 +43,9 @@ PR_FIELDS = ("author,baseRefName,headRefOid,isDraft,mergeable,mergeStateStatus,"
 
 
 def workspace():
-    return hermes_home().parent
+    from project import workspace_from_home
+
+    return workspace_from_home(hermes_home())
 
 
 def policy_and_revision():
@@ -747,20 +749,21 @@ def report_destination(manifest):
 
 def scheduled_run(role):
     home = hermes_home()
-    from project import approved_ref
+    root = workspace()
+    from project import approved_ref, environment
 
     with lock(home / "kanban-workflow" / f"{role}.lock", blocking=False) as lease:
         if lease is None:
             raise WorkflowError(f"A {role} run is already active")
         before, _ = policy_and_revision()
-        if github_repo(git(workspace(), "remote", "get-url", "origin")) != github_repo(
+        if github_repo(git(root, "remote", "get-url", "origin")) != github_repo(
             before["workspace"].get("source_url", before["workspace"]["url"])
         ):
             raise WorkflowError("The workspace origin does not match the approved GitHub repository")
-        ref = approved_ref(workspace())
+        ref = approved_ref(root)
         branch = ref.removeprefix("refs/remotes/origin/")
         with lock(home / "kanban-workflow" / "project-fetch.lock"):
-            git(workspace(), "fetch", "--no-tags", "--no-recurse-submodules", "origin",
+            git(root, "fetch", "--no-tags", "--no-recurse-submodules", "origin",
                 f"refs/heads/{branch}:{ref}")
             manifest, revision = policy_and_revision()
         if role == "coordinator":
@@ -778,15 +781,15 @@ def scheduled_run(role):
                             "Route new work, resolve or escalate blockers, reconcile existing PRs and apply "
                             "the quota-checked dispatch command to eligible work. Summarize actual changes and operator requests."),
         }
-        env = {**os.environ, "HERMES_HOME": str(home), "HERMES_KANBAN_HOME": str(home),
-               "HERMES_ENABLE_PROJECT_PLUGINS": "0", "HERMES_KANBAN_APPROVED_SHA": revision}
-        for name in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN", "HERMES_PROFILE", "HERMES_PROFILE_NAME"):
+        env = {**environment(root, home=home), "HERMES_ENABLE_PROJECT_PLUGINS": "0",
+               "HERMES_KANBAN_APPROVED_SHA": revision}
+        for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME"):
             env.pop(name, None)
         # Hermes automatically loads instruction files while walking from its working directory
         # to a Git root. Read project rules through the SHA-pinned tool, even after a session resumes.
         with tempfile.TemporaryDirectory(prefix="hermes-role-context-") as directory:
             context = Path(directory).resolve()
-            if context.is_relative_to(workspace()):
+            if context.is_relative_to(root):
                 raise WorkflowError("The role temp directory must be outside the project checkout")
             env["TERMINAL_CWD"] = str(context)
             output = command(["hermes", "-p", role, "chat", "--continue", session, "--create-if-missing",

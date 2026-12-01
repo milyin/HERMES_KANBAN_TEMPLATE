@@ -21,10 +21,13 @@ from hermes_dashboard import (
 
 
 from project import (
-    MANIFEST_FILE, PROJECT_REF_FILE, PROJECT_SOURCE_FILE, approved_file, approved_manifest, approved_ref,
-    deployment_home, environment, github_repo, hermes, installation_lock, prepare_repositories, register,
-    validate_workspace, verify_registration,
+    HOME_NAME, MANIFEST_FILE, PROJECT_REF_FILE, PROJECT_SOURCE_FILE, approved_file, approved_manifest, approved_ref,
+    bind_workspace, bound_workspace, default_workspace, deployment_home, environment, github_repo, hermes,
+    installation_lock,
+    prepare_repositories, register,
+    run_git, validate_workspace, verify_registration,
 )
+from workspace_setup import ORIGIN_REFS, clone_workspace, create_workspace, github_clone_url, github_repository_name
 
 
 TEMPLATE = Path(__file__).resolve().parents[1]
@@ -301,7 +304,7 @@ def show_next_steps(workspace, settings_file, settings, port, automatic_env, pro
     print("  hermes gateway run")
     if project:
         print("\nRun the project's coordinator from the project shell.")
-        print("  bash .hermes-local/scripts/hermes-kanban-coordinator.sh")
+        print('  bash "$HERMES_HOME/scripts/hermes-kanban-coordinator.sh"')
         print("For scheduling and the Architect runner, see doc/PROJECT.md in the template checkout.")
     if tunnel:
         print(f"\nRun this on your client machine and leave the tunnel open.\n  {tunnel}")
@@ -347,14 +350,16 @@ def check_deployment(workspace, manifest):
 
 
 def install(workspace, manifest, mode, non_interactive, legacy, project_ref):
-    home = deployment_home(workspace)
+    external = bool(manifest and mode == "init" and workspace != TEMPLATE)
+    home = deployment_home(workspace, external=external)
     if manifest and mode != "update":
-        validate_workspace(workspace, manifest)
+        validate_workspace(workspace, manifest, home=home)
     if mode == "check":
         project_id = check_deployment(workspace, manifest)
         print(f"Architect project {project_id} is bound to board {manifest['board']} at {workspace}")
         return
-    env = check_prerequisites(workspace)
+    if not external:
+        env = check_prerequisites(workspace)
     if mode == "update":
         if not home.is_dir():
             raise ValueError(f"Deployment is missing at {home}. Run ./install.sh init.")
@@ -368,10 +373,13 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref):
             refresh_workflow(workspace, env)
         print(f"Updated managed workflow files in {home}")
         return
-    with installation_lock(workspace):
+    with installation_lock(workspace, external=external) as home:
         if manifest:
+            bind_workspace(workspace, home)
             # Serialize ref selection with init, and refuse a raced change to the trusted ref.
             approved_ref(workspace, project_ref)
+        if external:
+            env = check_prerequisites(workspace)
         settings_file = home / "dashboard.env"
         settings = read_dashboard_settings(settings_file)
         settings_exist = settings_file.is_file()
@@ -422,17 +430,180 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref):
     show_next_steps(workspace, settings_file, settings, port, direnv_active(workspace, env), bool(manifest))
 
 
-def main():
+def project_refs(workspace):
+    origin = run_git(workspace, "config", "--local", "--get", "remote.origin.url")
+    if origin.returncode:
+        return []
+    try:
+        github_repo(origin.stdout.rstrip("\n"))
+    except ValueError:
+        return []
+    refs = run_git(workspace, "for-each-ref", "--format=%(refname) %(objectname) %(symref)", ORIGIN_REFS)
+    if refs.returncode:
+        raise ValueError(f"Could not list origin branches for {workspace}")
+    candidates = []
+    for line in refs.stdout.splitlines():
+        ref, revision, symbolic = line.split(" ", 2)
+        if symbolic or ref == ORIGIN_REFS + "HEAD":
+            continue
+        try:
+            approved_file(workspace, revision, MANIFEST_FILE)
+        except ValueError:
+            continue
+        candidates.append(ref)
+    return candidates
+
+
+def select_project_ref(workspace, refs):
+    default = approved_ref(workspace)
+    pinned = (deployment_home(workspace) / PROJECT_REF_FILE).is_file()
+    if pinned:
+        if default not in refs:
+            raise ValueError(f"Fetch {default} with a committed {MANIFEST_FILE} in {workspace}")
+        refs = [default]
+    if not refs:
+        raise ValueError(f"Fetch a branch from origin with a committed {MANIFEST_FILE} in {workspace}")
+    if default not in refs:
+        upstream = run_git(workspace, "rev-parse", "--symbolic-full-name", "@{upstream}").stdout.strip()
+        default = upstream if upstream in refs else refs[0] if len(refs) == 1 else ""
+
+    origin = run_git(workspace, "config", "--local", "--get", "remote.origin.url")
+    print(f"Workspace origin: {github_repo(origin.stdout.rstrip())}")
+    if len(refs) > 1:
+        print("Fetched origin refs containing a project manifest:")
+        for ref in refs:
+            print(f"  {ref}")
+
+    def trusted_ref(value):
+        ref = value if value.startswith(ORIGIN_REFS) else ORIGIN_REFS + value
+        if ref not in refs:
+            raise ValueError(f"Select a listed origin ref containing {MANIFEST_FILE}: {', '.join(refs)}")
+        return approved_ref(workspace, ref)
+
+    return ask("Trusted project ref", default, trusted_ref)
+
+
+def select_cloned_ref(checkout, destination):
+    refs = project_refs(checkout)
+    if not refs:
+        raise ValueError(
+            f"No fetched origin branch for {destination.name} contains a committed {MANIFEST_FILE}. "
+            "Commit the manifest, ignore patterns, and project guidance on a governing branch and push it, "
+            "then retry the clone. See doc/PROJECT.md."
+        )
+    return select_project_ref(checkout, refs)
+
+
+def create_project(parent):
+    repo = ask("Name of new GitHub repository (owner/repo)", "", github_repository_name)
+    name = ask("Project name", repo.split("/", 1)[1])
+
+    def visibility_choice(value):
+        value = value.lower()
+        if value not in ("private", "public"):
+            raise ValueError("Enter private or public.")
+        return value
+
+    visibility = ask("GitHub repository visibility (private/public)", "private", visibility_choice)
+    confirmation = ask(f"Create {visibility} GitHub repository {repo} and push the initial main commit (yes/no)", "no")
+    if confirmation.lower() != "yes":
+        raise EOFError
+    return create_workspace(parent, repo, name, visibility)
+
+
+def select_project():
+    parent = TEMPLATE.parent
+    install_parent = os.environ.get("HERMES_INSTALL_PARENT")
+    if install_parent and Path(install_parent).resolve(strict=True) != parent:
+        raise ValueError(f"HERMES_INSTALL_PARENT must match the template's parent directory {parent}")
+    runtime = parent / HOME_NAME
+    binding = bound_workspace(runtime) if runtime.is_dir() and not runtime.is_symlink() else None
+    template_project = (binding == TEMPLATE or (TEMPLATE / MANIFEST_FILE).exists()
+                        or (TEMPLATE / HOME_NAME / PROJECT_REF_FILE).exists())
+    candidates = {}
+    for path in sorted(parent.iterdir()):
+        if path == TEMPLATE or path.is_symlink() or not (path / ".git").exists():
+            continue
+        refs = project_refs(path)
+        local_pin = path / HOME_NAME / PROJECT_REF_FILE
+        if path == binding or refs or (path / MANIFEST_FILE).exists() or local_pin.is_file():
+            candidates[path] = refs
+    if candidates:
+        print("Project workspaces found alongside this checkout:")
+        for path in candidates:
+            print(f"  {path}")
+
+    standalone = not template_project and not install_parent
+
+    def workspace_choice(value):
+        if value.lower() in ("clone", "create"):
+            return value.lower()
+        if standalone and value.lower() == "standalone":
+            return TEMPLATE
+        if not value:
+            raise ValueError("Enter a workspace checkout path or GitHub repository, clone, or create.")
+        try:
+            path = Path(value).expanduser().resolve(strict=True)
+        except OSError as error:
+            try:
+                return github_clone_url(value)
+            except ValueError:
+                raise ValueError(f"Workspace path does not exist: {value}") from error
+        if not (path / ".git").exists():
+            raise ValueError(f"{path} must be a Git checkout root")
+        if install_parent and path.parent != parent:
+            raise ValueError(f"Choose a workspace checkout directly under {parent}.")
+        if path == TEMPLATE and not template_project:
+            raise ValueError("Choose a separate project workspace checkout.")
+        return path
+
+    default = "standalone" if standalone else "clone"
+    if template_project:
+        default = TEMPLATE
+    elif binding in candidates:
+        default = binding
+    elif len(candidates) == 1:
+        default = next(iter(candidates))
+    elif candidates:
+        default = ""
+    choices = "path, GitHub owner/repo or URL, clone, create"
+    if standalone:
+        choices += ", or standalone"
+    workspace = ask(f"Project workspace checkout ({choices})", default, workspace_choice)
+    if workspace == "create":
+        return create_project(parent)
+    if isinstance(workspace, str):
+        url = workspace
+        if workspace == "clone":
+            url = ask("GitHub workspace repository (owner/repo or clone URL)", "", github_clone_url)
+        return clone_workspace(parent, url, select_cloned_ref)
+    if workspace == TEMPLATE and standalone:
+        return workspace, None
+    refs = candidates.get(workspace)
+    return workspace, select_project_ref(workspace, project_refs(workspace) if refs is None else refs)
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("init", "update", "check"), nargs="?")
-    parser.add_argument("workspace", type=Path, nargs="?", default=TEMPLATE, help="checkout with hermes-project.json")
+    parser.add_argument("workspace", type=Path, nargs="?", help="checkout with hermes-project.json")
     parser.add_argument("--project-ref", help="trusted refs/remotes/origin/<branch> for a new project")
     parser.add_argument("--non-interactive", action="store_true", help="use defaults for new settings")
-    args = parser.parse_args()
+    argv = sys.argv[1:] if argv is None else argv
+    args = parser.parse_args(argv)
     try:
-        workspace = args.workspace.resolve(strict=True)
+        wizard_ref = None
+        if not argv and sys.stdin.isatty():
+            workspace, wizard_ref = select_project()
+        elif args.workspace is not None:
+            workspace = args.workspace.resolve(strict=True)
+        elif args.mode in ("update", "check"):
+            workspace = default_workspace(TEMPLATE)
+        else:
+            workspace = TEMPLATE
         home = deployment_home(workspace)
         legacy = (args.mode in (None, "update")
+                  and wizard_ref is None
                   and not (workspace / MANIFEST_FILE).exists()
                   and not (home / PROJECT_REF_FILE).exists())
         if args.project_ref and (legacy or args.mode in ("check", "update")):
@@ -440,7 +611,9 @@ def main():
         manifest = None
         project_ref = None
         if not legacy:
-            project_ref = approved_ref(workspace, args.project_ref)
+            if args.mode in (None, "init") and workspace != TEMPLATE:
+                deployment_home(workspace, external=True)
+            project_ref = approved_ref(workspace, wizard_ref or args.project_ref)
             manifest, revision = approved_manifest(workspace, ref=project_ref)
             for doc in manifest.get("authoritative_docs", []):
                 approved_file(workspace, revision, doc)

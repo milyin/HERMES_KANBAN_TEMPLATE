@@ -43,7 +43,7 @@ Add `hermes-project.json` to the workspace repository’s governing branch. The 
 - Each `repositories` entry names a workspace-relative checkout path. The installer clones missing checkouts from the source URL and verifies existing origins. Existing component branches and work are preserved. Set `base_branch` for the working PR base, `final_branch` for the final target, and `approvers` to authorize GitHub review. List mandatory GitHub check names in `required_checks` when the project relies on named CI jobs. Set `operator` to the operator's GitHub login.
 - `authoritative_docs` lists tracked text files in the workspace repository. `report_path` is a workspace-relative directory for reports intended for GitHub. `quota_limit_id` selects which Codex usage limit governs scheduling and defaults to `codex`. With `quota_policy: "exhaustion"` (default), hold new work when an applicable window is exhausted. Use `"paced"` to also hold when the percentage already used exceeds the elapsed percentage of the window. An unreadable allowance holds new dispatch under either policy. The workspace root, checkout paths, and documents have the same relative layout on every machine.
 
-Add `/.hermes-local/`, `/.worktrees/`, and each component checkout directory to the workspace repository's `.gitignore`. For example:
+Ignore `/.worktrees/` and each component checkout in the workspace repository. If you also use the legacy in-checkout runtime, ignore `/.hermes-local/` there as well.
 
 ```gitignore
 /.hermes-local/
@@ -51,11 +51,13 @@ Add `/.hermes-local/`, `/.worktrees/`, and each component checkout directory to 
 /component/
 ```
 
-Push the manifest, ignore patterns, and documents to the governing branch and fetch the branch on the Hermes host. Initialization trusts the remote-tracking branch named by `refs/remotes/origin/HEAD` or `refs/remotes/origin/main` when the former is absent. To choose another governing branch, use `--project-ref refs/remotes/origin/BRANCH` during initialization. Hermes stores that choice in its local deployment. Policy and authoritative documents come from the same commit at that ref. A local worktree edit or feature-branch commit leaves the approved policy unchanged.
+Push the manifest, ignore patterns, and documents to the governing branch and fetch the branch on the Hermes host. The installer stores the selected origin ref in its local deployment. Policy and authoritative documents come from the same commit at that ref. Local edits and commits leave the approved policy unchanged until they reach the trusted origin branch and are fetched.
 
 ## Initialize and check
 
-From the Hermes Kanban template checkout, point the installer at the workspace checkout. See the [installation requirements](../INSTALLATION.md) for the Hermes and Codex CLI setup.
+Use the guided installer in the [installation guide](../INSTALLATION.md), or run `./install.sh` from the template checkout. Select the installation parent and workspace as prompted. The workspace may be an existing sibling checkout, a repository to clone, or a new GitHub repository. For an existing project, confirm the fetched origin branch containing its authoritative manifest. The installer records the trusted ref for later launches and updates.
+
+For explicit initialization, supply the workspace path. By default, `init` uses the branch named by `refs/remotes/origin/HEAD`, or `refs/remotes/origin/main` if the origin default ref is absent. Use `--project-ref refs/remotes/origin/BRANCH` to select a different governing branch for a new deployment. Add `--non-interactive` to use defaults for new settings.
 
 ```sh
 ./install.sh init ../my-workspace
@@ -80,7 +82,7 @@ hermes -p architect kanban --board example-project create \
   'Plan the next approved project increment'
 ```
 
-The project shell targets the deployment under the workspace. Dashboard settings, profile memory, Codex state, credential stores, and Kanban databases stay under `.hermes-local/`. Run `./workflow/session.sh CARD_ID --board BOARD` from the template checkout within that project shell to open a developer session.
+The project shell uses the deployment in the installation parent. Existing deployments with an in-workspace home keep their original location. Dashboard settings, profile memory, Codex state, credential stores, and Kanban databases stay under `.hermes-local/`. Run `./workflow/session.sh CARD_ID --board BOARD` from the template checkout within that project shell to open a developer session.
 
 ## Update managed files
 
@@ -104,8 +106,8 @@ Project initialization turns off the gateway's automatic Kanban dispatch so the 
 From the project shell, run a single Architect or Coordinator pass:
 
 ```sh
-bash .hermes-local/scripts/hermes-kanban-architect.sh
-bash .hermes-local/scripts/hermes-kanban-coordinator.sh
+bash "$HERMES_HOME"/scripts/hermes-kanban-architect.sh
+bash "$HERMES_HOME"/scripts/hermes-kanban-coordinator.sh
 ```
 
 With the workspace gateway running, create schedules for unattended passes using the Hermes cron CLI. This example runs the Coordinator every 15 minutes and the Architect each morning. Choose frequencies and a timezone appropriate for the project.

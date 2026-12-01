@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026
+
+set -euo pipefail
+
+repository=https://github.com/milyin/HERMES_KANBAN_TEMPLATE.git
+# Set this to main when the bootstrap is released on that branch.
+default_ref=project-aware-kanban
+staging=
+reserved=
+
+fail() {
+    printf 'Bootstrap failed: %s\n' "$*" >&2
+    exit 1
+}
+
+cleanup() {
+    if [[ -n $reserved ]]; then
+        rmdir -- "$reserved" 2>/dev/null || true
+    fi
+    if [[ -n $staging ]]; then
+        rm -rf -- "$staging"
+    fi
+}
+
+clone_template() {
+    local parent=$1 template=$2 ref=$3
+    local GIT_TERMINAL_PROMPT=0
+    export GIT_TERMINAL_PROMPT
+    staging=$(mktemp -d "$parent/.hermes-template.XXXXXXXX")
+    git -c core.hooksPath=/dev/null clone --no-tags --single-branch --branch "$ref" -- \
+        "$repository" "$staging/checkout" </dev/null
+    mkdir -- "$template" || fail "The template path appeared during download: $template"
+    reserved=$template
+    python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$staging/checkout" "$template"
+    reserved=
+}
+
+update_template() {
+    local template=$1 ref=$2 root origin branch changes revision
+    local GIT_TERMINAL_PROMPT=0
+    export GIT_TERMINAL_PROMPT
+    [[ -d $template && ! -L $template ]] || fail "The template path is not a regular directory: $template"
+    root=$(git -C "$template" rev-parse --show-toplevel 2>/dev/null) ||
+        fail "The existing path is not a template checkout: $template"
+    [[ $root == "$template" ]] || fail "The existing path is not a checkout root: $template"
+    origin=$(git -C "$template" config --local --get remote.origin.url) ||
+        fail "The existing template has no origin: $template"
+    case $(printf '%s' "$origin" | LC_ALL=C tr '[:upper:]' '[:lower:]') in
+        https://github.com/milyin/hermes_kanban_template|https://github.com/milyin/hermes_kanban_template.git|\
+        git@github.com:milyin/hermes_kanban_template|git@github.com:milyin/hermes_kanban_template.git|\
+        ssh://git@github.com/milyin/hermes_kanban_template|ssh://git@github.com/milyin/hermes_kanban_template.git) ;;
+        *) fail "The existing template checkout has a different origin: $template" ;;
+    esac
+    branch=$(git -C "$template" symbolic-ref --quiet --short HEAD) ||
+        fail "The existing template has a detached HEAD: $template"
+    [[ $branch == "$ref" ]] ||
+        fail "The existing template uses branch $branch. Switch it to $ref or choose another installation parent."
+    changes=$(git -C "$template" -c core.fsmonitor=false status --porcelain=v1 \
+        --untracked-files=all --ignore-submodules=none)
+    [[ -z $changes ]] || fail "The existing template has local changes: $template"
+    git -C "$template" fetch --no-tags --no-recurse-submodules -- "$repository" \
+        "refs/heads/$ref:refs/remotes/origin/$ref" </dev/null
+    revision=$(git -C "$template" rev-parse --verify "refs/remotes/origin/$ref^{commit}")
+    git -C "$template" merge-base --is-ancestor HEAD "$revision" ||
+        fail "The existing template has local commits absent from $ref: $template"
+    git -C "$template" -c core.hooksPath=/dev/null merge --ff-only --no-overwrite-ignore "$revision" </dev/null
+    [[ $(git -C "$template" rev-parse HEAD) == "$revision" ]] ||
+        fail "The template changed during the update: $template"
+}
+
+main() {
+    local parent= ref=$default_ref template
+    while (( $# )); do
+        case $1 in
+            --parent|--ref)
+                [[ $# -ge 2 && -n $2 ]] || fail "$1 requires a value"
+                if [[ $1 == --parent ]]; then parent=$2; else ref=$2; fi
+                shift 2 ;;
+            -h|--help)
+                printf 'Usage: bootstrap.sh [--parent DIRECTORY] [--ref BRANCH]\n'
+                return ;;
+            *) fail "Unknown option: $1" ;;
+        esac
+    done
+    command -v git >/dev/null || fail "Install Git first."
+    command -v python3 >/dev/null || fail "Install Python 3 first."
+    [[ $ref != -* ]] && git check-ref-format "refs/heads/$ref" ||
+        fail "Choose a valid Git branch with --ref."
+    if ! { exec 3</dev/tty; } 2>/dev/null; then
+        fail "Run setup from an interactive terminal."
+    fi
+    while [[ -z $parent ]]; do
+        printf 'Choose a dedicated installation directory, for example ~/HERMES_DEV/HERMES_KANBAN_PREBINDGEN.\n' >&2
+        printf 'Installation directory (enter . to use %s) > ' "$(pwd -P)" >&2
+        IFS= read -r parent <&3 || fail "Installation cancelled."
+    done
+    case $parent in
+        '~') parent=${HOME:?Set HOME to use ~} ;;
+        '~/'*) parent=${HOME:?Set HOME to use ~}/${parent:2} ;;
+        '~'*) fail "Use ~/ for your home directory or give the full path." ;;
+    esac
+    mkdir -p -- "$parent"
+    parent=$(cd -- "$parent" && pwd -P)
+    template=$parent/HERMES_KANBAN_TEMPLATE
+    trap cleanup EXIT
+    if [[ -e $template || -L $template ]]; then
+        update_template "$template" "$ref"
+    else
+        clone_template "$parent" "$template" "$ref"
+    fi
+    [[ -f $template/install.sh && ! -L $template/install.sh ]] ||
+        fail "The selected template branch has no installer: $ref"
+    cleanup
+    trap - EXIT
+    cd -- "$parent"
+    HERMES_INSTALL_PARENT=$parent exec bash "$template/install.sh" <&3 3<&-
+}
+
+main "$@"

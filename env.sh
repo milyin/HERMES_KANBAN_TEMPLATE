@@ -13,8 +13,13 @@ if [[ $# -gt 1 || ${1:-} == --help || ${1:-} == -h ]]; then
 fi
 
 template=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-workspace=$(CDPATH= cd -- "${1:-$template}" && pwd -P)
-if [[ "$workspace" != "$template" && ! -f "$workspace/.hermes-local/kanban-workflow/project-ref" ]]; then
+if [[ $# -eq 1 ]]; then
+    workspace=$(CDPATH= cd -- "$1" && pwd -P)
+else
+    workspace=$(python3 "$template/scripts/project.py" --default-workspace "$template")
+fi
+runtime_home=$(python3 "$template/scripts/project.py" --home "$workspace")
+if [[ "$workspace" != "$template" && ! -f "$runtime_home/kanban-workflow/project-ref" ]]; then
     printf 'Initialize the Hermes project deployment in %s first.\n' "$workspace" >&2
     exit 1
 fi

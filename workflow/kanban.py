@@ -42,7 +42,9 @@ NETWORK_DENIAL = re.compile(
 def hermes_home():
     if SOURCE.name == "kanban-workflow":
         return SOURCE.parent
-    return Path(os.environ.get("HERMES_HOME", SOURCE.parent / ".hermes-local")).expanduser().resolve()
+    configured = os.environ.get("HERMES_KANBAN_HOME") or os.environ.get("HERMES_HOME")
+    home = Path(configured) if configured else SOURCE.parent / ".hermes-local"
+    return home.expanduser().resolve()
 
 
 def write_file(path, contents):
@@ -213,7 +215,8 @@ def card_dir(args):
 
 
 def hermes_env():
-    return {**os.environ, "HERMES_HOME": str(hermes_home())}
+    home = str(hermes_home())
+    return {**os.environ, "HERMES_HOME": home, "HERMES_KANBAN_HOME": home}
 
 
 def read_card_data(args, card_id=None):
@@ -296,6 +299,12 @@ def cmd_references(args):
         emit(result)
 
 
+def project_workspace():
+    from project import workspace_from_home
+
+    return workspace_from_home(hermes_home())
+
+
 def project_pin():
     return hermes_home() / "kanban-workflow" / "project-ref"
 
@@ -306,7 +315,7 @@ def project_manifest(args):
         return None
     from project import approved_manifest
 
-    manifest, _ = approved_manifest(hermes_home().parent)
+    manifest, _ = approved_manifest(project_workspace())
     if manifest["board"] != args.board:
         raise WorkflowError(f"The approved project is linked to board {manifest['board']}")
     return manifest
@@ -752,7 +761,7 @@ def cmd_run(args):
             manifest = project_manifest(args)
             if manifest and not (
                 workspace.is_relative_to(hermes_home() / "kanban")
-                or workspace == hermes_home().parent / ".worktrees" / args.card
+                or workspace == project_workspace() / ".worktrees" / args.card
             ):
                 raise WorkflowError("Use the project's isolated Hermes card workspace for component builds")
             specs = component_specs(intake, manifest)
