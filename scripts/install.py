@@ -24,8 +24,7 @@ from project import (
     HOME_NAME, MANIFEST_FILE, PROJECT_REF_FILE, PROJECT_SOURCE_FILE, approved_file, approved_manifest, approved_ref,
     bind_workspace, bound_workspace, default_workspace, deployment_home, environment, github_repo, hermes,
     installation_lock,
-    prepare_repositories, register,
-    run_git, validate_workspace, verify_registration,
+    prepare_repositories, register, require_dedicated_install_parent, run_git, validate_workspace, verify_registration,
 )
 from workspace_setup import ORIGIN_REFS, clone_workspace, create_workspace, github_clone_url, github_repository_name
 
@@ -352,6 +351,8 @@ def check_deployment(workspace, manifest):
 def install(workspace, manifest, mode, non_interactive, legacy, project_ref):
     external = bool(manifest and mode == "init" and workspace != TEMPLATE)
     home = deployment_home(workspace, external=external)
+    if mode == "init":
+        require_dedicated_install_parent(home)
     if manifest and mode != "update":
         validate_workspace(workspace, manifest, home=home)
     if mode == "check":

@@ -8,7 +8,7 @@ For the guided GitHub project setup, start the harness installer in an interacti
 curl -fsSL https://raw.githubusercontent.com/milyin/HERMES_KANBAN_TEMPLATE/project-aware-kanban/bootstrap.sh | bash
 ```
 
-The installer asks for a parent directory and a project workspace. Place each project in its own parent. The template and workspace are sibling Git checkouts alongside a private `.hermes-local/` runtime. An existing template checkout can start the same wizard with `./install.sh`. Cloning a private workspace requires Git access to it. Creating a workspace repository requires an authenticated GitHub CLI (`gh`) and permission to create a repository in the selected account.
+Enter an absolute path or a path relative to the directory where you started the installer. For example, from `~/HERMES_DEV`, entering `HERMES_KANBAN_PREBINDGEN` installs the local Hermes instance in `~/HERMES_DEV/HERMES_KANBAN_PREBINDGEN/.hermes-local/`. Choose a dedicated directory for each installation. The installer refuses the home directory itself. The template and workspace are sibling Git checkouts alongside a private `.hermes-local/` runtime. An existing template checkout can start the same wizard with `./install.sh`. Cloning a private workspace requires Git access to it. Creating a workspace repository requires an authenticated GitHub CLI (`gh`) and permission to create a repository in the selected account.
 
 ## 1. Prerequisites
 

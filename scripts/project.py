@@ -195,6 +195,13 @@ def parse_manifest(contents):
     return manifest
 
 
+def require_dedicated_install_parent(home):
+    parent = Path(home).parent
+    if parent.samefile(Path.home()):
+        raise ValueError(f"Setup cannot initialize {home} directly in your home directory. "
+                         "Choose a dedicated deployment directory, such as ~/hermes-projects.")
+
+
 def check_home_directory(home):
     if home.is_symlink() or home.exists() and not home.is_dir():
         raise ValueError(f"{home} must be a regular Hermes runtime directory")

@@ -65,7 +65,9 @@ class BootstrapTest(unittest.TestCase):
             os.execvpe("bash", ["bash", "-c", 'cat "$BOOTSTRAP_SCRIPT" | bash -s -- "$@"',
                                 "bootstrap-test", *map(str, args)], self.env)
         output = bytearray()
-        sent = parent_input is None
+        responses = iter(parent_input if isinstance(parent_input, list) else
+                         [] if parent_input is None else [parent_input])
+        prompts_answered = 0
         deadline = time.monotonic() + 15
         try:
             while time.monotonic() < deadline:
@@ -81,9 +83,11 @@ class BootstrapTest(unittest.TestCase):
                 if not data:
                     break
                 output.extend(data)
-                if not sent and b"Installation directory (" in output:
-                    os.write(terminal, f"{parent_input}\n".encode())
-                    sent = True
+                if output.count(b"Installation directory > ") > prompts_answered:
+                    prompts_answered += 1
+                    response = next(responses, None)
+                    if response is not None:
+                        os.write(terminal, f"{response}\n".encode())
             else:
                 os.kill(child, signal.SIGKILL)
             if time.monotonic() >= deadline:
@@ -98,13 +102,54 @@ class BootstrapTest(unittest.TestCase):
 
     def test_pipe_prompts_and_hands_interactive_terminal_to_selected_parent(self):
         parent = self.area / "a new parent"
+        alternate = self.area / "cdpath"
+        (alternate / parent.name).mkdir(parents=True)
+        self.env["CDPATH"] = str(alternate)
         code, output = self.run_bootstrap(parent_input=parent.name)
         self.assertEqual(code, 0, output)
+        self.assertIn(f"absolute path or a path relative to {self.area}", output)
+        self.assertIn(".hermes-local inside that directory", output)
         checkout = parent / TEMPLATE
         self.assertEqual(self.git(checkout, "branch", "--show-current"), CURRENT)
         self.assertEqual(self.git(checkout, "config", "remote.origin.url"), ORIGIN)
         self.assertEqual(self.receipt.read_text().splitlines(), [str(parent), str(parent), "1"])
         self.assertFalse(list(parent.glob(".hermes-template.*")))
+
+    def test_explicit_parent_rejects_the_real_home_and_its_aliases_before_terminal_access(self):
+        home = Path.home()
+        alias = self.area / "home alias"
+        alias.symlink_to(home, target_is_directory=True)
+        for value in ("~", "~//", f"{home}/missing-bootstrap-parent/..", str(alias)):
+            with self.subTest(value=value):
+                result = subprocess.run(
+                    ["bash", "-s", "--", "--parent", value], input=BOOTSTRAP.read_bytes(),
+                    capture_output=True, env=self.env, start_new_session=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"The installation directory cannot be your home directory.", result.stderr)
+                self.assertFalse(self.receipt.exists())
+
+    def test_interactive_home_selection_reprompts_and_accepts_a_home_subfolder(self):
+        fake_home = self.area / "fixture-home"
+        fake_home.mkdir()
+        alias = self.area / "home alias"
+        alias.symlink_to(fake_home, target_is_directory=True)
+        # Override home discovery only in the child Python process so this
+        # regression test cannot write to the account's real home.
+        site = self.area / "python-fixture"
+        site.mkdir()
+        (site / "sitecustomize.py").write_text(
+            "import os\nfrom pathlib import Path\n"
+            "Path.home = classmethod(lambda cls: cls(os.environ['BOOTSTRAP_FIXTURE_HOME']))\n"
+        )
+        self.env.update(PYTHONPATH=str(site), BOOTSTRAP_FIXTURE_HOME=str(fake_home))
+        code, output = self.run_bootstrap(parent_input=[str(alias), "~/hermes-install"])
+        self.assertEqual(code, 0, output)
+        self.assertIn("The installation directory cannot be your home directory.", output)
+        self.assertEqual(output.count("Installation directory > "), 2)
+        chosen = fake_home / "hermes-install"
+        self.assertEqual(self.receipt.read_text().splitlines()[:2], [str(chosen), str(chosen)])
+        self.assertFalse((fake_home / TEMPLATE).exists())
 
     def test_fast_forward_preserves_deployment_and_refuses_local_changes(self):
         parent = self.area / "existing"

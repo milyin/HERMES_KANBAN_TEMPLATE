@@ -12,7 +12,7 @@ import tempfile
 
 from project import (
     HOME_NAME, MANIFEST_FILE, approved_file, approved_manifest, deployment_home, github_repo, parse_manifest, run_git,
-    validate_workspace,
+    require_dedicated_install_parent, validate_workspace,
 )
 
 
@@ -43,7 +43,7 @@ def destination_for(parent, remote):
     destination = parent / without_git_suffix(remote).rsplit("/", 1)[1]
     if destination.name.casefold() == HOME_NAME or destination.exists() or destination.is_symlink():
         raise ValueError(f"Workspace destination {destination} is taken. Select the existing checkout or choose another repository.")
-    deployment_home(destination, external=True)
+    require_dedicated_install_parent(deployment_home(destination, external=True))
     return destination
 
 

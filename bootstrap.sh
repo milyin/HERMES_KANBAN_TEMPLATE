@@ -69,8 +69,32 @@ update_template() {
         fail "The template changed during the update: $template"
 }
 
+resolve_parent() {
+    python3 -c '
+from pathlib import Path
+import sys
+
+value = sys.argv[1]
+try:
+    home = Path.home().resolve()
+    if value == "~" or value.startswith("~/"):
+        candidate = (home / value[2:].lstrip("/")).resolve()
+    elif value.startswith("~"):
+        sys.exit("Use ~/ for your home directory or give the full path.")
+    else:
+        candidate = Path(value).resolve()
+    if candidate == home or (candidate.exists() and home.exists() and candidate.samefile(home)):
+        print("Choose a subdirectory or another location. The installation directory cannot be your home directory.",
+              file=sys.stderr)
+        sys.exit(2)
+    print(candidate)
+except (OSError, RuntimeError) as error:
+    sys.exit(f"Could not resolve the installation directory: {error}")
+' "$1"
+}
+
 main() {
-    local parent= ref=$default_ref template
+    local parent= ref=$default_ref template input status
     while (( $# )); do
         case $1 in
             --parent|--ref)
@@ -87,21 +111,28 @@ main() {
     command -v python3 >/dev/null || fail "Install Python 3 first."
     [[ $ref != -* ]] && git check-ref-format "refs/heads/$ref" ||
         fail "Choose a valid Git branch with --ref."
+    if [[ -n $parent ]]; then
+        parent=$(resolve_parent "$parent") || exit "$?"
+    fi
     if ! { exec 3</dev/tty; } 2>/dev/null; then
         fail "Run setup from an interactive terminal."
     fi
     while [[ -z $parent ]]; do
         printf 'Choose a dedicated installation directory, for example ~/HERMES_DEV/HERMES_KANBAN_PREBINDGEN.\n' >&2
-        printf 'Installation directory (enter . to use %s) > ' "$(pwd -P)" >&2
-        IFS= read -r parent <&3 || fail "Installation cancelled."
+        printf 'Enter an absolute path or a path relative to %s.\n' "$(pwd -P)" >&2
+        printf 'The local Hermes runtime will be stored in .hermes-local inside that directory.\n' >&2
+        printf 'Installation directory > ' >&2
+        IFS= read -r input <&3 || fail "Installation cancelled."
+        [[ -n $input ]] || continue
+        if parent=$(resolve_parent "$input"); then
+            break
+        else
+            status=$?
+            [[ $status == 2 ]] || exit "$status"
+        fi
     done
-    case $parent in
-        '~') parent=${HOME:?Set HOME to use ~} ;;
-        '~/'*) parent=${HOME:?Set HOME to use ~}/${parent:2} ;;
-        '~'*) fail "Use ~/ for your home directory or give the full path." ;;
-    esac
     mkdir -p -- "$parent"
-    parent=$(cd -- "$parent" && pwd -P)
+    parent=$(resolve_parent "$parent") || exit "$?"
     template=$parent/HERMES_KANBAN_TEMPLATE
     trap cleanup EXIT
     if [[ -e $template || -L $template ]]; then
