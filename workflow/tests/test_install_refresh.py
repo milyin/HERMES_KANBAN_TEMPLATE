@@ -140,7 +140,10 @@ class ManagedSkillLockTest(unittest.TestCase):
             custom_usage = {"locked": False, "pinned": True, "uses": 4}
             sidecar.write_text(json.dumps({"local-decision-process": custom_usage}))
             self.assertFalse(kanban.managed_skill_locked(profile_home, skill))
-            kanban.lock_managed_skills([("architect", profile_home, skill)], environment(workspace))
+            env = environment(workspace)
+            # A native command initializes dependencies for Hermes launchers that skip setup for --help.
+            kanban.command(["hermes", "-p", "default", "kanban", "boards", "list", "--json"], env=env)
+            kanban.lock_managed_skills([("architect", profile_home, skill)], env)
             self.assertTrue(kanban.managed_skill_locked(profile_home, skill))
             self.assertEqual(custom_usage, json.loads(sidecar.read_bytes())["local-decision-process"])
             self.assertEqual(custom, custom_file.read_bytes())
