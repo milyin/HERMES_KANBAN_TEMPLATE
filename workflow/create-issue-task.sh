@@ -18,8 +18,20 @@ fi
 
 issue_path=$1
 printf -v body 'Work on this issue and prepare a pull request.\n\nIssue: %s' "$issue_path"
-command=(hermes kanban create "Work on issue $issue_path"
-    --assignee developer --workspace scratch --body "$body")
+if [[ -f "$HERMES_HOME/kanban-workflow/project-ref" ]]; then
+    if [[ ! $issue_path =~ ^(https://github\.com/)?([[:alnum:]_.-]+/[[:alnum:]_.-]+)/issues/([1-9][0-9]*)/?$ ]]; then
+        printf 'Expected a GitHub issue URL or owner/repository/issues/number.\n' >&2
+        exit 2
+    fi
+    repository=${BASH_REMATCH[2]}
+    issue=${BASH_REMATCH[3]}
+    command=("$HERMES_HOME/workflow-venv/bin/python" "$HERMES_HOME/kanban-workflow/roles.py"
+        create "Work on $repository issue #$issue" --body "https://github.com/$repository/issues/$issue"
+        --key "github-issue:$(printf '%s' "$repository" | tr '[:upper:]' '[:lower:]'):$issue")
+else
+    command=(hermes kanban create "Work on issue $issue_path"
+        --assignee developer --workspace scratch --body "$body")
+fi
 
 printf '%q' "${command[0]}"
 printf ' %q' "${command[@]:1}"

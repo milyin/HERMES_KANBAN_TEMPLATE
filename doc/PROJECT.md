@@ -1,0 +1,126 @@
+# Deploy a Hermes Kanban project
+
+A project starts with a GitHub workspace repository. Keep governing documents and project policy in that repository. List component repositories in the manifest and check them out as separate Git repositories inside the workspace. Hermes registers the workspace repository as the primary folder, with the Architect profile owning the project registry and a shared board handling the cards.
+
+## Commit the project manifest
+
+Add `hermes-project.json` to the workspace repository’s governing branch. The example uses an upstream component checkout for development and a fork as the destination for pull requests.
+
+```json
+{
+  "version": 1,
+  "slug": "example-project",
+  "name": "Example Project",
+  "board": "example-project",
+  "description": "Workspace policy and implementation coordination",
+  "workspace": {
+    "url": "example/workspace",
+    "base_branch": "main",
+    "final_branch": "main",
+    "approvers": ["example-maintainer"]
+  },
+  "repositories": [
+    {
+      "path": "component",
+      "source_url": "upstream/component",
+      "url": "example/component",
+      "base_branch": "main",
+      "final_branch": "main",
+      "approvers": ["example-maintainer"],
+      "required_checks": ["Component CI"]
+    }
+  ],
+  "operator": "example-maintainer",
+  "quota_limit_id": "codex",
+  "quota_policy": "exhaustion",
+  "authoritative_docs": ["AGENTS.md", "doc/acceptance.md"],
+  "report_path": "reports/architect"
+}
+```
+
+- `version`, `slug`, `name`, `board`, and `workspace.url` are required. The slug identifies the Architect's Hermes project. The board is the internal Hermes board ID.
+- `workspace.url` and component `url` values identify GitHub publication targets. Use `owner/repo`, an HTTPS GitHub clone URL, or an SSH GitHub clone URL. An optional `source_url` identifies the checkout's expected `origin` and defaults to `url`. Keep authentication in the machine's Git and GitHub configuration.
+- Each `repositories` entry names a workspace-relative checkout path. The installer clones missing checkouts from the source URL and verifies existing origins. Existing component branches and work are preserved. Set `base_branch` for the working PR base, `final_branch` for the final target, and `approvers` to authorize GitHub review. List mandatory GitHub check names in `required_checks` when the project relies on named CI jobs. Set `operator` to the operator's GitHub login.
+- `authoritative_docs` lists tracked text files in the workspace repository. `report_path` is a workspace-relative directory for reports intended for GitHub. `quota_limit_id` selects which Codex usage limit governs scheduling and defaults to `codex`. With `quota_policy: "exhaustion"` (default), hold new work when an applicable window is exhausted. Use `"paced"` to also hold when the percentage already used exceeds the elapsed percentage of the window. An unreadable allowance holds new dispatch under either policy. The workspace root, checkout paths, and documents have the same relative layout on every machine.
+
+Add `/.hermes-local/`, `/.worktrees/`, and each component checkout directory to the workspace repository's `.gitignore`. For example:
+
+```gitignore
+/.hermes-local/
+/.worktrees/
+/component/
+```
+
+Push the manifest, ignore patterns, and documents to the governing branch and fetch the branch on the Hermes host. Initialization trusts the remote-tracking branch named by `refs/remotes/origin/HEAD` or `refs/remotes/origin/main` when the former is absent. To choose another governing branch, use `--project-ref refs/remotes/origin/BRANCH` during initialization. Hermes stores that choice in its local deployment. Policy and authoritative documents come from the same commit at that ref. A local worktree edit or feature-branch commit leaves the approved policy unchanged.
+
+## Initialize and check
+
+From the Hermes Kanban template checkout, point the installer at the workspace checkout. See the [installation requirements](../INSTALLATION.md) for the Hermes and Codex CLI setup.
+
+```sh
+./install.sh init ../my-workspace
+./install.sh check ../my-workspace
+./env.sh ../my-workspace
+```
+
+`init` can adopt an existing deployment under the workspace checkout's `.hermes-local/` directory. Choose the existing board ID in the manifest to preserve its cards. A new named board is created if needed. Initialization creates missing role profiles, adds declared folders to the Architect's project, and checks that the board points back to the same project and workspace. An archived project or a board already linked to a different project requires an explicit operator decision. Run `init` again after committing and fetching changes to the set of project checkouts.
+
+`check` verifies the installed profiles, checkout origins, Architect registry, board project ID, and workdir. In the project shell, inspect the same project and board using:
+
+```sh
+hermes -p architect project show example-project
+hermes kanban boards list --json
+```
+
+File project cards as the Architect profile so Hermes can resolve the project in that profile's registry. For example, an operator can file a parked card and confirm its `project_id` and workspace fields before dispatching it:
+
+```sh
+hermes -p architect kanban --board example-project create \
+  --project example-project --triage --json \
+  'Plan the next approved project increment'
+```
+
+The project shell targets the deployment under the workspace. Dashboard settings, profile memory, Codex state, credential stores, and Kanban databases stay under `.hermes-local/`. Run `./workflow/session.sh CARD_ID --board BOARD` from the template checkout within that project shell to open a developer session.
+
+## Update managed files
+
+Update the template checkout, then run:
+
+```sh
+./install.sh update ../my-workspace
+./install.sh check ../my-workspace
+```
+
+`update` refreshes the installed workflow and distribution-owned role files. It preserves profile memory, local settings, credentials, the project registry, checkouts, and card history. Use `init` to create missing profiles or register added folders.
+
+On Hermes versions with `curator lock`, the installer locks only the four template skills named `hermes-kanban-architect`, `hermes-kanban-coordinator`, `hermes-kanban-developer`, and `hermes-kanban-reviewer` in their respective profiles. Hermes keeps these skills readable while preventing agent edits and curator archival. The installer can refresh them and leaves already locked skills' usage records intact. On older Hermes versions, installation completes with a message. Upgrade Hermes and rerun the installer to enable the locks.
+
+To refresh an older standalone deployment, point the new template at its original checkout, for example `./install.sh update ../old-kanban-checkout`. This preserves the existing home, board, and saved session paths and installs missing role definitions. Project-bound planning and orchestration require a workspace manifest and project initialization. A new workspace installed alongside an older deployment starts with its own board and sessions. Keep using the original installation for its in-flight cards until their handoffs are complete.
+
+## Run the Architect and Coordinator
+
+Project initialization turns off the gateway's automatic Kanban dispatch so the Coordinator controls quota-aware dispatch. If you adopted a deployment with a running gateway, restart that workspace gateway to load its new setting.
+
+From the project shell, run a single Architect or Coordinator pass:
+
+```sh
+bash .hermes-local/scripts/hermes-kanban-architect.sh
+bash .hermes-local/scripts/hermes-kanban-coordinator.sh
+```
+
+With the workspace gateway running, create schedules for unattended passes using the Hermes cron CLI. This example runs the Coordinator every 15 minutes and the Architect each morning. Choose frequencies and a timezone appropriate for the project.
+
+```sh
+hermes cron create '*/15 * * * *' --script hermes-kanban-coordinator.sh --no-agent --name 'Example Coordinator'
+hermes cron create '0 9 * * *' --script hermes-kanban-architect.sh --no-agent --name 'Example Architect' --timezone Europe/Paris
+```
+
+
+## Verify template changes
+
+Run the regression suites from the template checkout with Python from the workflow virtual environment, or another Python environment with `workflow/requirements.txt` installed. These commands create disposable Git checkouts. The second command also exercises registration and card inheritance using the installed Hermes CLI.
+
+```bash
+PYTHONPATH=workflow:scripts python3 -m unittest discover -s workflow/tests
+TEST_HERMES_PROJECT_CLI=1 python3 -m unittest discover -s scripts/tests
+```

@@ -51,6 +51,7 @@ def is_model_rejection(error):
 
 class RpcError(WorkflowError):
     def __init__(self, method, error):
+        self.code = error.get("code")
         self.message = error.get("message", "Codex error")
         self.model_rejected = (
             method in ("thread/start", "thread/resume", "turn/start", "turn/completed")
@@ -67,9 +68,23 @@ REPORT_SCHEMA = {
         "summary": {"type": "string"},
         "verification": {"type": "string"},
         "pr_url": {"type": ["string", "null"]},
+        "verification_checkout": {"type": ["string", "null"]},
+        "pull_requests": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "component": {"type": "string"},
+                    "pr_url": {"type": ["string", "null"]},
+                    "verification_checkout": {"type": ["string", "null"]},
+                },
+                "required": ["component", "pr_url", "verification_checkout"],
+            },
+        },
         "artifacts": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["status", "summary", "verification", "pr_url", "artifacts"],
+    "required": ["status", "summary", "verification", "pr_url", "verification_checkout", "pull_requests", "artifacts"],
 }
 
 
@@ -171,15 +186,17 @@ class CodexClient:
 
     def conversation(self, initial_turn):
         try:
+            # Only user and agent messages are used below. Full items can include
+            # several megabytes of command output for each turn.
             recent = self.request("thread/turns/list", {
-                "threadId": self.thread_id, "limit": 12, "itemsView": "full",
+                "threadId": self.thread_id, "limit": 12, "itemsView": "summary",
             })["data"]
             turns = list(reversed(recent))
         except RpcError as exc:
-            if "not supported" not in exc.message:
+            if exc.code != -32601 and not re.search(r"not (?:yet )?supported|unknown field.*itemsView|unsupported",
+                                                     exc.message, re.IGNORECASE):
                 raise
-            response = self.request("thread/read", {"threadId": self.thread_id, "includeTurns": True})
-            turns = response["thread"]["turns"][-12:]
+            return "Codex does not support bounded history summaries. Inspect the saved Codex session for operator decisions."
         first = next((index for index, turn in enumerate(turns) if turn["id"] == initial_turn), 0)
         exchange = []
         for turn in turns[first:]:
@@ -212,7 +229,16 @@ def signal_group(group, signum):
     return True
 
 
-def supervise_server(control_fd, endpoint):
+def server_command(endpoint, network_proxy):
+    args = ["codex", "app-server", "--listen", f"unix://{endpoint}"]
+    if network_proxy == "inherit":
+        return args
+    if network_proxy not in ("on", "off"):
+        raise ValueError("Invalid managed network proxy setting")
+    return args + ["--enable" if network_proxy == "on" else "--disable", "network_proxy"]
+
+
+def supervise_server(control_fd, endpoint, network_proxy="inherit"):
     """Own the Codex process group until the launcher closes its lifetime pipe."""
     if (endpoint.name != "app.sock" or endpoint.parent.parent != daemon_socket_root()
             or not endpoint.parent.name.startswith("hermes-kanban-")):
@@ -220,7 +246,7 @@ def supervise_server(control_fd, endpoint):
     with os.fdopen(control_fd, "rb", buffering=0) as control:
         try:
             server = subprocess.Popen(
-                ["codex", "app-server", "--listen", f"unix://{endpoint}"],
+                server_command(endpoint, network_proxy),
                 start_new_session=True,
             )
             while server.poll() is None:
@@ -258,13 +284,13 @@ def stop_server(supervisor, control, client, cancel):
 
 
 @contextmanager
-def supervised_server(endpoint, workspace, environment, log, lease_fd):
+def supervised_server(endpoint, workspace, environment, log, lease_fd, network_proxy="inherit"):
     control_fd, launcher_fd = os.pipe()
     with os.fdopen(launcher_fd, "wb") as control:
         try:
             # The inherited run lease prevents a retry from starting during cleanup.
             supervisor = subprocess.Popen(
-                [sys.executable, str(Path(__file__).resolve()), str(control_fd), str(endpoint)],
+                [sys.executable, str(Path(__file__).resolve()), str(control_fd), str(endpoint), network_proxy],
                 cwd=workspace, env=environment, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                 start_new_session=True, pass_fds=(control_fd, lease_fd),
             )
@@ -274,7 +300,7 @@ def supervised_server(endpoint, workspace, environment, log, lease_fd):
 
 
 @contextmanager
-def app_server(workspace, environment, log_path, *, lease_fd):
+def app_server(workspace, environment, log_path, *, lease_fd, network_proxy="inherit"):
     # Codex masks this reserved host directory from its own sandboxed commands.
     socket_root = daemon_socket_root()
     socket_root.mkdir(mode=0o700, exist_ok=True)
@@ -283,7 +309,9 @@ def app_server(workspace, environment, log_path, *, lease_fd):
         raise WorkflowError("Run the workflow on the Hermes host. Codex's private socket directory is unavailable here")
     with tempfile.TemporaryDirectory(prefix="hermes-kanban-", dir=socket_root) as directory:
         endpoint = Path(directory) / "app.sock"
-        with log_path.open("ab") as log, supervised_server(endpoint, workspace, environment, log, lease_fd) as (supervisor, control):
+        with log_path.open("ab") as log, supervised_server(
+            endpoint, workspace, environment, log, lease_fd, network_proxy,
+        ) as (supervisor, control):
             client = None
             completed = False
             try:
@@ -292,7 +320,11 @@ def app_server(workspace, environment, log_path, *, lease_fd):
                     if supervisor.poll() is not None:
                         raise WorkflowError(f"Codex app server exited during startup. See {log_path}")
                     try:
-                        connection = unix_connect(str(endpoint), open_timeout=1, close_timeout=1, proxy=None)
+                        # Saved turns and tool output can exceed the 1 MiB WebSocket default.
+                        connection = unix_connect(
+                            str(endpoint), open_timeout=1, close_timeout=1, proxy=None,
+                            max_size=16 * 1024 * 1024,
+                        )
                         break
                     except (OSError, TimeoutError, WebSocketException) as exc:
                         if time.monotonic() >= deadline:
@@ -307,7 +339,7 @@ def app_server(workspace, environment, log_path, *, lease_fd):
                 yield client, endpoint
                 completed = True
             except ConnectionClosed as exc:
-                raise WorkflowError(f"The Codex connection closed unexpectedly. See {log_path}") from exc
+                raise WorkflowError(f"The Codex connection closed unexpectedly: {exc}. See {log_path}") from exc
             finally:
                 handlers = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGTERM, signal.SIGINT)}
                 try:
@@ -322,7 +354,9 @@ def app_server(workspace, environment, log_path, *, lease_fd):
 def read_report(message):
     try:
         report = json.loads(message)
-        if not isinstance(report, dict) or set(report) != set(REPORT_SCHEMA["required"]):
+        optional = {"verification_checkout", "pull_requests"}
+        required = set(REPORT_SCHEMA["required"])
+        if not isinstance(report, dict) or not required - optional <= set(report) <= required:
             return None
         if report["status"] not in ("ready", "blocked"):
             return None
@@ -332,12 +366,27 @@ def read_report(message):
             return None
         if report["pr_url"] is not None and not isinstance(report["pr_url"], str):
             return None
+        checkout = report.get("verification_checkout")
+        if checkout is not None and (not isinstance(checkout, str) or not checkout.strip()):
+            return None
         if not isinstance(report["artifacts"], list) or not all(isinstance(path, str) for path in report["artifacts"]):
             return None
+        requests = report.get("pull_requests", [])
+        if not isinstance(requests, list):
+            return None
+        names = set()
+        for item in requests:
+            if (not isinstance(item, dict) or set(item) != {"component", "pr_url", "verification_checkout"}
+                    or not isinstance(item["component"], str) or not item["component"].strip()
+                    or item["component"] in names
+                    or any(item[key] is not None and (not isinstance(item[key], str) or not item[key].strip())
+                           for key in ("pr_url", "verification_checkout"))):
+                return None
+            names.add(item["component"])
         return report
     except (TypeError, ValueError, KeyError):
         return None
 
 
 if __name__ == "__main__":
-    sys.exit(supervise_server(int(sys.argv[1]), Path(sys.argv[2])))
+    sys.exit(supervise_server(int(sys.argv[1]), Path(sys.argv[2]), *sys.argv[3:]))

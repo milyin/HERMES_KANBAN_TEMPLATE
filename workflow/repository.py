@@ -12,7 +12,8 @@ from codex_session import WorkflowError
 
 GITHUB_REPO = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
 PR_PATTERN = re.compile(rf"https://github\.com/({GITHUB_REPO})/pull/([1-9][0-9]*)/?", re.IGNORECASE)
-PR_FIELDS = "url,state,baseRefName,headRefName,headRefOid,headRepository,headRepositoryOwner,mergeable,statusCheckRollup"
+PR_FIELDS = ("url,state,baseRefName,headRefName,headRefOid,headRepository,headRepositoryOwner,"
+             "mergeable,mergeCommit,isDraft,statusCheckRollup")
 
 
 def command(args, *, cwd=None, env=None, timeout=90):
@@ -30,8 +31,8 @@ def command(args, *, cwd=None, env=None, timeout=90):
 
 
 def git(workspace, *args, timeout=90):
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
-    return command(["git", "-C", str(workspace), *args], env=env, timeout=timeout)
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1"}
+    return command(["git", "-c", "core.fsmonitor=false", "-C", str(workspace), *args], env=env, timeout=timeout)
 
 
 def remote_url(value):
@@ -85,9 +86,15 @@ def git_evidence(workspace):
     head = git(workspace, "rev-parse", "HEAD")
     remotes = git(workspace, "for-each-ref", "--format=%(refname)", "refs/remotes")
     unpublished = git(workspace, "rev-list", "--count", "HEAD", "--not", "--remotes") if remotes else None
+    if os.environ.get("HERMES_KANBAN_TASK"):
+        changes = git(workspace, "status", "--porcelain=v1", "--untracked-files=all").splitlines()
+    else:
+        from github_app import host_git_status
+
+        changes = host_git_status(workspace)
     return {
         "head_sha": head,
-        "local_changes": git(workspace, "status", "--porcelain=v1", "--untracked-files=all").splitlines(),
+        "local_changes": changes,
         "unpushed_commits": int(unpublished) if unpublished is not None else None,
     }
 
@@ -188,8 +195,9 @@ def prepare_workspace(card_workspace, kind, card_id, intake, previous_work):
     }
 
 
-def verified_pr(work, head_sha, proposed_url=None):
+def find_pr(work, head_sha, proposed_url=None):
     url = work.get("verified_pr") or work["initial_pr"] or proposed_url
+    expected_repo = github_repo(work["push_repository"] or work["repository"])
     if url:
         pr = read_pr(url, work["target"])
     else:
@@ -197,19 +205,69 @@ def verified_pr(work, head_sha, proposed_url=None):
             "gh", "pr", "list", "--repo", work["target"], "--head", work["push_branch"],
             "--state", "open", "--json", PR_FIELDS,
         ]))
-        matching = [pr for pr in prs if pr["headRefOid"] == head_sha and pr["baseRefName"] == work["base_branch"]]
+        matching = [pr for pr in prs if pr["baseRefName"] == work["base_branch"]
+                    and pr["headRefName"] == work["push_branch"]
+                    and head_repository(pr).lower() == expected_repo]
+        exact = [pr for pr in matching if pr["headRefOid"] == head_sha]
+        matching = exact or matching
         if len(matching) != 1:
-            raise WorkflowError("No unique open PR matches the checkout's head commit and target branch")
+            raise WorkflowError(f"No unique open PR found for {expected_repo}:{work['push_branch']} "
+                                f"into {work['base_branch']}; provide the published PR URL")
         pr, = matching
+    target = PR_PATTERN.fullmatch(pr["url"])
+    if not target or target[1].lower() != work["target"].lower():
+        raise WorkflowError("The PR belongs to a different target repository")
     if pr["state"] != "OPEN":
         raise WorkflowError("The PR is not open")
     if pr["baseRefName"] != work["base_branch"] or pr["headRefName"] != work["push_branch"]:
         raise WorkflowError("The PR targets a different base or head branch")
-    if pr["headRefOid"] != head_sha:
-        raise WorkflowError("The PR head differs from the local checkout; publish or reconcile the latest changes")
+    head_repo = head_repository(pr)
+    if head_repo.lower() != expected_repo:
+        raise WorkflowError(f"The PR head belongs to a different repository: {head_repo}; expected {expected_repo}")
     checks = [{"name": check.get("name") or check.get("context"),
                "state": check.get("conclusion") or check.get("status") or check.get("state"),
                "url": check.get("detailsUrl") or check.get("targetUrl")}
               for check in (pr.get("statusCheckRollup") or [])]
     return {"pr_url": pr["url"], "head_sha": pr["headRefOid"], "mergeable": pr["mergeable"],
-            "head_repository": head_repository(pr), "base_branch": pr["baseRefName"], "checks": checks}
+            "head_repository": head_repo, "base_branch": pr["baseRefName"], "checks": checks}
+
+
+def verify_pr_checkout(work, evidence, proposed_url=None, declared_checkout=None):
+    primary = Path(work["cwd"]).resolve()
+    primary_head = evidence["head_sha"]
+    pr = find_pr(work, primary_head, proposed_url)
+    published = pr["head_sha"]
+    # Keep the GitHub identity for recovery without certifying the checkout's HEAD.
+    evidence.update(pr_url=pr["pr_url"], published_head_sha=published)
+    checkout = primary
+    local = evidence
+    if declared_checkout is not None:
+        relative = Path(declared_checkout)
+        checkout = (primary / relative).resolve()
+        if relative.is_absolute() or not checkout.is_relative_to(primary) or not checkout.is_dir():
+            raise WorkflowError("The verification checkout must be a relative Git checkout inside the card workspace")
+        if git_root(checkout) != checkout:
+            raise WorkflowError(f"The verification path is not a Git checkout root: {checkout}")
+        if checkout != primary:
+            origin = git(checkout, "config", "--get", "remote.origin.url")
+            if remote_identity(origin) != ("github.com", pr["head_repository"].lower()):
+                raise WorkflowError(f"The verification checkout at {checkout} belongs to a different repository")
+            local = git_evidence(checkout)
+    if evidence["local_changes"]:
+        raise WorkflowError(f"Uncommitted files remain in the primary checkout {primary}: "
+                            + ", ".join(evidence["local_changes"][:12]))
+    if local["local_changes"]:
+        raise WorkflowError(f"Uncommitted files remain in the verification checkout {checkout}: "
+                            + ", ".join(local["local_changes"][:12]))
+    if local["head_sha"] != published:
+        raise WorkflowError(f"Published PR head {published} differs from {checkout} at {local['head_sha']} "
+                            f"(primary checkout {primary} at {primary_head}). Use the clean checkout at the "
+                            "published commit or publish the newer local work")
+    if checkout != primary and primary_head != published:
+        try:
+            git(checkout, "merge-base", "--is-ancestor", primary_head, published)
+        except WorkflowError as exc:
+            raise WorkflowError(f"Cannot verify that primary checkout {primary} at {primary_head} is an "
+                                f"ancestor of published head {published} in {checkout}; reconcile without "
+                                "discarding local work") from exc
+    evidence.update(pr, verification_checkout=str(checkout), unpushed_commits=0)

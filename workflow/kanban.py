@@ -11,6 +11,7 @@ import re
 import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -19,11 +20,15 @@ import time
 from websockets.exceptions import WebSocketException
 
 from codex_session import Cancelled, RpcError, WorkflowError, app_server, read_report
-from repository import command, git_evidence, prepare_workspace, verified_pr
+from components import (COMMIT, check_component_stack, check_components, component_plans, intake_components,
+                        prepare_components, project_final, save_verified_components)
+from references import add_references, reference_url, write_references
+from repository import PR_PATTERN, command, git_evidence, github_repo, head_repository, prepare_workspace, read_pr, verify_pr_checkout
 
 
 SOURCE = Path(__file__).resolve().parent
 CODEX_MODEL_FILE = "default-codex-model"
+NEXT_NETWORK_PROXY = "network-proxy.next.json"
 OPERATOR_COMMENT_AUTHORS = {"dashboard", "desktop", "default", "user", "operator"}
 DESCRIPTION_MODEL = re.compile(r"^model:[ \t]*(\S+)[ \t\r]*$", re.MULTILINE)
 CARD_PATTERN = re.compile(r"t_[0-9a-f]+")
@@ -84,14 +89,49 @@ def cli(*args):
 
 def codex_env(workspace=None):
     env = {**os.environ, "CODEX_HOME": str(hermes_home() / "codex"), "GIT_TERMINAL_PROMPT": "0"}
+    if project_pin().is_file():
+        for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+                    "HERMES_GITHUB_APP_CONFIG", "HERMES_GITHUB_APP_KEY"):
+            env.pop(key, None)
     if workspace is not None:
         # A Hermes scratch directory can sit inside the configuration repository.
         env["GIT_CEILING_DIRECTORIES"] = str(workspace.parent)
     return env
 
 
+def managed_skill_locked(profile_home, skill):
+    sidecar = profile_home / "skills" / ".usage.json"
+    try:
+        records = json.loads(sidecar.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError) as error:
+        raise WorkflowError(f"Could not read the skill lock records in {sidecar}") from error
+    if not isinstance(records, dict):
+        raise WorkflowError(f"Expected an object in the skill lock records at {sidecar}")
+    record = records.get(skill)
+    return isinstance(record, dict) and bool(record.get("locked"))
+
+
+def lock_managed_skills(pending, env):
+    if not pending:
+        return
+    try:
+        command(["hermes", "-p", "default", "curator", "lock", "--help"], env=env)
+    except WorkflowError as error:
+        if not re.search(r"""invalid choice: ['"](?:curator|lock)['"]""", str(error)):
+            raise
+        print("Installed the managed skills. This Hermes version lacks curator lock; "
+              "upgrade Hermes and rerun the installer to protect them from agent edits.", file=sys.stderr)
+        return
+    for profile, profile_home, skill in pending:
+        command(["hermes", "-p", profile, "curator", "lock", skill], env=env)
+        if not managed_skill_locked(profile_home, skill):
+            raise WorkflowError(f"Hermes did not confirm the lock for {skill} in profile {profile}")
+
+
 def cmd_install(args):
-    if len(args.codex_model.split()) != 1:
+    if not args.refresh and (not args.codex_model or len(args.codex_model.split()) != 1):
         raise WorkflowError("Enter a single Codex model ID")
     for executable in ("hermes", "codex", "git"):
         if not shutil.which(executable):
@@ -101,34 +141,67 @@ def cmd_install(args):
     launcher = shlex.join([sys.executable, str(destination / "kanban.py")])
     env = {**os.environ, "HERMES_HOME": str(home)}
     codex_config = home / "codex" / "config.toml"
-    if not codex_config.exists():
-        write_file(codex_config, 'default_permissions = ":workspace"\n')
-    write_file(destination / CODEX_MODEL_FILE, args.codex_model.strip() + "\n")
-    for name in ("codex_session.py", "repository.py", "kanban.py"):
+    if not args.refresh:
+        if not (args.provider and args.developer_model and args.reviewer_model):
+            raise WorkflowError("Supply the provider and developer and reviewer models on initial setup")
+        if not codex_config.exists():
+            write_file(codex_config, 'default_permissions = ":workspace"\n')
+        if not (destination / CODEX_MODEL_FILE).exists():
+            write_file(destination / CODEX_MODEL_FILE, args.codex_model.strip() + "\n")
+    for name in ("codex_session.py", "repository.py", "kanban.py", "github_app.py",
+                 "roles.py", "role_evidence.py", "publication.py", "references.py", "components.py"):
         write_file(destination / name, (SOURCE / name).read_text())
 
-    for profile in ("developer", "reviewer"):
-        reviewer = profile == "reviewer"
-        model = args.reviewer_model if reviewer else args.developer_model
-        provider = (args.reviewer_provider or args.provider) if reviewer else args.provider
+    profiles = {
+        "developer": ("Runs Codex for Kanban development tasks.", args.developer_model, args.provider),
+        "reviewer": ("Independently reviews Kanban deliverables.", args.reviewer_model,
+                     args.reviewer_provider or args.provider),
+        "coordinator": ("Coordinates the existing project backlog and releases.",
+                        args.coordinator_model or args.developer_model, args.provider),
+        "architect": ("Sets technical direction and reports to the operator.",
+                      args.architect_model or args.reviewer_model, args.provider),
+    }
+    needs_lock = []
+    for profile, (description, model, provider) in profiles.items():
         directory = destination / "profiles" / profile
-        description = "Reviews Kanban deliverables." if reviewer else "Runs Codex for Kanban development tasks."
         write_file(directory / "distribution.yaml", (
             f"name: {profile}\nversion: 1.0.0\ndescription: {description}\n"
             "distribution_owned:\n  - SOUL.md\n"
         ))
-        template = (SOURCE / ("reviewer.md" if reviewer else "developer.md")).read_text()
-        text = template.replace("@LAUNCHER@", launcher)
+        text = (SOURCE / f"{profile}.md").read_text().replace("@LAUNCHER@", launcher)
         write_file(directory / "SOUL.md", text)
+        profile_home = home / "profiles" / profile
+        existed = (profile_home / "config.yaml").is_file()
         command(["hermes", "profile", "install", str(directory), "--force", "--yes"], env=env)
-        profile_config = ["hermes", "-p", profile, "config", "set"]
-        for key, value in (("model.provider", provider), ("model.default", model)):
-            command([*profile_config, key, value], env=env)
-        if reviewer:
-            command(["hermes", "-p", profile, "skills", "install", "sdlc-review", "--yes"], env=env)
-
-    command(["hermes", "config", "set", "kanban.auto_decompose", "false"], env=env)
-    print(f"Installed developer and reviewer in {home}")
+        skill = f"hermes-kanban-{profile}"
+        template_skill = SOURCE / "skills" / profile / "SKILL.md"
+        write_file(profile_home / "skills" / skill / "SKILL.md", template_skill.read_text())
+        if not managed_skill_locked(profile_home, skill):
+            needs_lock.append((profile, profile_home, skill))
+        profile_cli = ["hermes", "-p", profile]
+        profile_config = [*profile_cli, "config", "set"]
+        if not existed:
+            if model and provider:
+                for key, value in (("model.provider", provider), ("model.default", model)):
+                    command([*profile_config, key, value], env=env)
+        if profile == "reviewer" and not existed:
+            command([*profile_cli, "skills", "install", "sdlc-review", "--yes"], env=env)
+        if profile in ("coordinator", "architect"):
+            plugin = profile_home / "plugins" / "hermes-kanban-role"
+            bootstrap_plugin = not (plugin / "plugin.yaml").is_file()
+            write_file(plugin / "plugin.yaml", (SOURCE / "role-plugin.yaml").read_text())
+            write_file(plugin / "__init__.py", (SOURCE / "role_plugin.py").read_text())
+            if bootstrap_plugin or not existed:
+                command([*profile_cli, "plugins", "enable", "hermes-kanban-role"], env=env)
+                for platform in ("cli", "local", "cron"):
+                    command([*profile_config, f"platform_toolsets.{platform}", '["hermes_kanban_role"]'], env=env)
+            runner = home / "scripts" / f"hermes-kanban-{profile}.sh"
+            invocation = shlex.join([sys.executable, str(destination / "roles.py"), "run", profile])
+            write_file(runner, f"#!/usr/bin/env bash\nset -euo pipefail\nexec {invocation}\n")
+    lock_managed_skills(needs_lock, env)
+    if not args.refresh:
+        command(["hermes", "config", "set", "kanban.auto_decompose", "false"], env=env)
+    print(f"Installed developer, reviewer, coordinator and architect in {home}")
 
 
 def card_dir(args):
@@ -139,16 +212,156 @@ def card_dir(args):
     return directory
 
 
+def hermes_env():
+    return {**os.environ, "HERMES_HOME": str(hermes_home())}
+
+
+def read_card_data(args, card_id=None):
+    env = hermes_env()
+    return json.loads(command(["hermes", "kanban", "--board", args.board, "show", "--json", "--",
+                               card_id or args.card], env=env))
+
+
 def read_card(args):
-    env = {**os.environ, "HERMES_HOME": str(hermes_home())}
-    result = command(["hermes", "kanban", "--board", args.board, "show", "--json", "--", args.card], env=env)
-    show = json.loads(result)
+    show = read_card_data(args)
     card = show["task"]
     if card.get("current_run_id") is None:
         running = [run for run in show["runs"] if run["status"] == "running" and run["profile"] == card["assignee"]]
         if len(running) == 1:
             card["current_run_id"] = running[0]["id"]
     return card, show["comments"]
+
+
+def references_db(args):
+    worker = os.environ.get("HERMES_KANBAN_TASK")
+    if worker:
+        if (worker != args.card or os.environ.get("HERMES_KANBAN_BOARD") != args.board
+                or os.environ.get("HERMES_KANBAN_RUN_ID") != str(args.run_id)):
+            raise WorkflowError("The References update does not match the dispatched board, card and run")
+        if pin := os.environ.get("HERMES_KANBAN_DB"):
+            return Path(pin).expanduser()
+        raise WorkflowError("The dispatcher did not pin the worker to a Kanban database")
+    boards = json.loads(command(["hermes", "kanban", "--board", args.board, "boards", "list", "--json"],
+                                env=hermes_env()))
+    for board in boards:
+        if board["slug"] == args.board and not board.get("archived"):
+            return Path(board["db_path"]).expanduser()
+    raise WorkflowError("The selected Kanban board is unavailable")
+
+
+def verified_reference_urls(result):
+    if result["status"] != "ready":
+        return []
+    evidence = result.get("metadata", {})
+    requests = evidence.get("pull_requests", [evidence])
+    return list(dict.fromkeys(
+        reference_url(pr["pr_url"]) for pr in requests
+        if pr.get("pr_url") and pr.get("head_sha") and pr["head_sha"] == pr.get("published_head_sha")
+    ))
+
+
+def writeback_references(args, result, *, initial):
+    urls = verified_reference_urls(result)
+    if not urls:
+        return result
+    try:
+        if os.environ.get("HERMES_DELEGATED_CHILD_CONTEXT"):
+            raise WorkflowError("References writeback requires the launcher or coordinator")
+        write_references(references_db(args), args.card, urls,
+                         running_run_id=args.run_id if initial else None)
+        card, _ = read_card(args)
+        body = card.get("body") or ""
+        if card["id"] != args.card or add_references(body, urls) != body:
+            raise WorkflowError("The card readback did not show the verified links in References")
+        state = {"status": "verified", "urls": urls}
+    except (WorkflowError, OSError, ValueError, KeyError, sqlite3.Error) as exc:
+        state = {"status": "failed", "reason": str(exc), "urls": urls,
+                 "retry_command": cli("references", args.card, args.run_id, "--board", args.board)}
+    return {**result, "references_writeback": state}
+
+
+def cmd_references(args):
+    if os.environ.get("HERMES_KANBAN_TASK") or os.environ.get("HERMES_DELEGATED_CHILD_CONTEXT"):
+        raise WorkflowError("Only the coordinator or operator may retry References writeback")
+    directory = card_dir(args)
+    with lock(directory / "run.lock", blocking=False) as lease:
+        if lease is None:
+            raise WorkflowError("Retry after the card launcher finishes")
+        path = directory / "runs" / str(args.run_id) / "result.json"
+        result = load(path)
+        if not result or not verified_reference_urls(result):
+            raise WorkflowError("This run has no verified pull request handoff to write back")
+        result = writeback_references(args, result, initial=False)
+        save(path, result)
+        emit(result)
+
+
+def project_pin():
+    return hermes_home() / "kanban-workflow" / "project-ref"
+
+
+def project_manifest(args):
+    pin = project_pin()
+    if not pin.exists() and not pin.is_symlink():
+        return None
+    from project import approved_manifest
+
+    manifest, _ = approved_manifest(hermes_home().parent)
+    if manifest["board"] != args.board:
+        raise WorkflowError(f"The approved project is linked to board {manifest['board']}")
+    return manifest
+
+
+def verified_stack_base(args, parent_id, repository, *, merged=False):
+    from roles import all_reviewed_prs
+
+    manifest = project_manifest(args)
+    repo = github_repo(repository)
+    if not manifest or parent_id == args.card or not CARD_PATTERN.fullmatch(parent_id):
+        raise WorkflowError("A stack requires a valid predecessor on the approved project board")
+    task = read_card_data(args)
+    if parent_id not in task.get("parents", []):
+        raise WorkflowError(f"{parent_id} is not a direct parent of {args.card} on board {args.board}")
+    predecessor = read_card_data(args, parent_id)
+    if predecessor["task"]["id"] != parent_id:
+        raise WorkflowError("Hermes returned a different predecessor card")
+    if merged and predecessor["task"]["status"] not in ("done", "archived"):
+        raise WorkflowError("The merged predecessor must still have a completed independent review")
+    approved = all_reviewed_prs(predecessor, allow_stacked=True, require_done=not merged)
+    matches = [(url, head) for url, head in approved.values()
+               if PR_PATTERN.fullmatch(url)[1].lower() == repo]
+    if len(matches) != 1:
+        raise WorkflowError(f"Predecessor {parent_id} has no unique internally approved PR for {repo}")
+    url, head = matches[0]
+    pr = read_pr(url, repo)
+    branch = f"kanban/{parent_id}"
+    if (reference_url(pr["url"]) != reference_url(url) or head_repository(pr).lower() != repo
+            or pr["headRefName"] != branch or pr["headRefOid"] != head
+            or pr["state"] != ("MERGED" if merged else "OPEN")):
+        raise WorkflowError(f"Predecessor {parent_id} is not {'merged' if merged else 'open'} at its approved "
+                            f"head {head} on {repo}:{branch}")
+    proof = dict(card=parent_id, pr_url=reference_url(url), head_sha=head, branch=branch)
+    if merged:
+        merge = (pr.get("mergeCommit") or {}).get("oid") or ""
+        if not COMMIT.fullmatch(merge) or pr["baseRefName"] != project_final(manifest, repo):
+            raise WorkflowError(f"Predecessor {parent_id} has no verified merge into the approved final branch")
+        proof["merge_sha"] = merge
+    return proof
+
+
+def component_specs(intake, manifest):
+    if "components" in intake:
+        return intake["components"]
+    if not manifest:
+        return None
+    if intake["deliverable"] == "pr":
+        return intake_components([{
+            "name": "primary", "repository": intake["repository"], "mode": "pr",
+            "branch": intake["branch"], "pr": intake["pr"],
+        }], intake["deliverable"])
+    if intake["repository"] or intake["branch"] or intake["pr"]:
+        raise WorkflowError("Specify read-only project dependencies as components pinned to exact commits")
+    return []
 
 
 def verify_run(args, card):
@@ -167,6 +380,8 @@ def files_for_run(directory, run_id):
 
 
 def operator_session_command(args):
+    if project_pin().is_file():
+        return cli("connect", args.card, "--board", args.board)
     board = () if args.board == "default" else ("--board", args.board)
     return shlex.join(["./workflow/session.sh", args.card, *board])
 
@@ -205,10 +420,43 @@ def codex_model(card, comments, default):
     return default
 
 
+def take_network_proxy_override(path):
+    mode = load(path, "inherit")
+    if mode not in ("inherit", "on", "off"):
+        raise WorkflowError("Invalid managed network proxy setting")
+    path.unlink(missing_ok=True)
+    return mode
+
+
+def cmd_network_proxy(args):
+    if os.environ.get("HERMES_KANBAN_TASK"):
+        raise WorkflowError("Only the coordinator or operator may set the next developer launch policy")
+    directory = card_dir(args)
+    with lock(directory / "run.lock", blocking=False) as lease:
+        if lease is None:
+            raise WorkflowError("The card has a live or cleaning-up Codex session")
+        card, _ = read_card(args)
+        if card["status"] not in ("blocked", "triage", "todo", "ready"):
+            raise WorkflowError("Set the network policy before dispatching a developer run")
+        path = directory / NEXT_NETWORK_PROXY
+        if args.mode == "inherit":
+            path.unlink(missing_ok=True)
+        else:
+            save(path, args.mode)
+    emit({"card": args.card, "next_managed_network_proxy": args.mode})
+
+
 def read_intake(path):
     value = load(path)
     if not isinstance(value, dict):
         raise WorkflowError("Supply the task information in the intake JSON file")
+    if set(value) == {"instruction", "deliverable", "components"}:
+        instruction = value["instruction"]
+        deliverable = value["deliverable"]
+        if not isinstance(instruction, str) or not instruction.strip() or deliverable not in ("pr", "other"):
+            raise WorkflowError("Specify the work and whether the deliverable is a PR or another result")
+        return dict(instruction=instruction.strip(), deliverable=deliverable,
+                    components=intake_components(value["components"], deliverable))
     keys = {"instruction", "repository", "branch", "pr", "deliverable"}
     if set(value) != keys or not all(item is None or isinstance(item, str) for item in value.values()):
         raise WorkflowError("Intake needs instruction, repository, branch, pr, and deliverable fields")
@@ -225,10 +473,31 @@ def codex_instruction(card, intake, work):
         "Report a concise factual summary and verification evidence. Use blocked if the task cannot be completed. "
         "List deliverable files as paths relative to the workspace.\n\n"
     )
-    if work["repository"]:
+    if "components" in work:
+        instruction += "Use the prepared Git checkouts at these workspace-relative paths for component work.\n"
+        for component in work["components"]:
+            path = Path(component["cwd"]).relative_to(work["cwd"])
+            if component["mode"] == "read_only":
+                instruction += f"- {component['name']}: {path}, read-only pin {component['revision']}.\n"
+                continue
+            destination = component.get("verified_pr") or component["initial_pr"] or component["target"]
+            instruction += (f"- {component['name']}: {path}, PR {destination}, base {component['base_branch']}, "
+                            f"base commit {component['base_sha']}, head branch {component['push_branch']}.\n")
+        if work["host_publication"]:
+            instruction += ("Include the specified base commit in each tested PR head. Preserve existing published "
+                            "commits when integrating a new base. Commit tested PR changes and leave each checkout clean. The host "
+                            "publishes the tested commits, so do not push or create or edit GitHub PRs.\n")
+        else:
+            instruction += "Publish each PR component on its specified head branch and leave the checkouts clean.\n"
+        instruction += ("Set top-level pr_url and verification_checkout to null. For each PR component, add a "
+                        "pull_requests entry with component name, known PR URL or null, and verification_checkout "
+                        "relative to that component's prepared path, or null when you used its prepared checkout.\n\n")
+    elif work["repository"]:
         instruction += "Leave the task's Git checkout clean and publish any task commits for a PR.\n\n"
     else:
         instruction += "This card uses a standalone scratch directory. Verify the requested deliverable directly.\n\n"
+    if "components" not in work:
+        instruction += "Set pull_requests to an empty list for this card.\n"
     if work["target"]:
         pr = work.get("verified_pr") or work["initial_pr"]
         target = f"GitHub target {work['target']}, base branch {work['base_branch']}."
@@ -238,7 +507,11 @@ def codex_instruction(card, intake, work):
             target += f" Open a PR using head branch {work['push_branch']}."
         if work["push_repository"]:
             target += f" The existing PR head repository is {work['push_repository']}."
-        instruction += target + " Return the PR URL.\n\n"
+        instruction += target + (
+            " Return the PR URL. If you verified and published from a nested Git checkout, set "
+            "verification_checkout to its path relative to the primary checkout. Leave both checkouts clean. "
+            "Otherwise set verification_checkout to null.\n\n"
+        )
     return instruction + f"Card: {card['title']}\n\n{intake['instruction']}"
 
 
@@ -284,26 +557,106 @@ def finish(directory, work, thread_id, initial, report, operator_attached, conve
             raise WorkflowError(report["summary"])
 
     evidence = {"workspace": work["cwd"], "codex_thread_id": thread_id}
+    artifacts = safe_artifacts(workspace, report["artifacts"]) if report else []
+    if "components" in work:
+        declarations = {item["component"]: item for item in (report or {}).get("pull_requests", [])}
+        if (report or {}).get("pr_url") or (report or {}).get("verification_checkout"):
+            raise WorkflowError("Report multi-repository PRs in pull_requests by component name")
+        try:
+            components = check_components(work, declarations)
+        except (WorkflowError, OSError, ValueError, RuntimeError) as exc:
+            return {"status": "blocked", "reason": str(exc), "metadata": evidence, "artifacts": artifacts}
+        evidence.update(title=work.get("title"), components=components)
+        collect_verified_prs(evidence)
+        requests = [item for item in components if item["mode"] == "pr"]
+        if work["host_publication"] and requests:
+            status = "awaiting_publication"
+        else:
+            status = "needs_assessment" if operator_attached and not requests else "ready"
+        save(directory / "work.json", save_verified_components(work, components))
+        return {"status": status, "summary": None if operator_attached else report["summary"],
+                "verification": None if operator_attached else report["verification"],
+                "metadata": evidence, "artifacts": artifacts, "conversation": conversation if operator_attached else None}
     if work["repository"]:
         evidence.update(git_evidence(workspace))
-        if evidence["local_changes"]:
-            raise WorkflowError("Uncommitted files remain in the card workspace: " + ", ".join(evidence["local_changes"][:12]))
     if work["target"]:
         proposed = report.get("pr_url") if report and not operator_attached else None
-        evidence.update(verified_pr(work, evidence["head_sha"], proposed))
-        evidence["unpushed_commits"] = 0  # The identical head is already published on the PR.
-        save(directory / "work.json", {**work, "verified_pr": evidence["pr_url"]})
-    elif work["repository"] and evidence["unpushed_commits"] != 0:
-        raise WorkflowError("The Git checkout contains unpushed commits or their remote state is unknown")
+        declared = (report or {}).get("verification_checkout") or (
+            work.get("verification_checkout") if operator_attached else None
+        )
+        try:
+            verify_pr_checkout(work, evidence, proposed, declared)
+        except (WorkflowError, OSError, ValueError, RuntimeError) as exc:
+            return {"status": "blocked", "reason": str(exc), "metadata": evidence, "artifacts": artifacts}
+        relative = Path(evidence["verification_checkout"]).relative_to(workspace.resolve())
+        save(directory / "work.json", {**work, "verified_pr": evidence["pr_url"],
+                                       "verification_checkout": str(relative) if relative.parts else None})
+    elif work["repository"]:
+        if evidence["local_changes"]:
+            raise WorkflowError("Uncommitted files remain in the card workspace: " + ", ".join(evidence["local_changes"][:12]))
+        if evidence["unpushed_commits"] != 0:
+            raise WorkflowError("The Git checkout contains unpushed commits or their remote state is unknown")
 
     return {
         "status": "needs_assessment" if operator_attached and not work["target"] else "ready",
         "summary": None if operator_attached else report["summary"],
         "verification": None if operator_attached else report["verification"],
         "metadata": evidence,
-        "artifacts": safe_artifacts(workspace, report["artifacts"]) if report else [],
+        "artifacts": artifacts,
         "conversation": conversation if operator_attached else None,
     }
+
+
+def collect_verified_prs(evidence):
+    pulls = [item for item in evidence["components"]
+             if item.get("pr_url") and item["head_sha"] == item.get("published_head_sha")]
+    evidence["pull_requests"] = pulls
+    if len(pulls) == 1:
+        for key in ("pr_url", "head_sha", "published_head_sha", "base_branch", "checks", "head_repository",
+                    "mergeable", "verification_checkout", "unpushed_commits", "local_changes"):
+            evidence[key] = pulls[0][key]
+
+
+def cmd_handoff(args):
+    if os.environ.get("HERMES_KANBAN_TASK") or os.environ.get("HERMES_DELEGATED_CHILD_CONTEXT"):
+        raise WorkflowError("Only the coordinator or operator may verify host publication")
+    directory = card_dir(args)
+    with lock(directory / "run.lock", blocking=False) as lease:
+        if lease is None:
+            raise WorkflowError("Retry after the card launcher finishes")
+        path = directory / "runs" / str(args.run_id) / "result.json"
+        result = load(path)
+        if not result or result["status"] not in ("awaiting_publication", "ready"):
+            raise WorkflowError("This run has no component publication handoff")
+        if result["status"] == "awaiting_publication":
+            work = load(directory / "work.json")
+            manifest = project_manifest(args)
+            if not manifest or not work or not work.get("host_publication"):
+                raise WorkflowError("The approved project work for this run is unavailable")
+            evidence = result["metadata"]
+            if work["cwd"] != evidence["workspace"] or work.get("run_id") != args.run_id:
+                raise WorkflowError("The saved candidate belongs to a different Kanban run")
+            try:
+                intake = read_intake(path.with_name("intake.json"))
+                if component_plans(component_specs(intake, manifest), manifest) != work["component_plans"]:
+                    raise WorkflowError("The approved project component policy changed since this run")
+                for component in work["components"]:
+                    check_component_stack(component, lambda *pos, **kw: verified_stack_base(args, *pos, **kw))
+                components = check_components(work, {}, expected=evidence["components"])
+            except (WorkflowError, OSError, ValueError, RuntimeError) as exc:
+                result = {**result, "publication_problem": str(exc)}
+                save(path, result)
+                emit(result)
+                return
+            save(directory / "work.json", save_verified_components(work, components))
+            evidence = {**evidence, "components": components}
+            collect_verified_prs(evidence)
+            result = {**result, "status": "ready", "metadata": evidence}
+            result.pop("publication_problem", None)
+            save(path, result)
+        result = writeback_references(args, result, initial=False)
+        save(path, result)
+        emit(result)
 
 
 def cancel_run(_number, _frame):
@@ -339,19 +692,20 @@ def allowlist_block(log_path, error=""):
     }
 
 
-def run_codex(directory, run_id, work, instruction, model, log_path, lease):
+def run_codex(directory, run_id, work, instruction, model, log_path, lease, *, network_proxy="inherit"):
     cwd = Path(work["cwd"])
     previous = load(directory / "thread.json", {})
     if previous and previous["cwd"] != str(cwd):
         raise WorkflowError("The saved Codex thread uses a different workspace")
-    with app_server(cwd, codex_env(cwd), log_path, lease_fd=lease.fileno()) as (client, endpoint):
+    with app_server(cwd, codex_env(cwd), log_path, lease_fd=lease.fileno(), network_proxy=network_proxy) as (client, endpoint):
         thread_id = resume_or_start(client, cwd, model, previous)
         thread = {"thread_id": thread_id, "cwd": str(cwd),
                   "started": thread_id == previous.get("thread_id") and previous.get("started", True)}
         save(directory / "thread.json", thread)
         initial = client.start_turn(cwd, model, instruction)
         save(directory / "thread.json", {**thread, "started": True})
-        live = {"run_id": run_id, "thread_id": thread_id, "socket": str(endpoint), "accepting": True}
+        live = {"run_id": run_id, "thread_id": thread_id, "socket": str(endpoint),
+                "accepting": True, "managed_network_proxy": network_proxy}
         save(directory / "live.json", live)
         operator_attached = wait_for_handoff(client, initial, directory, live)
         initial_turn = client.completed[initial]
@@ -363,7 +717,9 @@ def run_codex(directory, run_id, work, instruction, model, log_path, lease):
             raise WorkflowError(error.get("message", "A turn in the Codex session failed"))
         transcript = client.conversation(initial) if operator_attached else None
         report = read_report(client.messages.get(initial))
-    return allowlist_block(log_path) or finish(
+    # A recovered command denial is not a blocker for a verified completed turn.
+    # Actual terminal denials are handled by cmd_run's exception path.
+    return finish(
         directory, work, thread_id, initial_turn, report, operator_attached, transcript,
     )
 
@@ -381,6 +737,7 @@ def cmd_run(args):
         signal.signal(signal.SIGTERM, cancel_run)
         signal.signal(signal.SIGINT, cancel_run)
         fallback_from = None
+        network_proxy = "inherit"
         try:
             card, comments = read_card(args)
             verify_run(args, card)
@@ -391,29 +748,53 @@ def cmd_run(args):
                 raise WorkflowError("Choose a Hermes scratch or worktree workspace for this card")
             intake = read_intake(run_dir / "intake.json")
             workspace = Path(card["workspace_path"]).resolve(strict=True)
-            work = prepare_workspace(workspace, kind, args.card, intake, load(directory / "work.json"))
+            previous = load(directory / "work.json")
+            manifest = project_manifest(args)
+            if manifest and not (
+                workspace.is_relative_to(hermes_home() / "kanban")
+                or workspace == hermes_home().parent / ".worktrees" / args.card
+            ):
+                raise WorkflowError("Use the project's isolated Hermes card workspace for component builds")
+            specs = component_specs(intake, manifest)
+            if specs is None:
+                if previous and "components" in previous:
+                    raise WorkflowError("The saved session uses a component plan")
+                work = prepare_workspace(workspace, kind, args.card, intake, previous)
+            else:
+                work = prepare_components(workspace, args.card, specs, previous, manifest,
+                                          lambda state: save(directory / "work.json", state),
+                                          lambda *pos, **kw: verified_stack_base(args, *pos, **kw))
+                work = {**work, "title": card["title"], "run_id": args.run_id}
             save(directory / "work.json", work)
             instruction = codex_instruction(card, intake, work)
+            network_proxy = take_network_proxy_override(directory / NEXT_NETWORK_PROXY)
             try:
-                result = run_codex(directory, args.run_id, work, instruction, model, log_path, lease)
+                result = run_codex(directory, args.run_id, work, instruction, model, log_path, lease, network_proxy=network_proxy)
             except RpcError as exc:
                 if model == default_model or not exc.model_rejected:
                     raise
                 fallback_from = model
-                result = run_codex(directory, args.run_id, work, instruction, default_model, log_path, lease)
+                result = run_codex(directory, args.run_id, work, instruction, default_model, log_path, lease, network_proxy=network_proxy)
         except (WorkflowError, OSError, ValueError, KeyError, WebSocketException) as exc:
             reason = str(exc)
-            if NETWORK_DENIAL.search(reason):
-                result = allowlist_block(log_path, reason)
-            else:
-                result = {"status": "blocked", "reason": reason}
+            denial = allowlist_block(log_path, reason) if NETWORK_DENIAL.search(reason) else None
+            result = denial or {"status": "blocked", "reason": reason}
         finally:
             with lock(directory / "join.lock"):
                 (directory / "live.json").unlink(missing_ok=True)
 
         if fallback_from is not None:
             result["model_fallback"] = {"requested": fallback_from, "used": default_model}
-        save(run_dir / "result.json", result)
+        result["managed_network_proxy"] = network_proxy
+        result_path = run_dir / "result.json"
+        if urls := verified_reference_urls(result):
+            result["references_writeback"] = {
+                "status": "pending", "urls": urls,
+                "retry_command": cli("references", args.card, args.run_id, "--board", args.board),
+            }
+            save(result_path, result)
+            result = writeback_references(args, result, initial=True)
+        save(result_path, result)
         emit(result)
 
 
@@ -494,13 +875,28 @@ def cmd_inspect(args):
     if not workspace.is_dir():
         raise WorkflowError(f"The card workspace is unavailable: {workspace}")
     evidence = {"workspace": str(workspace), "repository": work["repository"]}
+    if "components" in work:
+        declarations = {item["name"]: {"verification_checkout": item.get("verification_checkout")}
+                        for item in work["components"] if item.get("verification_checkout")}
+        try:
+            for component in work["components"]:
+                check_component_stack(component, lambda *pos, **kw: verified_stack_base(args, *pos, **kw))
+            verify_published = not work["host_publication"] or any(
+                item.get("verified_pr") for item in work["components"]
+            )
+            inspect_work = {**work, "host_publication": not verify_published}
+            evidence["components"] = check_components(inspect_work, declarations)
+            collect_verified_prs(evidence)
+        except (WorkflowError, OSError, ValueError, RuntimeError) as exc:
+            evidence["pr_problem"] = str(exc)
+        emit(evidence)
+        return
     if work["repository"]:
         evidence.update(git_evidence(workspace))
     if work["target"]:
         try:
-            evidence.update(verified_pr(work, evidence["head_sha"]))
-            evidence["unpushed_commits"] = 0
-        except WorkflowError as exc:
+            verify_pr_checkout(work, evidence, declared_checkout=work.get("verification_checkout"))
+        except (WorkflowError, OSError, ValueError, RuntimeError) as exc:
             evidence["pr_problem"] = str(exc)
     emit(evidence)
 
@@ -510,17 +906,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
     install = subcommands.add_parser("install", help="install or update the native Hermes profiles")
-    install.add_argument("--provider", required=True)
-    install.add_argument("--developer-model", required=True)
-    install.add_argument("--reviewer-model", required=True)
-    install.add_argument("--codex-model", required=True, help="default Codex model for developer jobs")
+    install.add_argument("--provider")
+    install.add_argument("--developer-model")
+    install.add_argument("--reviewer-model")
+    install.add_argument("--codex-model", help="default Codex model for developer jobs")
     install.add_argument("--reviewer-provider")
+    install.add_argument("--coordinator-model")
+    install.add_argument("--architect-model")
+    install.add_argument("--refresh", action="store_true", help="refresh managed files and preserve model settings")
     install.set_defaults(handler=cmd_install)
+    proxy = subcommands.add_parser("network-proxy", help="set the next developer Codex launch's proxy policy")
+    proxy.add_argument("card")
+    proxy.add_argument("mode", choices=("on", "off", "inherit"))
+    proxy.add_argument("--board", default=os.environ.get("HERMES_KANBAN_BOARD") or "default")
+    proxy.set_defaults(handler=cmd_network_proxy)
     for name, handler in (("prepare", cmd_prepare), ("run", cmd_run), ("session", cmd_session),
-                          ("connect", cmd_connect), ("inspect", cmd_inspect)):
+                          ("connect", cmd_connect), ("inspect", cmd_inspect), ("references", cmd_references),
+                          ("handoff", cmd_handoff)):
         sub = subcommands.add_parser(name)
         sub.add_argument("card")
-        if name in ("run", "session"):
+        if name in ("run", "session", "references", "handoff"):
             sub.add_argument("run_id", type=int)
         sub.add_argument("--board", default=os.environ.get("HERMES_KANBAN_BOARD") or "default")
         sub.set_defaults(handler=handler)

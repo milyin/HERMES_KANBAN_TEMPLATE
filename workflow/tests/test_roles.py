@@ -1,0 +1,228 @@
+"""Regression tests for the coordinator and Architect boundaries."""
+# Copyright (c) 2026
+
+from contextlib import nullcontext
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import roles
+from codex_session import WorkflowError
+
+
+HEAD = "a" * 40
+OLD_HEAD = "b" * 40
+URL = "https://github.com/example/project/pull/42"
+MANIFEST = {"board": "example", "operator": "operator", "workspace": {
+    "url": "example/project", "final_branch": "develop", "approvers": ["operator"],
+}}
+
+
+def review(state="APPROVED", sha=HEAD, actor_type="User", review_id=1):
+    return {"id": review_id, "user": {"type": actor_type, "login": "Operator"}, "state": state,
+            "commit_id": sha, "submitted_at": "2026-01-01T10:00:00Z"}
+
+
+def reviewed_card():
+    return {
+        "task": {"status": "done", "body": "## References\n\n- <" + URL + ">\n"},
+        "events": [{"kind": "completed", "run_id": 2}],
+        "runs": [
+            {"id": 2, "profile": "reviewer", "outcome": "completed", "metadata": {"approved_prs": {URL: HEAD}}},
+            {"id": 1, "profile": "developer", "outcome": "review_requested",
+             "metadata": {"pull_requests": [{"pr_url": URL}]}},
+        ],
+    }
+
+
+class RolesTest(unittest.TestCase):
+    def test_role_boundaries(self):
+        for role, arguments in [
+            ("coordinator", ["create", "work", "--body", "scope", "--key", "scope"]),
+            ("architect", ["dispatch"]),
+            ("architect", ["merge", "t_a", URL, "--method", "squash"]),
+            ("coordinator", ["run", "architect"]),
+        ]:
+            with self.subTest(role=role, action=arguments[0]):
+                args = roles.parser().parse_args(["--role", role, *arguments])
+                with self.assertRaisesRegex(WorkflowError, "cannot perform"):
+                    roles.perform(args)
+
+    def test_all_applicable_windows_admit(self):
+        result = {"rateLimitsByLimitId": {"codex": {
+            "primary": {"usedPercent": 40, "windowDurationMins": 60, "resetsAt": 2800},
+            "secondary": {"usedPercent": 60, "windowDurationMins": 120, "resetsAt": 4600},
+        }}}
+        self.assertFalse(roles.quota_windows(result, "codex", 1000)["admitted"])
+        self.assertTrue(roles.quota_windows(result, "codex", 1000, "exhaustion")["admitted"])
+        self.assertTrue(roles.quota_windows(result, "codex", 3000 - 750)["admitted"])
+        with self.assertRaisesRegex(WorkflowError, "stale"):
+            roles.quota_windows(result, "codex", 3000)
+        with self.assertRaisesRegex(WorkflowError, "unavailable"):
+            roles.quota_windows(result, "other-account", 1000)
+
+    def test_dispatch_does_not_spawn_when_paused(self):
+        args = roles.parser().parse_args(["dispatch"])
+        with patch.object(roles, "lock", return_value=nullcontext()), \
+                patch.object(roles, "command", return_value="false"), \
+                patch.object(roles, "read_quota", return_value={"admitted": False}), \
+                patch.object(roles, "kanban") as native:
+            self.assertEqual(roles.dispatcher(args)["status"], "paused")
+        native.assert_not_called()
+
+    def test_human_approval_must_be_current_and_exact(self):
+        self.assertTrue(roles.exact_approval([review()], "operator", HEAD))
+        self.assertTrue(roles.exact_approval([review(), review("COMMENTED", review_id=2)], "operator", HEAD))
+        self.assertFalse(roles.exact_approval([review(sha=OLD_HEAD)], "operator", HEAD))
+        self.assertFalse(roles.exact_approval([review(actor_type="Bot")], "operator", HEAD))
+        signed = {**review(), "body": "Outcomes confirmed.\n\n— Codex (GPT-5)"}
+        self.assertFalse(roles.exact_approval([signed], "operator", HEAD))
+        self.assertFalse(roles.exact_approval([review(), review("DISMISSED", review_id=2)], "operator", HEAD))
+
+    def test_last_completion_and_all_developer_handoff_prs_are_required(self):
+        card = reviewed_card()
+        self.assertEqual(roles.all_reviewed_prs(card), {URL: (URL, HEAD)})
+        card["runs"][1]["metadata"]["pull_requests"].append({"pr_url": URL.replace("42", "43")})
+        with self.assertRaisesRegex(WorkflowError, "every pull request"):
+            roles.all_reviewed_prs(card)
+        card["events"].append({"kind": "completed", "run_id": 3})
+        with self.assertRaisesRegex(WorkflowError, "independent reviewer"):
+            roles.latest_review(card)
+
+    def test_stacked_candidate_needs_fresh_final_base_evidence(self):
+        card = reviewed_card()
+        component = card["runs"][1]["metadata"]["pull_requests"][0]
+        component["stack_parent"] = "t_b"
+        with self.assertRaisesRegex(WorkflowError, "final branch"):
+            roles.all_reviewed_prs(card)
+        self.assertEqual(roles.all_reviewed_prs(card, allow_stacked=True), {URL: (URL, HEAD)})
+        component["stack_retargeted"] = True
+        self.assertEqual(roles.all_reviewed_prs(card), {URL: (URL, HEAD)})
+
+    def test_required_statuses_must_exist_on_the_exact_head(self):
+        pr = {"headRefOid": HEAD, "url": URL,
+              "statusCheckRollup": [{"name": "unrelated", "conclusion": "SUCCESS"}]}
+        entry = {"required_checks": ["build", "tests"]}
+        runs = [{"name": "build", "head_sha": HEAD, "conclusion": "success"},
+                {"name": "tests", "head_sha": OLD_HEAD, "conclusion": "success"}]
+        with patch.object(roles, "gh_api", side_effect=[runs, {"statuses": []}]):
+            with self.assertRaisesRegex(WorkflowError, "exact PR head: tests"):
+                roles.require_head_checks("example/project", pr, entry)
+        runs[1]["head_sha"] = HEAD
+        with patch.object(roles, "gh_api", side_effect=[runs, {"statuses": []}]):
+            roles.require_head_checks("example/project", pr, entry)
+
+    def test_coordinator_merge_needs_explicit_repository_authority(self):
+        pr = {"url": URL, "baseRefName": "develop", "headRefOid": HEAD}
+        policy = {**MANIFEST, "workspace": {"url": "example/project", "base_branch": "develop"}}
+        with patch.object(roles, "pull_request", return_value=("example/project", "42", pr)), \
+                patch.object(roles, "gh_api") as api:
+            with self.assertRaisesRegex(WorkflowError, "No final-branch merge authority"):
+                roles.inspect_release(policy, URL, HEAD, merged=False)
+        api.assert_not_called()
+
+    def test_scheduled_role_uses_a_clean_context_outside_the_dirty_workspace(self):
+        manifest = {**MANIFEST, "slug": "example"}
+        with TemporaryDirectory() as temporary:
+            workspace = Path(temporary).resolve()
+            (workspace / "AGENTS.md").write_text("UNAPPROVED LOCAL DIRECTIONS")
+            home = workspace / ".hermes-local"
+
+            def launch(argv, *, cwd, env, timeout):
+                self.assertFalse(cwd.is_relative_to(workspace))
+                self.assertFalse((cwd / "AGENTS.md").exists())
+                self.assertEqual(argv[argv.index("--in") + 1], str(cwd))
+                self.assertIn("--no-restore-cwd", argv)
+                self.assertEqual(env["TERMINAL_CWD"], str(cwd))
+                self.assertEqual(env["HERMES_KANBAN_APPROVED_SHA"], HEAD)
+                return '{"type":"result","exit_code":0,"text":"Reconciled the board"}'
+
+            project = SimpleNamespace(approved_ref=lambda workspace: "refs/remotes/origin/main")
+            with patch.dict(sys.modules, {"project": project}), \
+                    patch.object(roles, "hermes_home", return_value=home), \
+                    patch.object(roles, "lock", return_value=nullcontext(object())), \
+                    patch.object(roles, "policy_and_revision", return_value=(manifest, HEAD)), \
+                    patch.object(roles, "git", side_effect=["https://github.com/example/project.git", ""]), \
+                    patch.object(roles, "read_quota", return_value={"windows": []}), \
+                    patch.object(roles, "command", side_effect=launch):
+                self.assertEqual(roles.scheduled_run("coordinator")["status"], "reconciled")
+
+    def test_report_retry_reuses_approved_ancestor_and_preserves_exact_bytes(self):
+        manifest = {**MANIFEST, "slug": "example", "report_path": "reports",
+                    "workspace": {**MANIFEST["workspace"], "base_branch": "develop"}}
+        name = "Architect-20261201T120000Z.md"
+        publish = Mock(return_value="https://github.com/example/project/blob/sha/reports/report.md")
+        metadata = {"revision": OLD_HEAD, "destination": roles.report_destination(manifest)}
+        with patch.dict(sys.modules, {"publication": SimpleNamespace(publish_report=publish)}), \
+                patch.object(roles, "policy_and_revision", return_value=(manifest, HEAD)), \
+                patch.object(roles, "git", return_value=OLD_HEAD), \
+                patch.object(roles, "load", return_value=metadata), \
+                patch.object(Path, "read_bytes", return_value=b"saved report\\n"):
+            self.assertEqual(roles.retry_report(name)["status"], "published")
+        publish.assert_called_once_with(manifest, OLD_HEAD, name, b"saved report\\n")
+
+    def test_retarget_changes_only_app_draft_base_after_verified_merge(self):
+        parent = {"card": "t_b", "pr_url": URL.replace("42", "41"), "head_sha": OLD_HEAD, "branch": "kanban/t_b"}
+        component = {"pr_url": URL, "head_sha": HEAD, "published_head_sha": HEAD,
+                     "stack_parent": "t_b", "stack_base": parent}
+        card = {"task": {"status": "blocked"},
+                "runs": [{"id": 4, "profile": "developer", "outcome": "review_requested",
+                          "metadata": {"pull_requests": [component]}}]}
+        calls = []
+        remote_base = parent["branch"]
+        comparison = "diverged"
+
+        def api(endpoint, token, payload=None, *, method=None):
+            nonlocal remote_base
+            if "/compare/" in endpoint:
+                return {"status": comparison}
+            if method == "PATCH":
+                calls.append(payload)
+                remote_base = payload["base"]
+                return {}
+            return {"state": "open", "draft": True, "html_url": URL,
+                    "head": {"sha": HEAD, "ref": "kanban/t_a", "repo": {"full_name": "example/project"}},
+                    "base": {"ref": remote_base, "repo": {"full_name": "example/project"}},
+                    "user": {"login": "example-app[bot]", "type": "Bot"}}
+
+        app = SimpleNamespace(load_config=lambda: {"slug": "example-app"},
+                              installation_token=lambda *a, **k: "test", api=api)
+        publisher = SimpleNamespace(branch_sha=lambda *a: HEAD)
+        args = roles.parser().parse_args(["--role", "coordinator", "retarget", "t_a", URL])
+        with patch.dict(sys.modules, {"github_app": app, "publication": publisher}), \
+                patch("kanban.verified_stack_base", return_value={**parent, "merge_sha": OLD_HEAD}), \
+                patch.object(roles, "policy", return_value=MANIFEST), \
+                patch.object(roles, "show", return_value=card), \
+                patch.object(roles, "lock", return_value=nullcontext()):
+            with self.assertRaisesRegex(WorkflowError, "merge is absent"):
+                roles.perform(args)
+            self.assertEqual(calls, [])
+            comparison = "ahead"
+            self.assertTrue(roles.perform(args)["changed"])
+            self.assertFalse(roles.perform(args)["changed"])
+        self.assertEqual(calls, [{"base": "develop"}])
+
+    def test_archive_rechecks_every_accepted_pull_request(self):
+        args = roles.parser().parse_args(["archive", "t_a"])
+        card = reviewed_card()
+        secondary = URL.replace("42", "43")
+        card["task"]["body"] += f"- <{secondary}>\n"
+        card["runs"][0]["metadata"]["approved_prs"][secondary] = OLD_HEAD
+        card["runs"][1]["metadata"]["pull_requests"].append({"pr_url": secondary})
+        with patch.object(roles, "policy", return_value=MANIFEST), \
+                patch.object(roles, "lock", return_value=nullcontext()), \
+                patch.object(roles, "show", return_value=card), \
+                patch.object(roles, "inspect_release", side_effect=[("example/project", "42", {}), WorkflowError("not merged")]) as gate, \
+                patch.object(roles, "kanban") as native:
+            with self.assertRaisesRegex(WorkflowError, "not merged"):
+                roles.release(args)
+        self.assertEqual(gate.call_count, 2)
+        native.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

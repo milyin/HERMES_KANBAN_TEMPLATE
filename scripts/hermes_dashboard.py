@@ -140,6 +140,8 @@ def dashboard_access(port, settings):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--export-settings", type=Path, help="print dashboard settings as Bash exports")
+    parser.add_argument("--workspace", type=Path, default=Path(__file__).resolve().parents[1],
+                        help="checkout shown in dashboard Files")
     args = parser.parse_args()
     if args.export_settings is not None:
         try:
@@ -157,7 +159,7 @@ def main():
         print("HERMES_DASHBOARD_PORT must be an integer from 1 to 65535.", file=sys.stderr)
         return 1
 
-    workspace = Path(__file__).resolve().parents[1]
+    workspace = args.workspace.resolve()
     home = Path(os.environ["HERMES_HOME"]).resolve()
     log = home / "cache" / "dashboard.log"
 

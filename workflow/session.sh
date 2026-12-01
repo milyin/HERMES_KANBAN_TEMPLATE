@@ -21,4 +21,4 @@ if [[ ! -x "$python" || ! -r "$runtime" ]]; then
     exit 1
 fi
 
-HERMES_KANBAN_BOARD=default exec "$python" "$runtime" connect "$@"
+exec "$python" "$runtime" connect "$@"

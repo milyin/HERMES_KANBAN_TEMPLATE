@@ -1,0 +1,396 @@
+"""Portable project manifests and deployment-local Hermes project registration."""
+# Copyright (c) 2026
+
+from contextlib import closing, contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+
+MANIFEST_FILE = "hermes-project.json"
+HOME_NAME = ".hermes-local"
+PROJECT_REF_FILE = Path("kanban-workflow/project-ref")
+PROJECT_SOURCE_FILE = Path("kanban-workflow/project-source")
+SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+GITHUB_REPO = re.compile(
+    r"(?:(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:))?"
+    r"([a-z0-9][a-z0-9-]*/[a-z0-9_.-]+)(?:\.git)?/?", re.IGNORECASE | re.ASCII,
+)
+GITHUB_LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
+KANBAN_PINS = (
+    "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID",
+    "HERMES_KANBAN_WORKSPACES_ROOT", "HERMES_KANBAN_ATTACHMENTS_ROOT",
+)
+
+
+def github_repo(remote):
+    match = GITHUB_REPO.fullmatch(remote)
+    if not match:
+        raise ValueError("Expected a GitHub owner/repo or a credential-free GitHub clone URL")
+    key = match[1].lower().removesuffix(".git")
+    if key.rsplit("/", 1)[-1] in {"", ".", ".."}:
+        raise ValueError(f"Invalid GitHub repository: {remote!r}")
+    return key
+
+
+def string(data, key):
+    value = data.get(key)
+    if (not isinstance(value, str) or not value.strip() or value != value.strip()
+            or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+        raise ValueError(f"{key} must be a non-empty string without control characters")
+    return value
+
+
+def relative_path(value):
+    path = PurePosixPath(value)
+    if (str(path) != value or not path.parts or path.is_absolute() or "\\" in value
+            or ".." in path.parts or {".git", HOME_NAME, ".worktrees"}.intersection(part.casefold() for part in path.parts)):
+        raise ValueError(f"Expected a portable workspace-relative path: {value!r}")
+    return path
+
+
+def validate_repository(repo):
+    if not isinstance(repo, dict):
+        raise ValueError("Repository entries must be objects")
+    github_repo(string(repo, "url"))
+    if "source_url" in repo:
+        github_repo(string(repo, "source_url"))
+    for key in ("base_branch", "final_branch"):
+        if key in repo:
+            branch = string(repo, key)
+            if branch.startswith("-") or subprocess.run(
+                ["git", "check-ref-format", f"refs/heads/{branch}"], capture_output=True,
+            ).returncode:
+                raise ValueError(f"Invalid {key}: {branch!r}")
+    if "approvers" in repo and (
+        not isinstance(repo["approvers"], list)
+        or any(not isinstance(login, str) or not GITHUB_LOGIN.fullmatch(login) for login in repo["approvers"])
+    ):
+        raise ValueError("approvers must be an array of GitHub logins")
+    if "required_checks" in repo:
+        checks = repo["required_checks"]
+        if not isinstance(checks, list):
+            raise ValueError("required_checks must be an array of check names")
+        checked = [string({"check": name}, "check") for name in checks]
+        if len(checked) != len(set(checked)):
+            raise ValueError("required_checks must contain distinct check names")
+
+
+def load_manifest(workspace):
+    return approved_manifest(workspace)[0]
+
+
+def approved_ref(workspace, requested=None):
+    workspace = Path(workspace).resolve()
+    pin = deployment_home(workspace) / PROJECT_REF_FILE
+    if pin.is_symlink():
+        raise ValueError(f"Trusted project ref must be a regular file: {pin}")
+    if pin.is_file():
+        ref = pin.read_text(encoding="utf-8").strip()
+        if requested is not None and ref != requested:
+            raise ValueError(f"This deployment already uses {ref} as its trusted project ref")
+    elif requested is not None:
+        ref = requested
+    else:
+        origin_head = run_git(workspace, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+        ref = origin_head.stdout.strip() if origin_head.returncode == 0 else "refs/remotes/origin/main"
+    if (not ref.startswith("refs/remotes/origin/") or ref == "refs/remotes/origin/HEAD"
+            or run_git(workspace, "check-ref-format", ref).returncode):
+        raise ValueError("Use a trusted project ref of the form refs/remotes/origin/<branch>")
+    return ref
+
+
+def approved_file(workspace, revision, relative):
+    if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", revision):
+        raise ValueError("Use the full approved Git commit ID to read project files")
+    relative_path(relative)
+    tree = subprocess.run(
+        ["git", "--no-replace-objects", "-C", str(workspace), "--literal-pathspecs",
+         "ls-tree", "-z", revision, "--", relative],
+        capture_output=True,
+    )
+    if tree.returncode or not tree.stdout.startswith((b"100644 blob ", b"100755 blob ")):
+        raise ValueError(f"{relative} must be a regular file tracked at {revision}")
+    result = run_git(workspace, "show", f"{revision}:{relative}")
+    if result.returncode:
+        raise ValueError(f"Could not read {relative} at {revision}")
+    return result.stdout
+
+
+def approved_manifest(workspace, *, ref=None):
+    ref = approved_ref(workspace, ref)
+    commit = run_git(workspace, "rev-parse", "--verify", f"{ref}^{{commit}}")
+    if commit.returncode:
+        raise ValueError(f"Fetch the workspace origin to make {ref} available")
+    revision = commit.stdout.strip()
+    try:
+        manifest = parse_manifest(approved_file(workspace, revision, MANIFEST_FILE))
+    except ValueError as error:
+        raise ValueError(f"{MANIFEST_FILE} at {ref}: {error}") from error
+    source = deployment_home(workspace) / PROJECT_SOURCE_FILE
+    if source.is_symlink():
+        raise ValueError(f"Trusted project source must be a regular file: {source}")
+    if source.is_file():
+        expected = source.read_text(encoding="utf-8").strip()
+        repo = manifest["workspace"]
+        origin = run_git(workspace, "config", "--local", "--get", "remote.origin.url")
+        if (origin.returncode or github_repo(origin.stdout.rstrip("\n")) != expected
+                or github_repo(repo.get("source_url", repo["url"])) != expected):
+            raise ValueError(f"Trusted project origin must remain {expected}")
+    return manifest, revision
+
+
+def parse_manifest(contents):
+    manifest = json.loads(contents)
+    if not isinstance(manifest, dict) or type(manifest.get("version")) is not int or manifest["version"] != 1:
+        raise ValueError("Expected project manifest version 1")
+    for key in ("slug", "board"):
+        if not SLUG.fullmatch(string(manifest, key)):
+            raise ValueError(f"Invalid {key}. Use up to 64 lowercase letters, digits, hyphens or underscores")
+    if string(manifest, "name").startswith("-"):
+        raise ValueError("name must not start with a hyphen")
+    for key in ("description", "quota_limit_id"):
+        if key in manifest:
+            string(manifest, key)
+    if manifest.get("quota_policy", "exhaustion") not in ("exhaustion", "paced"):
+        raise ValueError("quota_policy must be exhaustion or paced")
+    if "operator" in manifest and not GITHUB_LOGIN.fullmatch(string(manifest, "operator")):
+        raise ValueError("operator must be a GitHub login")
+    validate_repository(manifest.get("workspace"))
+    if "path" in manifest["workspace"]:
+        raise ValueError("The primary workspace is always the workspace repository root")
+    repos = manifest.get("repositories", [])
+    if not isinstance(repos, list):
+        raise ValueError("repositories must be an array")
+    paths = []
+    remotes = {github_repo(manifest["workspace"]["url"])}
+    for repo in repos:
+        validate_repository(repo)
+        relative = relative_path(string(repo, "path"))
+        remote = github_repo(repo["url"])
+        if any(relative == previous or relative in previous.parents or previous in relative.parents for previous in paths):
+            raise ValueError(f"Component repositories must be separate checkouts: {relative}")
+        if remote in remotes:
+            raise ValueError(f"Duplicate project repository: {remote}")
+        paths.append(relative)
+        remotes.add(remote)
+    docs = manifest.get("authoritative_docs", [])
+    if not isinstance(docs, list):
+        raise ValueError("authoritative_docs must be an array of workspace paths")
+    for doc in docs:
+        relative = relative_path(string({"doc": doc}, "doc"))
+        if any(relative == repo or repo in relative.parents for repo in paths):
+            raise ValueError(f"Authoritative documents must be in the workspace repository: {doc}")
+    if "report_path" in manifest:
+        reports = relative_path(string(manifest, "report_path"))
+        if any(reports == repo or repo in reports.parents or reports in repo.parents for repo in paths):
+            raise ValueError("The report path must be separate from component repositories")
+    return manifest
+
+
+def deployment_home(workspace):
+    home = Path(workspace) / HOME_NAME
+    if home.is_symlink() or home.exists() and not home.is_dir():
+        raise ValueError(f"{home} must be a directory local to this workspace")
+    return home
+
+
+def environment(workspace):
+    home = deployment_home(Path(workspace).resolve())
+    env = os.environ.copy()
+    for key in KANBAN_PINS:
+        env.pop(key, None)
+    if os.environ.get("HERMES_KANBAN_HOME"):
+        previous_bin = Path(os.environ["HERMES_KANBAN_HOME"]) / "bin"
+        path = [entry for entry in env.get("PATH", os.defpath).split(os.pathsep) if Path(entry) != previous_bin]
+    else:
+        path = env.get("PATH", os.defpath).split(os.pathsep)
+    if (home / "bin").is_dir():
+        path.insert(0, str(home / "bin"))
+    env.update(HERMES_HOME=str(home), HERMES_KANBAN_HOME=str(home), CODEX_HOME=str(home / "codex"),
+               HERMES_DASHBOARD_AUTOSTART="0", PATH=os.pathsep.join(path))
+    return env
+
+
+def run_git(directory, *args):
+    return subprocess.run(
+        ["git", "--no-replace-objects", "-C", str(directory), *args], capture_output=True, text=True,
+    )
+
+
+def validate_checkout(path, url):
+    root = run_git(path, "rev-parse", "--show-toplevel")
+    if root.returncode or Path(root.stdout.strip()).resolve() != path:
+        raise ValueError(f"{path} must be a Git checkout root")
+    origin = run_git(path, "config", "--local", "--get", "remote.origin.url")
+    if origin.returncode or github_repo(origin.stdout.rstrip("\n")) != github_repo(url):
+        raise ValueError(f"{path} must have origin {github_repo(url)}")
+    if run_git(path, "rev-parse", "--verify", "--quiet", "HEAD^{commit}").returncode:
+        raise ValueError(f"{path} needs at least one commit")
+
+
+def require_ignored(workspace, path):
+    tracked = run_git(workspace, "--literal-pathspecs", "ls-files", "--", f"{path}/")
+    if tracked.returncode or tracked.stdout:
+        raise ValueError(f"{path} contains tracked paths in the workspace repository")
+    if run_git(workspace, "check-ignore", "--quiet", "--", f"{path}/").returncode:
+        raise ValueError(f"Add /{path}/ to {workspace / '.gitignore'} before deploying")
+
+
+def validate_workspace(workspace, manifest):
+    repo = manifest["workspace"]
+    validate_checkout(workspace, repo.get("source_url", repo["url"]))
+    require_ignored(workspace, HOME_NAME)
+    require_ignored(workspace, ".worktrees")
+    for repo in manifest.get("repositories", []):
+        path = workspace / repo["path"]
+        if path.resolve() != path:
+            raise ValueError(f"Component checkout must not traverse symlinks: {path}")
+        require_ignored(workspace, repo["path"])
+
+
+def prepare_repositories(workspace, manifest, *, clone=False):
+    for repo in manifest.get("repositories", []):
+        path = workspace / repo["path"]
+        if clone and not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            url = repo.get("source_url", repo["url"])
+            if "://" not in url and not url.startswith("git@"):
+                url = f"https://github.com/{url}"
+            with tempfile.TemporaryDirectory(prefix=".hermes-clone-", dir=path.parent) as temp:
+                staged = Path(temp) / "repository"
+                subprocess.run(["git", "clone", "--", url, str(staged)], check=True)
+                validate_checkout(staged, url)
+                if path.exists() or path.is_symlink():
+                    raise ValueError(f"Checkout appeared while cloning: {path}")
+                staged.rename(path)
+        validate_checkout(path, repo.get("source_url", repo["url"]))
+
+
+@contextmanager
+def installation_lock(workspace):
+    home = deployment_home(workspace)
+    home.mkdir(mode=0o700, exist_ok=True)
+    with (home / "deployment.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def hermes(workspace, *args, profile="default", capture=False):
+    result = subprocess.run(
+        ["hermes", "-p", profile, *map(str, args)], cwd=workspace, env=environment(workspace),
+        stdin=subprocess.DEVNULL, capture_output=capture, text=True,
+    )
+    if result.returncode:
+        detail = f"\n{result.stderr.strip()}" if capture and result.stderr.strip() else ""
+        raise RuntimeError(f"Hermes {args[0]} {args[1]} exited with status {result.returncode}{detail}")
+    return result.stdout
+
+
+def registry(workspace, slug):
+    path = deployment_home(workspace) / "profiles" / "architect" / "projects.db"
+    if not path.is_file():
+        return None, set()
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        project = db.execute("SELECT id, board_slug, primary_path, archived FROM projects WHERE slug = ?", (slug,)).fetchone()
+        if project is None:
+            return None, set()
+        folders = db.execute("SELECT path FROM project_folders WHERE project_id = ?", (project["id"],))
+        return dict(project), {row["path"] for row in folders}
+
+
+def read_board(workspace, board):
+    boards = json.loads(hermes(workspace, "kanban", "boards", "list", "--all", "--json", capture=True))
+    return next((entry for entry in boards if entry["slug"] == board), None)
+
+
+def bind_board_metadata(workspace, board, project_id):
+    # The Hermes project CLI currently sets the project→board link and the workdir,
+    # but leaves the board→project link absent. Merge the remaining field atomically.
+    path = deployment_home(workspace) / "kanban" / "boards" / board / "board.json"
+    if path.resolve() != path:
+        raise ValueError(f"Board metadata must be inside the deployment: {path}")
+    metadata = json.loads(path.read_text(encoding="utf-8-sig"))
+    if metadata.get("project_id") == project_id:
+        return
+    if metadata.get("project_id"):
+        raise ValueError(f"Board {board!r} belongs to another Hermes project")
+    metadata["project_id"] = project_id
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as output:
+        staged = Path(output.name)
+        try:
+            json.dump(metadata, output, indent=2, ensure_ascii=False)
+            output.write("\n")
+            output.close()
+            staged.replace(path)
+        finally:
+            staged.unlink(missing_ok=True)
+
+
+def register(workspace, manifest):
+    slug, board = manifest["slug"], manifest["board"]
+    project, folders = registry(workspace, slug)
+    info = read_board(workspace, board)
+    if project and (project["archived"] or project["board_slug"] not in (None, board)):
+        raise ValueError(f"Architect project {slug!r} is archived or linked to a different board")
+    if info and (info["archived"] or info.get("project_id") not in (None, project and project["id"])):
+        raise ValueError(f"Board {board!r} is archived or belongs to another project")
+
+    def project_command(*args):
+        return hermes(workspace, "project", *args, profile="architect")
+    if project is None:
+        description = [f"--description={manifest['description']}"] if "description" in manifest else []
+        project_command("create", manifest["name"], workspace, "--slug", slug, *description)
+        project, folders = registry(workspace, slug)
+        if project is None:
+            raise RuntimeError(f"Hermes did not register the expected Architect project {slug!r}")
+    for path in [workspace, *(workspace / repo["path"] for repo in manifest.get("repositories", []))]:
+        if str(path) not in folders:
+            project_command("add-folder", slug, path)
+    if project["primary_path"] != str(workspace):
+        project_command("set-primary", slug, workspace)
+    if info is None:
+        hermes(workspace, "kanban", "boards", "create", board, f"--name={manifest['name']}")
+    if project["board_slug"] != board:
+        project_command("bind-board", slug, board)
+    if not info or info.get("default_workdir") != str(workspace):
+        hermes(workspace, "kanban", "boards", "set-default-workdir", board, workspace)
+    bind_board_metadata(workspace, board, project["id"])
+    return verify_registration(workspace, manifest)
+
+
+def verify_registration(workspace, manifest):
+    slug, board = manifest["slug"], manifest["board"]
+    project, folders = registry(workspace, slug)
+    info = read_board(workspace, board)
+    expected = {str(workspace), *(str(workspace / repo["path"]) for repo in manifest.get("repositories", []))}
+    if not project or project["archived"] or project["board_slug"] != board or project["primary_path"] != str(workspace):
+        raise ValueError(f"Architect project {slug!r} must be active with primary root {workspace} and board {board!r}")
+    if not expected.issubset(folders):
+        raise ValueError(f"Architect project {slug!r} is missing folders: {', '.join(sorted(expected - folders))}")
+    if not info or info["archived"] or info.get("project_id") != project["id"] or info.get("default_workdir") != str(workspace):
+        raise ValueError(f"Board {board!r} must be bound to Architect project {project['id']} at {workspace}")
+    return project["id"]
+
+
+def main():
+    if len(sys.argv) != 3 or sys.argv[1] != "--board":
+        print(f"Usage: {sys.argv[0]} --board WORKSPACE", file=sys.stderr)
+        return 2
+    try:
+        print(load_manifest(Path(sys.argv[2]))["board"])
+    except (OSError, ValueError) as error:
+        print(error, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

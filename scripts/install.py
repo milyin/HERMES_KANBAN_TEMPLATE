@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import sqlite3
 from urllib.parse import urlsplit
 
 from hermes_dashboard import (
@@ -19,19 +20,26 @@ from hermes_dashboard import (
 )
 
 
-WORKSPACE = Path(__file__).resolve().parents[1]
-HERMES_HOME = WORKSPACE / ".hermes-local"
-SETTINGS_FILE = HERMES_HOME / "dashboard.env"
-CODEX_MODEL_FILE = HERMES_HOME / "kanban-workflow" / "default-codex-model"
+from project import (
+    MANIFEST_FILE, PROJECT_REF_FILE, PROJECT_SOURCE_FILE, approved_file, approved_manifest, approved_ref,
+    deployment_home, environment, github_repo, hermes, installation_lock, prepare_repositories, register,
+    validate_workspace, verify_registration,
+)
+
+
+TEMPLATE = Path(__file__).resolve().parents[1]
+ROLES = {
+    "developer": "gpt-6.1-terra",
+    "reviewer": "gpt-6.2-sol",
+    "coordinator": "gpt-6.2-sol",
+    "architect": "gpt-6.2-sol",
+}
 MIN_CODEX = (0, 172, 0)
 HERMES_PROVIDER = "openai-codex"
 
 
-def check_prerequisites():
-    env = os.environ.copy()
-    local_bin = HERMES_HOME / "bin"
-    if local_bin.is_dir():
-        env["PATH"] = os.pathsep.join((str(local_bin), os.environ.get("PATH", os.defpath)))
+def check_prerequisites(workspace):
+    env = environment(workspace)
     missing = [name for name in ("bash", "flock", "git", "hermes", "codex", "python3")
                if not shutil.which(name, path=env.get("PATH"))]
     if sys.version_info < (3, 9):
@@ -41,34 +49,42 @@ def check_prerequisites():
     if missing:
         raise RuntimeError("Missing prerequisites: " + ", ".join(missing))
 
-    def probe(*command):
-        result = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-        if result.returncode:
-            raise RuntimeError(f"{shlex.join(command)} failed:\n{result.stdout.strip()}")
-        return result.stdout
-
-    if "--isolated" not in probe("hermes", "dashboard", "--help"):
-        raise RuntimeError("Upgrade Hermes to a version with hermes dashboard --isolated support.")
-    probe("hermes", "pm", "install", "--help")
-    probe("hermes", "kanban", "boards", "set-default-workdir", "--help")
-    version = re.search(r"\bcodex-cli (\d+)\.(\d+)\.(\d+)", probe("codex", "--version"))
+    probe(env, "hermes", "-p", "default", "pm", "install", "--help")
+    version = re.search(r"\bcodex-cli (\d+)\.(\d+)\.(\d+)", probe(env, "codex", "--version"))
     if not version or tuple(map(int, version.groups())) < MIN_CODEX:
         raise RuntimeError("Codex CLI 0.172.0 or later is required.")
     return env
 
 
-def direnv_active(env):
+def probe(env, *command):
+    result = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    if result.returncode:
+        raise RuntimeError(f"{shlex.join(command)} failed:\n{result.stdout.strip()}")
+    return result.stdout
+
+
+def check_hermes_features(env, project):
+    if "--isolated" not in probe(env, "hermes", "-p", "default", "dashboard", "--help"):
+        raise RuntimeError("Upgrade Hermes to a version with hermes dashboard --isolated support.")
+    probe(env, "hermes", "-p", "default", "kanban", "boards", "set-default-workdir", "--help")
+    if project:
+        probe(env, "hermes", "-p", "default", "project", "bind-board", "--help")
+        if "--project" not in probe(env, "hermes", "-p", "default", "kanban", "create", "--help"):
+            raise RuntimeError("Upgrade Hermes to a version with project-linked Kanban cards.")
+
+
+def direnv_active(workspace, env):
     envrc = env.get("DIRENV_FILE")
-    return bool(envrc and env.get("DIRENV_DIFF") and Path(envrc).resolve() == WORKSPACE / ".envrc")
+    return bool(envrc and env.get("DIRENV_DIFF") and Path(envrc).resolve() == workspace / ".envrc")
 
 
-def profile_model(profile, env):
-    if not (HERMES_HOME / "profiles" / profile / "config.yaml").is_file():
+def profile_model(home, profile, env):
+    if not (home / "profiles" / profile / "config.yaml").is_file():
         return None
     result = subprocess.run(
         ["hermes", "-p", profile, "config", "get", "model", "--json"],
-        env={**env, "HERMES_HOME": str(HERMES_HOME)}, stdin=subprocess.DEVNULL,
+        env=env, stdin=subprocess.DEVNULL,
         capture_output=True, text=True,
     )
     if result.returncode:
@@ -139,9 +155,9 @@ def worktree_repository(value):
     return value, Path(location, *parts)
 
 
-def clone_worktree_repository(repository):
+def clone_worktree_repository(home, repository):
     url, relative_path = repository
-    checkout = HERMES_HOME / "repos" / relative_path
+    checkout = home / "repos" / relative_path
     if checkout.exists():
         origin = subprocess.run(
             ["git", "-C", str(checkout), "config", "--local", "--get", "remote.origin.url"],
@@ -165,7 +181,7 @@ def clone_worktree_repository(repository):
     return checkout
 
 
-def select_dashboard(settings):
+def select_dashboard(home, settings):
     try:
         previous_port = parse_port(settings.get("HERMES_DASHBOARD_PORT") or DEFAULT_PORT)
     except ValueError:
@@ -173,7 +189,7 @@ def select_dashboard(settings):
 
     def available_port(value):
         port = parse_port(value)
-        dashboard_running(HERMES_HOME, port)
+        dashboard_running(home, port)
         return port
 
     inferred_mode = "ssh" if settings.get("HERMES_DASHBOARD_SSH_HOST") or os.environ.get("SSH_CONNECTION") else "local"
@@ -200,54 +216,68 @@ def select_dashboard(settings):
     return previous_port, port
 
 
-def save_settings(settings):
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=HERMES_HOME, delete=False) as output:
+def save_settings(settings_file, settings):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=settings_file.parent, delete=False) as output:
         temp = Path(output.name)
         try:
             for key, value in settings.items():
                 output.write(f"{key}={shlex.quote(value)}\n")
             output.close()
-            temp.replace(SETTINGS_FILE)
+            temp.replace(settings_file)
         finally:
             temp.unlink(missing_ok=True)
 
 
-def prepare_workspace(previous_port, port, developer_model, reviewer_model, codex_model, repository):
-    env = {**os.environ, "HERMES_DASHBOARD_AUTOSTART": "0"}
-    workspace_shell = ["bash", "-c", 'source ./.hermes-env.sh && exec "$@"', "hermes-setup"]
-    HERMES_HOME.mkdir(mode=0o700, exist_ok=True)
-    subprocess.run([*workspace_shell, "hermes", "pm", "install"], env=env, check=True)
-    venv = HERMES_HOME / "workflow-venv"
-    python = venv / "bin" / "python"
-    subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
-    subprocess.run([str(python), "-m", "pip", "install", "-r", "workflow/requirements.txt"], check=True)
-    subprocess.run([
-        *workspace_shell, str(python), "workflow/kanban.py", "install",
-        "--provider", HERMES_PROVIDER, "--developer-model", developer_model, "--reviewer-model", reviewer_model,
-        "--codex-model", codex_model,
-    ], env=env, check=True)
-    if repository is not None:
-        checkout = clone_worktree_repository(repository)
-        subprocess.run([
-            *workspace_shell, "hermes", "kanban", "boards", "set-default-workdir", "default", str(checkout),
-        ], env=env, check=True)
-        subprocess.run([
-            *workspace_shell, "hermes", "kanban", "boards", "rename", "default", "--", checkout.name,
-        ], env=env, check=True)
-    dashboard_running(HERMES_HOME, port)
-    if previous_port != port and dashboard_home(previous_port) == str(HERMES_HOME.resolve()):
-        subprocess.run([*workspace_shell, "hermes", "dashboard", "--stop"], env=env, check=True)
+def refresh_workflow(workspace, env, models=None, codex_model=None):
+    home = deployment_home(workspace)
+    venv_python = home / "workflow-venv" / "bin" / "python"
+    if not venv_python.is_file():
+        raise ValueError(f"Workflow Python is missing at {venv_python}. Run ./install.sh init.")
+    command = [str(venv_python), str(TEMPLATE / "workflow" / "kanban.py"), "install"]
+    if models is None:
+        command.extend(("--refresh", "--provider", HERMES_PROVIDER))
+        for role, default in ROLES.items():
+            command.extend((f"--{role}-model", default))
+    else:
+        command.extend(("--provider", HERMES_PROVIDER, "--codex-model", codex_model))
+        for role, model in models.items():
+            command.extend((f"--{role}-model", model))
+    destination = home / "kanban-workflow"
+    destination.mkdir(mode=0o700, exist_ok=True)
+    subprocess.run(command, cwd=workspace, env=env, check=True)
+    with tempfile.NamedTemporaryFile(dir=destination, delete=False) as output:
+        staged = Path(output.name)
+        try:
+            output.write((TEMPLATE / "scripts" / "project.py").read_bytes())
+            output.close()
+            staged.replace(destination / "project.py")
+        finally:
+            staged.unlink(missing_ok=True)
 
 
-def show_next_steps(settings, port, automatic_env):
+def initialize_workflow(workspace, env):
+    home = deployment_home(workspace)
+    subprocess.run(["hermes", "-p", "default", "pm", "install"], cwd=workspace, env=env, check=True)
+    venv = home / "workflow-venv"
+    venv_python = venv / "bin" / "python"
+    if not venv_python.is_file():
+        subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
+    subprocess.run(
+        [str(venv_python), "-m", "pip", "install", "-r", str(TEMPLATE / "workflow" / "requirements.txt")],
+        env=env, check=True,
+    )
+
+
+def show_next_steps(workspace, settings_file, settings, port, automatic_env, project):
     url, tunnel = dashboard_access(port, settings)
     shell = "zsh" if Path(os.environ.get("SHELL", "")).name == "zsh" else "bash"
     startup_file = "~/.zshrc" if shell == "zsh" else "~/.bashrc"
-    print(f"\nWorkspace prepared. Dashboard settings saved to {SETTINGS_FILE}")
+    print(f"\nWorkspace prepared. Dashboard settings saved to {settings_file}")
     if not automatic_env:
         print("\nOpen the project shell and start the dashboard.")
-        print(f"  {shlex.join(['cd', str(WORKSPACE)])}")
-        print("  ./env.sh")
+        print(f"  {shlex.join(['cd', str(workspace)])}")
+        shell_command = ["./env.sh"] if workspace == TEMPLATE else [str(TEMPLATE / "env.sh"), str(workspace)]
+        print(f"  {shlex.join(shell_command)}")
         print("Your prompt will show (hermes). Type exit to return to your previous shell.")
         print(f"\nFor automatic loading, install direnv and add these lines once after your prompt setup in {startup_file}.")
         print(f'  eval "$(direnv hook {shell})"')
@@ -257,12 +287,11 @@ def show_next_steps(settings, port, automatic_env):
         print("  setopt PROMPT_SUBST")
     print("  PS1='${HERMES_KANBAN_PROMPT-}'\"$PS1\"")
     print("Open a new terminal and enter the project directory.")
-    print("\nFor automatic loading, approve this project's .envrc from the project directory.")
-    print("  direnv allow")
-    print("Direnv then loads the settings and starts the dashboard when you enter the directory.")
-    print("\nCheck the shared Hermes login for the developer and reviewer.")
+    if (workspace / ".envrc").is_file():
+        print("\nTo activate the project's .envrc from the project directory, run direnv allow.")
+    print("\nCheck the shared Hermes login for the Hermes profiles.")
     print(f"  hermes -p default auth status {HERMES_PROVIDER}")
-    print("If Hermes is logged out, sign in once for both agents.")
+    print("If Hermes is logged out, sign in once for the profiles.")
     print(f"  hermes -p default auth add {HERMES_PROVIDER} --type oauth")
     print("\nCheck the Codex CLI login used to do the work on cards.")
     print("  codex login status")
@@ -270,43 +299,156 @@ def show_next_steps(settings, port, automatic_env):
     print("  codex login")
     print("\nIf the workspace gateway is stopped, start it and leave it running.")
     print("  hermes gateway run")
+    if project:
+        print("\nRun the project's coordinator from the project shell.")
+        print("  bash .hermes-local/scripts/hermes-kanban-coordinator.sh")
+        print("For scheduling and the Architect runner, see doc/PROJECT.md in the template checkout.")
     if tunnel:
         print(f"\nRun this on your client machine and leave the tunnel open.\n  {tunnel}")
     print(f"\nOpen {url}")
 
 
+def existing_profiles(home):
+    return {role for role in ROLES if (home / "profiles" / role / "config.yaml").is_file()}
+
+
+def model_settings(home, env, non_interactive):
+    models = {}
+    installed = existing_profiles(home)
+    for role, default in ROLES.items():
+        if role in installed:
+            models[role] = profile_model(home, role, env) or default
+        else:
+            models[role] = default if non_interactive else ask(f"Hermes model for {role}", default)
+    model_file = home / "kanban-workflow" / "default-codex-model"
+    codex_default = "gpt-6.2-sol"
+    if model_file.is_file():
+        return models, model_file.read_text().strip() or codex_default
+    codex = codex_default if non_interactive else ask("Default Codex model for developer jobs", codex_default, codex_model_id)
+    return models, codex
+
+
+def check_managed_runtime(workspace):
+    home = deployment_home(workspace)
+    if not (home / PROJECT_REF_FILE).is_file() or not (home / PROJECT_SOURCE_FILE).is_file():
+        raise ValueError("Trusted project settings are missing. Run ./install.sh init.")
+    missing = set(ROLES) - existing_profiles(home)
+    if missing:
+        raise ValueError(f"Missing Hermes profiles: {', '.join(sorted(missing))}. Run ./install.sh init.")
+    for artifact in ("workflow-venv/bin/python", "kanban-workflow/kanban.py"):
+        if not (home / artifact).is_file():
+            raise ValueError(f"Missing installed workflow file: {home / artifact}. Run ./install.sh init.")
+
+
+def check_deployment(workspace, manifest):
+    check_managed_runtime(workspace)
+    prepare_repositories(workspace, manifest)
+    return verify_registration(workspace, manifest)
+
+
+def install(workspace, manifest, mode, non_interactive, legacy, project_ref):
+    home = deployment_home(workspace)
+    if manifest and mode != "update":
+        validate_workspace(workspace, manifest)
+    if mode == "check":
+        project_id = check_deployment(workspace, manifest)
+        print(f"Architect project {project_id} is bound to board {manifest['board']} at {workspace}")
+        return
+    env = check_prerequisites(workspace)
+    if mode == "update":
+        if not home.is_dir():
+            raise ValueError(f"Deployment is missing at {home}. Run ./install.sh init.")
+        with installation_lock(workspace):
+            check_hermes_features(env, manifest)
+            if manifest:
+                check_managed_runtime(workspace)
+            elif (not (home / "kanban-workflow/kanban.py").is_file()
+                  or not {"developer", "reviewer"}.issubset(existing_profiles(home))):
+                raise ValueError(f"No installed standalone workflow at {home}")
+            refresh_workflow(workspace, env)
+        print(f"Updated managed workflow files in {home}")
+        return
+    with installation_lock(workspace):
+        if manifest:
+            # Serialize ref selection with init, and refuse a raced change to the trusted ref.
+            approved_ref(workspace, project_ref)
+        settings_file = home / "dashboard.env"
+        settings = read_dashboard_settings(settings_file)
+        settings_exist = settings_file.is_file()
+        if non_interactive or (settings_exist and not legacy):
+            previous_port = port = parse_port(settings.get("HERMES_DASHBOARD_PORT") or DEFAULT_PORT)
+            settings.setdefault("HERMES_DASHBOARD_ACCESS", "local")
+            settings.setdefault("HERMES_DASHBOARD_PORT", str(port))
+            dashboard_running(home, port)
+        else:
+            previous_port, port = select_dashboard(home, settings)
+        initialize_workflow(workspace, env)
+        env = environment(workspace)
+        check_hermes_features(env, manifest)
+        models, codex_model = model_settings(home, env, non_interactive)
+        repository = None
+        if legacy and not non_interactive:
+            repository = ask("Default repository (GitHub owner/repo or Git clone URL)", "", worktree_repository)
+        if manifest:
+            prepare_repositories(workspace, manifest, clone=True)
+        refresh_workflow(workspace, env, models, codex_model)
+        if manifest:
+            pin = home / PROJECT_REF_FILE
+            source = home / PROJECT_SOURCE_FILE
+            if not pin.exists():
+                hermes(workspace, "config", "set", "kanban.dispatch_in_gateway", "false")
+            if not source.exists():
+                repo = manifest["workspace"]
+                source.write_text(github_repo(repo.get("source_url", repo["url"])) + "\n", encoding="utf-8")
+            if not pin.exists():
+                pin.write_text(project_ref + "\n", encoding="utf-8")
+            project_id = register(workspace, manifest)
+            print(f"Architect project {project_id} is bound to board {manifest['board']}")
+        elif repository is not None:
+            checkout = clone_worktree_repository(home, repository)
+            subprocess.run(
+                ["hermes", "-p", "default", "kanban", "boards", "set-default-workdir", "default", str(checkout)],
+                cwd=workspace, env=env, check=True,
+            )
+            subprocess.run(
+                ["hermes", "-p", "default", "kanban", "boards", "rename", "default", "--", checkout.name],
+                cwd=workspace, env=env, check=True,
+            )
+        dashboard_running(home, port)
+        if previous_port != port and dashboard_home(previous_port) == str(home):
+            subprocess.run(["hermes", "-p", "default", "dashboard", "--stop"], cwd=workspace, env=env, check=True)
+        if not settings_exist or legacy:
+            save_settings(settings_file, settings)
+    show_next_steps(workspace, settings_file, settings, port, direnv_active(workspace, env), bool(manifest))
+
+
 def main():
-    argparse.ArgumentParser(description=__doc__).parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("init", "update", "check"), nargs="?")
+    parser.add_argument("workspace", type=Path, nargs="?", default=TEMPLATE, help="checkout with hermes-project.json")
+    parser.add_argument("--project-ref", help="trusted refs/remotes/origin/<branch> for a new project")
+    parser.add_argument("--non-interactive", action="store_true", help="use defaults for new settings")
+    args = parser.parse_args()
     try:
-        os.chdir(WORKSPACE)
-        env = check_prerequisites()
-        settings = read_dashboard_settings(SETTINGS_FILE)
-        previous_port, port = select_dashboard(settings)
-        developer_default = profile_model("developer", env) or "gpt-6.1-terra"
-        reviewer_default = profile_model("reviewer", env) or "gpt-6.2-sol"
-        codex_default = "gpt-6.2-sol"
-        if CODEX_MODEL_FILE.is_file():
-            codex_default = CODEX_MODEL_FILE.read_text().strip() or codex_default
-        print("\nThe installer creates two Hermes agents for the Kanban board.")
-        print("  The card coordinator (developer) reads assigned cards and uses Codex to do the work.")
-        print("  The reviewer checks the result and approves it or asks for changes.")
-        print(f"\nBoth agents use the {HERMES_PROVIDER} provider. Choose a Hermes model for each agent")
-        print("and a default Codex model for the developer jobs.")
-        print("Add a line such as 'model: gpt-6.2-astra' to a card description to override the Codex default.")
-        print("Press Enter to accept the value in brackets.\n")
-        developer_model = ask("Hermes model for the card coordinator", developer_default)
-        reviewer_model = ask("Hermes model for the reviewer", reviewer_default)
-        codex_model = ask("Default Codex model for developer jobs", codex_default, codex_model_id)
-        print("\nHermes supports multiple boards. You can create a board for each additional repository later.")
-        print("Enter a repository to clone and use for the Default board, or press Enter to skip repository setup.")
-        repository = ask("Default repository (GitHub owner/repo or Git clone URL)", "", worktree_repository)
-        prepare_workspace(previous_port, port, developer_model, reviewer_model, codex_model, repository)
-        save_settings(settings)
-        show_next_steps(settings, port, direnv_active(env))
+        workspace = args.workspace.resolve(strict=True)
+        home = deployment_home(workspace)
+        legacy = (args.mode in (None, "update")
+                  and not (workspace / MANIFEST_FILE).exists()
+                  and not (home / PROJECT_REF_FILE).exists())
+        if args.project_ref and (legacy or args.mode in ("check", "update")):
+            parser.error("--project-ref can only be used with project init")
+        manifest = None
+        project_ref = None
+        if not legacy:
+            project_ref = approved_ref(workspace, args.project_ref)
+            manifest, revision = approved_manifest(workspace, ref=project_ref)
+            for doc in manifest.get("authoritative_docs", []):
+                approved_file(workspace, revision, doc)
+        install(workspace, manifest, args.mode or "init", args.non_interactive, legacy, project_ref)
     except (EOFError, KeyboardInterrupt):
         print("\nInstallation cancelled.", file=sys.stderr)
         return 1
-    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.CalledProcessError) as error:
         print(f"Installation failed: {error}", file=sys.stderr)
         return 1
     return 0

@@ -1,6 +1,8 @@
 # Hermes Kanban setup
 
-Run the installer in a Bash terminal from the project directory. It checks prerequisites, asks how you will connect, and prepares the Hermes runtime and workflow profiles.
+For a GitHub-backed project, keep the workspace and template in separate checkouts. Follow the [project deployment guide](doc/PROJECT.md) for initialization, registration and upgrades. Configure the [host GitHub App](doc/GITHUB_APP.md) for PR and report publication.
+
+The following interactive setup runs inside a standalone template checkout. It is also available for existing single-repository installations.
 
 ```bash
 ./install.sh
@@ -27,7 +29,7 @@ curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --non-i
 
 Choose **local** if the browser runs on the Hermes host, or **ssh** if the browser connects through a tunnel from another machine. The dashboard binds to loopback in both modes. The installer suggests Hermes's default port `9119` for a fresh setup and the saved port for an existing checkout. If another process owns the selected port, the installer asks for a free one, such as `9120`. In SSH mode, the installer also asks for the address and login used by your client, the SSH server port, and the forwarded port on your client. Choose a different client port if you already use that port for another tunnel.
 
-Both Hermes agents use the `openai-codex` provider. Choose a Hermes model for each agent. The card coordinator (`developer`) reads assigned cards and uses Codex to do the work. The `reviewer` checks the result and approves it or asks for changes.
+The installer creates four profiles using the `openai-codex` provider. The Developer runs Codex on assigned cards. The Reviewer checks the results. Project deployments also supply governing documents and a board binding for the Architect and Coordinator.
 
 Choose a default Codex model for developer jobs. To override it for one job, put a line such as `model: gpt-6.2-astra` in the card description.
 
@@ -35,7 +37,7 @@ To set up the Default board for a project, enter a GitHub `owner/repo` or an HTT
 
 Press Enter to skip cloning and keep the **Default** board as-is. On reinstall, Enter keeps the current board setup, and entering the same clone URL reuses the local clone. You can create multiple boards, each with its own repository checkout.
 
-The installer prepares the runtime, creates the workflow virtual environment, and installs both profiles. Settings, credentials, and Kanban data live in the Git-ignored `.hermes-local/` directory. Commands in `.hermes-local/bin/` take precedence inside the workspace when that directory exists.
+The installer prepares the runtime, creates the workflow virtual environment, and installs the workflow profiles. Settings, credentials, and Kanban data live in the Git-ignored `.hermes-local/` directory. Commands in `.hermes-local/bin/` take precedence inside the workspace when that directory exists.
 
 The installer saves dashboard settings to `.hermes-local/dashboard.env`. Run the installer again to change them. If you select a different dashboard port, the installer stops this checkout's running dashboard so you can start it on the new port.
 
@@ -70,7 +72,7 @@ Open a new terminal, enter the project directory, and run `direnv allow` to appr
 
 Both methods direct plain `hermes` and `codex` commands to the project's settings and credentials. When the environment loads, it starts the dashboard in the background and prints the browser URL. If you chose SSH access, it also prints the tunnel command to run on the machine with your browser. Leave the tunnel running while using the dashboard. The Files tab opens at the repository root. Dashboard startup errors are logged to `.hermes-local/cache/dashboard.log`.
 
-Run the authentication commands printed by the installer from the project shell. The developer and reviewer share the workspace's default Hermes login. If Hermes is logged out, sign in once with `hermes -p default auth add openai-codex --type oauth`. The Codex CLI that does the work on cards has its own session. Run `codex login` if its status reports that it is logged out. [Hermes profile authentication](https://hermes-agent.nousresearch.com/docs/user-guide/profiles)
+Run the authentication commands printed by the installer from the project shell. The Hermes profiles share the workspace's default Hermes login. If Hermes is logged out, sign in once with `hermes -p default auth add openai-codex --type oauth`. The Codex CLI that does the work on cards has its own session. Run `codex login` if its status reports that it is logged out. [Hermes profile authentication](https://hermes-agent.nousresearch.com/docs/user-guide/profiles)
 
 The installer installs Hermes’s bundled `sdlc-review` skill for the reviewer and disables automatic card decomposition.
 
@@ -117,7 +119,7 @@ If the workspace gateway is stopped, run `hermes gateway run` from the repositor
 
 Create a card in the dashboard or with `hermes kanban create` and assign it to `developer`. Give a clear goal and expected deliverable. Include the repository and branch for repository work and the PR URL when updating one. For longer tasks or operator sessions, set an appropriate card runtime limit.
 
-A worktree card uses its board's configured checkout when no repository path is given. Hermes creates a separate branch and checkout under that repository's `.worktrees/` directory. For a different repository on the same board, pass `--workspace worktree:/absolute/path/to/checkout` when creating the card. If you handle several repositories regularly, give each repository its own board and default checkout. To change an existing board's checkout from the project shell, run `hermes kanban boards set-default-workdir BOARD /absolute/path/to/checkout`.
+A worktree card uses its board's configured checkout when no repository path is given. Hermes creates a separate branch and checkout under that repository's `.worktrees/` directory. For a different repository on the same board, pass `--workspace worktree:/absolute/path/to/checkout` when creating the card. For a project covering several repositories on one board, use the [project manifest](doc/PROJECT.md) and its component checkouts. To change an existing board's checkout from the project shell, run `hermes kanban boards set-default-workdir BOARD /absolute/path/to/checkout`.
 
 Add a standalone line such as `model: gpt-6.2-astra` to the card description to select the Codex model for the next developer run. This line takes precedence over operator comments. With no description override, the latest standalone `model:` operator comment selects the model. An empty `model:` comment clears the comment override. If there is no override, or if Codex rejects it, the launcher uses the default chosen during installation. The card's built-in **Model** field controls Hermes.
 

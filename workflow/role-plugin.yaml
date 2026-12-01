@@ -1,0 +1,5 @@
+name: hermes-kanban-role
+version: 1.0.0
+description: Scoped, project-aware Hermes board and release operations.
+provides_hooks:
+  - pre_tool_call

@@ -7,8 +7,19 @@ fi
 
 set -euo pipefail
 
-workspace=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+if [[ $# -gt 1 || ${1:-} == --help || ${1:-} == -h ]]; then
+    printf 'Usage: %s [project-workspace]\n' "$0"
+    exit "$(( $# > 1 ? 2 : 0 ))"
+fi
+
+template=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+workspace=$(CDPATH= cd -- "${1:-$template}" && pwd -P)
+if [[ "$workspace" != "$template" && ! -f "$workspace/.hermes-local/kanban-workflow/project-ref" ]]; then
+    printf 'Initialize the Hermes project deployment in %s first.\n' "$workspace" >&2
+    exit 1
+fi
 cd -- "$workspace"
+export HERMES_KANBAN_TEMPLATE_ROOT="$template"
 export HERMES_KANBAN_SHELL_ROOT="$workspace"
 unset DIRENV_DIR DIRENV_FILE DIRENV_DIFF DIRENV_WATCHES DIRENV_DUMP_FILE_PATH
 
@@ -51,7 +62,7 @@ unset hermes_user_zdotdir
 if [[ -r "${ZDOTDIR-$HOME}/.zshrc" ]]; then
     source "${ZDOTDIR-$HOME}/.zshrc"
 fi
-cd -- "$HERMES_KANBAN_SHELL_ROOT" && source "$HERMES_KANBAN_SHELL_ROOT/.hermes-env.sh" || exit 1
+cd -- "$HERMES_KANBAN_SHELL_ROOT" && source "$HERMES_KANBAN_TEMPLATE_ROOT/.hermes-env.sh" || exit 1
 ZSHRC
     ZDOTDIR="$startup" "$user_shell" -i
 else
@@ -59,7 +70,7 @@ else
 if [[ -r "$HOME/.bashrc" ]]; then
     source "$HOME/.bashrc"
 fi
-cd -- "$HERMES_KANBAN_SHELL_ROOT" && source "$HERMES_KANBAN_SHELL_ROOT/.hermes-env.sh" || exit 1
+cd -- "$HERMES_KANBAN_SHELL_ROOT" && source "$HERMES_KANBAN_TEMPLATE_ROOT/.hermes-env.sh" || exit 1
 BASHRC
     bash --rcfile "$startup/bashrc" -i
 fi
