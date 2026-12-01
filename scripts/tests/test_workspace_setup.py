@@ -60,7 +60,7 @@ class WorkspaceSetupTest(unittest.TestCase):
                 stack.enter_context(patch.object(workspace_setup.shutil, "which", return_value="gh"))
                 stack.enter_context(patch.object(workspace_setup.subprocess, "run", side_effect=gh))
             self.assertEqual(status, install.main([]), err.getvalue())
-        return prompts, install_call, err.getvalue()
+        return prompts, install_call, out.getvalue(), err.getvalue()
 
     def push_origin(self, *, feature=False):
         source = self.root / "source"
@@ -86,7 +86,7 @@ class WorkspaceSetupTest(unittest.TestCase):
 
     def test_clones_workspace_and_checks_out_the_confirmed_feature_branch(self):
         self.push_origin(feature=True)
-        prompts, install_call, _ = self.run_wizard((REPO, ""), managed=False)
+        prompts, install_call, _, _ = self.run_wizard((REPO, ""), managed=False)
         workspace = self.parent / "Project_Workspace"
         self.assertIn(FEATURE, prompts.call_args_list[-1].args[0])
         self.assertEqual("project/definition", git(workspace, "branch", "--show-current"))
@@ -98,7 +98,7 @@ class WorkspaceSetupTest(unittest.TestCase):
 
     def test_clone_without_manifest_explains_how_to_prepare_repository(self):
         self.push_origin()
-        _, install_call, error = self.run_wizard(("clone", URL), status=1)
+        _, install_call, _, error = self.run_wizard(("clone", URL), status=1)
         self.assertIn("contains a committed hermes-project.json", error)
         self.assertIn("push it", error)
         self.assertEqual([self.template], list(self.parent.iterdir()))
@@ -117,7 +117,8 @@ class WorkspaceSetupTest(unittest.TestCase):
             git(workspace, "push", "-u", "origin", "main")
             return subprocess.CompletedProcess(command, 0)
 
-        prompts, install_call, _ = self.run_wizard(("create", REPO, "", "", "yes"), gh=gh)
+        prompts, install_call, output, _ = self.run_wizard(("create", REPO, "", "", "yes"), gh=gh)
+        self.assertIn("The new workspace will trust its fetched origin/main branch", output)
         workspace = self.parent / "Project_Workspace"
         self.assertIn(f"Create private GitHub repository {REPO}", prompts.call_args_list[-1].args[0])
         self.assertEqual([[
@@ -138,14 +139,14 @@ class WorkspaceSetupTest(unittest.TestCase):
         def gh(command, *args, **kwargs):
             self.fail(f"Unexpected command: {command}")
 
-        _, install_call, error = self.run_wizard(("create", REPO, "", "", "yes"), status=1, gh=gh)
+        _, install_call, _, error = self.run_wizard(("create", REPO, "", "", "yes"), status=1, gh=gh)
         self.assertIn(f"already bound to {existing}", error)
         self.assertFalse((self.parent / "Project_Workspace").exists())
         self.assertEqual("", git(self.bare, "for-each-ref"))
         install_call.assert_not_called()
 
     def test_declined_creation_leaves_parent_and_remote_untouched(self):
-        prompts, install_call, error = self.run_wizard(("create", REPO, "", "", ""), status=1)
+        prompts, install_call, _, error = self.run_wizard(("create", REPO, "", "", ""), status=1)
         self.assertIn("[no]", prompts.call_args_list[-1].args[0])
         self.assertIn("Installation cancelled", error)
         self.assertEqual([self.template], list(self.parent.iterdir()))

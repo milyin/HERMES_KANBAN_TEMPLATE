@@ -1,6 +1,8 @@
 # Deploy a Hermes Kanban project
 
-A project starts with a GitHub workspace repository. Keep governing documents and project policy in that repository. List component repositories in the manifest and check them out as separate Git repositories inside the workspace. Hermes registers the workspace repository as the primary folder, with the Architect profile owning the project registry and a shared board handling the cards.
+The **project workspace** is the Git repository where you keep the project's goals, rules, and `hermes-project.json`. Its manifest lists the component repositories where agents work on code. Hermes registers the workspace checkout as the primary folder for the shared board.
+
+The **trusted workspace branch** is the branch of that repository from which Hermes reads the manifest and governing documents. Choose the branch whose rules you want the agents to follow. For example, selecting `main` uses the last fetched commit at `origin/main`. Each component repository can have its own development branch.
 
 ## Commit the project manifest
 

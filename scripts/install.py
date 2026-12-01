@@ -481,7 +481,13 @@ def select_project_ref(workspace, refs):
             raise ValueError(f"Select a listed origin ref containing {MANIFEST_FILE}: {', '.join(refs)}")
         return approved_ref(workspace, ref)
 
-    return ask("Trusted project ref", default, trusted_ref)
+    print(
+        "The trusted workspace branch is a fetched origin branch of this workspace repository.\n"
+        "Its committed manifest and project guidance govern the Hermes agents. Local edits take effect\n"
+        "after they are committed, pushed to this branch, and fetched here. The manifest configures\n"
+        "component repository branches separately."
+    )
+    return ask("Trusted workspace branch", default, trusted_ref)
 
 
 def select_cloned_ref(checkout, destination):
@@ -506,6 +512,10 @@ def create_project(parent):
         return value
 
     visibility = ask("GitHub repository visibility (private/public)", "private", visibility_choice)
+    print(
+        "The new workspace will trust its fetched origin/main branch. The initial commit supplies\n"
+        "the manifest and project guidance that govern the Hermes agents."
+    )
     confirmation = ask(f"Create {visibility} GitHub repository {repo} and push the initial main commit (yes/no)", "no")
     if confirmation.lower() != "yes":
         raise EOFError
@@ -570,6 +580,11 @@ def select_project():
     choices = "path, GitHub owner/repo or URL, clone, create"
     if standalone:
         choices += ", or standalone"
+    print(
+        "The project workspace is a Git checkout for your project's goals and operating rules.\n"
+        f"Its {MANIFEST_FILE} lists the component repositories. For a new project deployment,\n"
+        "the workspace, the shared workflow template, and the .hermes-local runtime occupy separate directories."
+    )
     workspace = ask(f"Project workspace checkout ({choices})", default, workspace_choice)
     if workspace == "create":
         return create_project(parent)

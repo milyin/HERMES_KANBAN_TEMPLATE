@@ -85,7 +85,14 @@ class InstallerWizardTest(unittest.TestCase):
         self.assertIn(str(self.workspace), prompt.call_args_list[0].args[0])
         self.assertIn(self.ref, prompt.call_args_list[1].args[0])
         self.assertEqual(3, prompt.call_count)
+        self.assertIn("project's goals and operating rules", output)
+        self.assertIn("hermes-project.json lists the component repositories", output)
+        self.assertIn(".hermes-local runtime occupy separate directories", output)
         self.assertIn("example/workspace", output)
+        self.assertIn("a fetched origin branch of this workspace repository", output)
+        self.assertIn("committed manifest and project guidance govern", output)
+        self.assertIn("pushed to this branch, and fetched here", output)
+        self.assertIn("component repository branches separately", output)
         install_call.assert_called_once_with(self.workspace, MANIFEST, "init", False, False, self.ref)
 
     def test_existing_deployment_keeps_its_pinned_ref(self):
