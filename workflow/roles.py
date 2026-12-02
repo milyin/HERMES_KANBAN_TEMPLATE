@@ -4,6 +4,7 @@
 import argparse
 import base64
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import math
 import os
@@ -772,6 +773,30 @@ def report_destination(manifest):
             "path": manifest.get("report_path")}
 
 
+def architect_wiki_repository(home):
+    from github_app import private_file, valid_repo
+
+    path = home / "kanban-workflow" / "architect-wiki.json"
+    if not path.exists() and not path.is_symlink():
+        return None
+    if path.parent.resolve() != path.parent:
+        raise WorkflowError("Store Architect Wiki settings in the deployment's kanban-workflow directory")
+    try:
+        value = json.loads(private_file(path).read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        raise WorkflowError("Architect Wiki settings must be valid JSON") from None
+    if not isinstance(value, dict) or set(value) != {"repository"} or not valid_repo(value["repository"]):
+        raise WorkflowError("Set the Architect Wiki repository to a GitHub owner/repo name")
+    return value["repository"].lower()
+
+
+def publish_wiki_report(repository, name, content):
+    from wiki_reports import publish_report
+
+    config = hermes_home() / "kanban-workflow" / "github-app.json"
+    return publish_report(repository, name, content, config_path=config)
+
+
 def scheduled_run(role):
     home = hermes_home()
     root = workspace()
@@ -792,6 +817,7 @@ def scheduled_run(role):
                 git(root, "fetch", "--no-tags", "--no-recurse-submodules", "origin",
                     f"refs/heads/{branch}:{ref}")
                 manifest, revision = policy_and_revision()
+        wiki = architect_wiki_repository(home) if role == "architect" else None
         if role == "coordinator":
             try:
                 quota = read_quota()
@@ -837,43 +863,80 @@ def scheduled_run(role):
             return {"status": "reconciled", "summary": content}
         name = f"Architect-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.md"
         destination = report_directory(manifest) / name
-        if manifest.get("mode") == "repository":
-            if policy_and_revision()[1] != revision:
+        plain = manifest.get("mode") == "repository"
+        if plain:
+            if not wiki and policy_and_revision()[1] != revision:
                 raise WorkflowError("Repository HEAD changed during planning. Reconcile the board before reporting.")
             content = f"Repository revision `{revision}`\n\n" + content
-            write_file(destination, content)
-            return {"status": "reported", "path": str(destination), "report": content}
-        source_repo = manifest["workspace"]
-        repository = github_repo(source_repo.get("source_url", source_repo["url"]))
-        content = f"Approved workspace revision [`{revision}`](https://github.com/{repository}/commit/{revision})\n\n" + content
+        else:
+            source_repo = manifest["workspace"]
+            repository = github_repo(source_repo.get("source_url", source_repo["url"]))
+            content = f"Approved workspace revision [`{revision}`](https://github.com/{repository}/commit/{revision})\n\n" + content
         write_file(destination, content)
-        save(destination.with_suffix(".json"), {"revision": revision, "destination": report_destination(manifest)})
-        from publication import publish_report
+        if plain and not wiki:
+            return {"status": "reported", "path": str(destination), "report": content}
         try:
+            receipt = {"revision": revision}
+            if wiki:
+                data = content.encode("utf-8")
+                receipt.update(destination={"wiki_repository": wiki}, sha256=sha256(data).hexdigest())
+            else:
+                receipt["destination"] = report_destination(manifest)
+            save(destination.with_suffix(".json"), receipt)
             if policy_and_revision()[1] != revision:
                 raise WorkflowError("The governing revision changed during the role pass. Verify the saved report before retrying publication")
-            url = publish_report(manifest, revision, name, content)
+            if architect_wiki_repository(home) != wiki:
+                raise WorkflowError("The wiki destination changed during planning. Verify the saved report with the operator")
+            if wiki:
+                url = publish_wiki_report(wiki, name, data)
+            else:
+                from publication import publish_report
+
+                url = publish_report(manifest, revision, name, content)
         except (WorkflowError, ValueError, OSError, RuntimeError) as exc:
             return {"status": "publication_blocked", "report": str(destination), "reason": str(exc)}
         return {"status": "published", "url": url, "report": content}
 
 
+def trusted_report_revision(saved, current):
+    revision = saved.get("revision")
+    if not isinstance(revision, str) or not SHA.fullmatch(revision) or git(workspace(), "merge-base", revision, current) != revision:
+        raise WorkflowError("The report does not come from a trusted ancestor of the approved project revision")
+    return revision
+
+
 def retry_report(name):
     if not re.fullmatch(r"Architect-[0-9]{8}T[0-9]{6}Z\.md", name):
         raise WorkflowError("Provide a saved Architect report name")
-    from publication import publish_report
 
-    manifest, current = policy_and_revision()
-    if manifest.get("mode") == "repository":
-        raise WorkflowError("Repository-mode reports are available locally in " + str(report_directory(manifest)))
-    path = report_directory(manifest) / name
-    saved = load(path.with_suffix(".json")) or {}
-    revision = saved.get("revision") or ""
-    if saved.get("destination") != report_destination(manifest):
-        raise WorkflowError("The report publication destination has changed. Verify the saved report with the operator")
-    if not SHA.fullmatch(revision) or git(workspace(), "merge-base", revision, current) != revision:
-        raise WorkflowError("The report does not come from a trusted ancestor of the approved project revision")
-    return {"status": "published", "url": publish_report(manifest, revision, name, path.read_bytes())}
+    home = hermes_home()
+    with lock(home / "kanban-workflow" / "architect.lock", blocking=False) as lease:
+        if lease is None:
+            raise WorkflowError("An architect run is already active")
+        manifest, current = policy_and_revision()
+        directory = report_directory(manifest)
+        wiki = architect_wiki_repository(home)
+        if not wiki and manifest.get("mode") == "repository":
+            raise WorkflowError("Wiki publication is disabled. Saved reports are available locally in " + str(directory))
+        path = directory / name
+        receipt = path.with_suffix(".json")
+        if path.is_symlink() or receipt.is_symlink():
+            raise WorkflowError("Use the saved local Architect report and its regular publication receipt")
+        saved = load(receipt)
+        target = {"wiki_repository": wiki} if wiki else report_destination(manifest)
+        if not isinstance(saved, dict) or saved.get("destination") != target:
+            raise WorkflowError("The saved report has no publication receipt for the configured destination")
+        revision = trusted_report_revision(saved, current)
+        content = path.read_bytes()
+        if wiki:
+            if saved.get("sha256") != sha256(content).hexdigest():
+                raise WorkflowError("The saved report bytes do not match the publication receipt")
+            url = publish_wiki_report(wiki, name, content)
+        else:
+            from publication import publish_report
+
+            url = publish_report(manifest, revision, name, content)
+        return {"status": "published", "url": url}
 
 
 def positive(value):

@@ -107,6 +107,8 @@ class InstallRefreshTest(unittest.TestCase):
             self.assertEqual((kanban.SOURCE / "skills" / role / "SKILL.md").read_bytes(), installed.read_bytes())
         self.assertEqual((kanban.SOURCE / "architect.md").read_bytes(), (home / "profiles" / "architect" / "SOUL.md").read_bytes())
         self.assertEqual((kanban.SOURCE / "kanban.py").read_bytes(), (home / "kanban-workflow" / "kanban.py").read_bytes())
+        self.assertEqual((kanban.SOURCE / "wiki_reports.py").read_bytes(),
+                         (home / "kanban-workflow" / "wiki_reports.py").read_bytes())
         self.assertEqual((install.TEMPLATE / "scripts" / "project.py").read_bytes(),
                          (home / "kanban-workflow" / "project.py").read_bytes())
         for role in ("architect", "coordinator"):

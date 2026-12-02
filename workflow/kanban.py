@@ -153,7 +153,7 @@ def cmd_install(args):
         if not (destination / CODEX_MODEL_FILE).exists():
             write_file(destination / CODEX_MODEL_FILE, args.codex_model.strip() + "\n")
     for name in ("codex_session.py", "repository.py", "kanban.py", "github_app.py",
-                 "roles.py", "role_evidence.py", "publication.py", "references.py", "components.py"):
+                 "roles.py", "role_evidence.py", "publication.py", "wiki_reports.py", "references.py", "components.py"):
         write_file(destination / name, (SOURCE / name).read_text())
     write_file(destination / "workprompts.py", (SOURCE.parent / "scripts" / "workprompts.py").read_text())
 
