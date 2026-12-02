@@ -138,6 +138,71 @@ class ExternalLayoutTest(unittest.TestCase):
         )
         self.assertEqual([self.policy["board"], str(runtime), "connect", "t_123"], session.stdout.splitlines())
 
+    def copy_shell_launch_files(self):
+        for source in ("env.sh", ".hermes-env.sh", "scripts/project.py", "scripts/hermes_dashboard.py"):
+            destination = self.template / source
+            destination.parent.mkdir(exist_ok=True, parents=True)
+            shutil.copyfile(TEMPLATE / source, destination)
+
+    def test_interactive_shell_runs_plain_hermes_from_root_or_workspace(self):
+        self.initialize_external()
+        separate_parent = self.parent / "separate template access"
+        separate_parent.mkdir()
+        self.template.rename(separate_parent / self.template.name)
+        self.template = separate_parent / self.template.name
+        self.copy_shell_launch_files()
+        user_home = self.parent / "user home"
+        user_home.mkdir()
+        (self.home / "dashboard.env").write_text("HERMES_DASHBOARD_ACCESS=local\nHERMES_DASHBOARD_PORT=9129\n")
+        legacy = self.template / ".hermes-local"
+        for runtime in (self.home, legacy):
+            hermes = runtime / "bin" / "hermes"
+            hermes.parent.mkdir(parents=True)
+            hermes.write_text(
+                '#!/bin/sh\nprintf "%s\\n" "$PWD" "$HERMES_HOME" "$HERMES_KANBAN_HOME" '
+                '"$HERMES_KANBAN_WORKSPACE" "$HERMES_DASHBOARD_FILES_ROOT" '
+                '"$CODEX_HOME" "${HERMES_KANBAN_BOARD:-default}" "$@"\n'
+            )
+            hermes.chmod(0o700)
+
+        cases = [
+            (["--deployment-root", str(self.parent)], self.parent, self.home, self.workspace, self.policy["board"]),
+            ([str(self.workspace)], self.workspace, self.home, self.workspace, self.policy["board"]),
+            ([], self.template, legacy, self.template, "default"),
+        ]
+        for shell in ("/bin/bash", shutil.which("zsh")):
+            if shell is None:
+                continue
+            for arguments, cwd, runtime, workspace, board in cases:
+                with self.subTest(shell=shell, arguments=arguments):
+                    env = {"HOME": str(user_home), "SHELL": shell, "PATH": os.environ.get("PATH", os.defpath),
+                           "HERMES_DASHBOARD_AUTOSTART": "0"}
+                    launch = subprocess.run(
+                        ["bash", str(self.template / "env.sh"), *arguments],
+                        input="hermes kanban list\nexit\n", text=True, capture_output=True, check=True, env=env,
+                    )
+                    self.assertEqual(
+                        [str(cwd), str(runtime), str(runtime), str(workspace), str(workspace),
+                         str(runtime / "codex"), board, "kanban", "list"], launch.stdout.splitlines(),
+                    )
+                    if runtime == self.home:
+                        self.assertIn("127.0.0.1:9129/kanban", launch.stderr)
+
+    def test_deployment_root_shell_refuses_unbound_or_wrong_parent(self):
+        self.copy_shell_launch_files()
+        script = str(self.template / "env.sh")
+        unbound = subprocess.run(
+            ["bash", script, "--deployment-root", str(self.parent)], text=True, capture_output=True,
+        )
+        self.assertNotEqual(0, unbound.returncode)
+        self.assertIn("Initialize a Hermes project deployment", unbound.stderr)
+        self.assertFalse(self.home.exists())
+        wrong_root = subprocess.run(
+            ["bash", script, "--deployment-root", str(self.workspace)], text=True, capture_output=True,
+        )
+        self.assertNotEqual(0, wrong_root.returncode)
+        self.assertIn("Initialize a Hermes project deployment", wrong_root.stderr)
+
     def test_explicit_project_shell_clears_another_runtime_environment(self):
         self.initialize_external()
         other = self.parent / "other" / ".hermes-local"

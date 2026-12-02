@@ -7,7 +7,7 @@ fi
 
 hermes_template=$(CDPATH= cd -- "$(dirname -- "$hermes_env_file")" && pwd -P) || return 1
 unset hermes_env_file
-hermes_workspace=${HERMES_KANBAN_SHELL_ROOT:-}
+hermes_workspace=${HERMES_KANBAN_SHELL_WORKSPACE:-${HERMES_KANBAN_SHELL_ROOT:-}}
 if [[ -z "$hermes_workspace" ]]; then
     hermes_workspace=$(python3 "$hermes_template/scripts/project.py" --default-workspace "$hermes_template") || return 1
 fi
@@ -44,6 +44,7 @@ fi
 export HERMES_HOME="$hermes_home"
 export HERMES_KANBAN_HOME="$HERMES_HOME"
 export HERMES_KANBAN_WORKSPACE="$hermes_workspace"
+export HERMES_DASHBOARD_FILES_ROOT="$hermes_workspace"
 export CODEX_HOME="$HERMES_HOME/codex"
 export HERMES_KANBAN_PROMPT='(hermes) '
 

@@ -14,12 +14,13 @@ Choose the installation directory, then select an existing workspace checkout, c
 
 ```text
 HERMES_KANBAN_MYPROJECT/
+├── env.sh                    opens this installation’s Hermes shell
 ├── HERMES_KANBAN_TEMPLATE/    installer, role profiles and skills
 ├── MYPROJECT_WORKSPACE/       project rules, manifest and component checkouts
 └── .hermes-local/             local Hermes runtime, credentials, board and sessions
 ```
 
-Use a dedicated parent directory for each installation. The parent can be an ordinary directory outside Git. Cleaning or replacing either checkout leaves the sibling runtime in place. From the template checkout, run `./env.sh` to open the project shell. Type `exit` to leave it.
+Use a dedicated parent directory for each installation. The parent can be an ordinary directory outside Git. Cleaning or replacing either checkout leaves the sibling runtime in place. From the installation directory, run `./env.sh`, then use `hermes` there. Type `exit` to leave it.
 
 For an explicit setup command, use `./install.sh init ../my-workspace`. To install a newer template revision, select that revision in this checkout and run `./install.sh update ../my-workspace`. The update refreshes managed role definitions and helpers separately from project memory.
 

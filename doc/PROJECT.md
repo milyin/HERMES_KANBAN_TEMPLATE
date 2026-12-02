@@ -61,12 +61,13 @@ Run the [guided installer](../INSTALLATION.md), or start `./install.sh` from the
 
 To download a workspace, enter its GitHub repository, confirm the destination directory, then confirm the trusted workspace branch. The destination defaults to a directory named after the repository inside the installation directory. If you declined that path, the wizard suggests another one. It can reuse an empty directory or a checkout of the requested repository. The trusted branch must contain `hermes-project.json`; the installer saves your choice for future runs. You can also create a new workspace repository from the wizard.
 
-For explicit initialization, supply the workspace path. By default, `init` uses the branch named by `refs/remotes/origin/HEAD`, or `refs/remotes/origin/main` if the origin default ref is absent. Use `--project-ref refs/remotes/origin/BRANCH` to select a different governing branch for a new deployment. Add `--non-interactive` to use defaults for new settings.
+For explicit initialization from the template checkout, supply the workspace path. By default, `init` uses the branch named by `refs/remotes/origin/HEAD`, or `refs/remotes/origin/main` if the origin default ref is absent. Use `--project-ref refs/remotes/origin/BRANCH` to select a different governing branch for a new deployment. Add `--non-interactive` to use defaults for new settings.
 
 ```sh
 ./install.sh init ../my-workspace
 ./install.sh check ../my-workspace
-./env.sh ../my-workspace
+cd ..
+./env.sh
 ```
 
 `init` can adopt an existing deployment under the workspace checkout's `.hermes-local/` directory. Choose the existing board ID in the manifest to preserve its cards. A new named board is created if needed. Initialization creates missing role profiles, adds declared folders to the Architect's project, and checks that the board points back to the same project and workspace. An archived project or a board already linked to a different project requires an explicit operator decision. Run `init` again after committing and fetching changes to the set of project checkouts.
@@ -86,7 +87,7 @@ hermes -p architect kanban --board example-project create \
   'Plan the next approved project increment'
 ```
 
-The project shell uses the deployment in the installation parent. Existing deployments with an in-workspace home keep their original location. Dashboard settings, profile memory, Codex state, credential stores, and Kanban databases stay under `.hermes-local/`. Run `./workflow/session.sh CARD_ID --board BOARD` from the template checkout within that project shell to open a developer session.
+Run `./env.sh` in the installation parent. The shell opens there with the board and profiles of the bound workspace. Existing deployments with an in-workspace home keep their original location. Dashboard settings, profile memory, Codex state, credential stores, and Kanban databases stay under `.hermes-local/`. Run `./workflow/session.sh CARD_ID --board BOARD` from the template checkout within that project shell to open a developer session.
 
 ## Update managed files
 

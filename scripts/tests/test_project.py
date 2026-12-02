@@ -5,6 +5,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -228,15 +229,82 @@ class InstallNextStepsTest(unittest.TestCase):
                 output = StringIO()
                 env = {"DIRENV_FILE": str(workspace / ".envrc"), "DIRENV_DIFF": "active"}
                 with patch.object(install, "TEMPLATE", template), patch.dict(os.environ, env), redirect_stdout(output):
-                    install.show_next_steps(workspace, settings_file, settings, 9119, layout != "standalone")
+                    launcher = install.install_root_launcher(workspace, settings_file.parent)
+                    install.show_next_steps(workspace, settings_file, settings, 9119, layout != "standalone", launcher)
                 instructions = output.getvalue()
-                command = f"cd '{template}' && ./env.sh"
+                directory = parent if layout == "bound sibling" else template
+                command = f"cd {shlex.quote(str(directory))} && ./env.sh"
                 if layout == "explicit workspace":
                     command += f" '{workspace}'"
                 self.assertIn(f"\n  {command}\n", instructions)
                 self.assertNotIn("direnv", instructions)
                 self.assertNotIn("PS1", instructions)
                 self.assertIn("http://127.0.0.1:9119/kanban", instructions)
+
+
+class InstallRootLauncherTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve() / "Install Root"
+        self.template = self.root / "Hermes' Template"
+        self.workspace = self.root / "Project Workspace"
+        self.home = self.root / project.HOME_NAME
+        self.launcher = self.root / "env.sh"
+        self.template.mkdir(parents=True)
+        self.workspace.mkdir()
+        template_env = self.template / "env.sh"
+        template_env.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n")
+        template_env.chmod(0o755)
+        template_patch = patch.object(install, "TEMPLATE", self.template)
+        template_patch.start()
+        self.addCleanup(template_patch.stop)
+
+    def test_launcher_dispatches_root_mode_and_is_idempotent(self):
+        self.assertEqual(self.launcher, install.install_root_launcher(self.workspace, self.home))
+        before = self.launcher.stat()
+        self.assertEqual(self.launcher, install.install_root_launcher(self.workspace, self.home))
+        self.assertEqual(before.st_ino, self.launcher.stat().st_ino)
+        result = subprocess.run([str(self.launcher)], cwd=self.workspace, capture_output=True, text=True, check=True)
+        self.assertEqual(["--deployment-root", str(self.root)], result.stdout.splitlines())
+
+    def test_launcher_dispatches_to_a_template_in_a_separate_directory(self):
+        external_template = self.root.parent / "Separate Template"
+        self.template.rename(external_template)
+        with patch.object(install, "TEMPLATE", external_template):
+            self.assertEqual(self.launcher, install.install_root_launcher(self.workspace, self.home))
+        result = subprocess.run([str(self.launcher)], cwd=self.root, capture_output=True, text=True, check=True)
+        self.assertEqual(["--deployment-root", str(self.root)], result.stdout.splitlines())
+
+    def test_existing_unrelated_file_and_symlink_are_preserved(self):
+        other = self.root / "other.sh"
+        other.write_text("other content\n")
+        self.launcher.write_text("local content\n")
+        stderr = StringIO()
+        with redirect_stderr(stderr):
+            self.assertIsNone(install.install_root_launcher(self.workspace, self.home))
+        self.assertIn("already occupied", stderr.getvalue())
+        self.assertEqual("local content\n", self.launcher.read_text())
+        self.launcher.unlink()
+        self.launcher.symlink_to(other)
+        with redirect_stderr(StringIO()):
+            self.assertIsNone(install.install_root_launcher(self.workspace, self.home))
+        self.assertTrue(self.launcher.is_symlink())
+        self.assertEqual("other content\n", other.read_text())
+
+    def test_project_init_and_update_install_the_launcher(self):
+        for mode in ("init", "update"):
+            with self.subTest(mode=mode), ExitStack() as stack:
+                self.launcher.unlink(missing_ok=True)
+                for name in ("check_prerequisites", "check_hermes_features", "validate_workspace", "initialize_workflow",
+                             "prepare_repositories", "refresh_workflow", "check_managed_runtime", "hermes", "register",
+                             "dashboard_running"):
+                    stack.enter_context(patch.object(install, name))
+                output = StringIO()
+                stack.enter_context(redirect_stdout(output))
+                install.install(self.workspace, MANIFEST, mode, True, False, "refs/remotes/origin/main")
+                self.assertTrue(self.launcher.is_file())
+                self.assertIn(f"cd '{self.root}' && ./env.sh", output.getvalue())
 
 
 class ModelSettingsTest(unittest.TestCase):

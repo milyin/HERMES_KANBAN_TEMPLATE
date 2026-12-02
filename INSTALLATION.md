@@ -45,7 +45,7 @@ The installer saves dashboard settings to `.hermes-local/dashboard.env`. Run the
 
 ## 3. Start the dashboard and sign in
 
-From the template checkout, open the project shell for this installation.
+Open the project shell from the installation directory that contains `.hermes-local/`.
 
 ```bash
 ./env.sh

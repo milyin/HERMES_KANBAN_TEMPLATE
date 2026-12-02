@@ -7,25 +7,61 @@ fi
 
 set -euo pipefail
 
-if [[ $# -gt 1 || ${1:-} == --help || ${1:-} == -h ]]; then
+usage() {
     printf 'Usage: %s [project-workspace]\n' "$0"
-    exit "$(( $# > 1 ? 2 : 0 ))"
-fi
+    printf '       %s --deployment-root DIRECTORY\n' "$0"
+}
 
 template=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-if [[ $# -eq 1 ]]; then
-    workspace=$(CDPATH= cd -- "$1" && pwd -P)
-else
-    workspace=$(python3 "$template/scripts/project.py" --default-workspace "$template")
-fi
-runtime_home=$(python3 "$template/scripts/project.py" --home "$workspace")
-if [[ "$workspace" != "$template" && ! -f "$runtime_home/kanban-workflow/project-ref" ]]; then
-    printf 'Initialize the Hermes project deployment in %s first.\n' "$workspace" >&2
-    exit 1
-fi
-cd -- "$workspace"
+case ${1:-} in
+    --help|-h)
+        if [[ $# -ne 1 ]]; then
+            usage >&2
+            exit 2
+        fi
+        usage
+        exit 0
+        ;;
+    --deployment-root)
+        if [[ $# -eq 3 && ( $3 == --help || $3 == -h ) ]]; then
+            usage
+            exit 0
+        fi
+        if [[ $# -ne 2 || -z $2 ]]; then
+            usage >&2
+            exit 2
+        fi
+        shell_root=$(CDPATH= cd -- "$2" && pwd -P)
+        runtime_home="$shell_root/.hermes-local"
+        if [[ -L "$runtime_home" || ! -f "$runtime_home/kanban-workflow/workspace-root" ||
+              ! -f "$runtime_home/kanban-workflow/project-ref" ]]; then
+            printf 'Initialize a Hermes project deployment in %s first.\n' "$shell_root" >&2
+            exit 1
+        fi
+        workspace=$(python3 "$template/scripts/project.py" --workspace "$runtime_home")
+        ;;
+    *)
+        if [[ $# -gt 1 ]]; then
+            usage >&2
+            exit 2
+        fi
+        if [[ $# -eq 1 ]]; then
+            workspace=$(CDPATH= cd -- "${1:-$template}" && pwd -P)
+        else
+            workspace=$(python3 "$template/scripts/project.py" --default-workspace "$template")
+        fi
+        runtime_home=$(python3 "$template/scripts/project.py" --home "$workspace")
+        if [[ "$workspace" != "$template" && ! -f "$runtime_home/kanban-workflow/project-ref" ]]; then
+            printf 'Initialize the Hermes project deployment in %s first.\n' "$workspace" >&2
+            exit 1
+        fi
+        shell_root=$workspace
+        ;;
+esac
+cd -- "$shell_root"
 export HERMES_KANBAN_TEMPLATE_ROOT="$template"
-export HERMES_KANBAN_SHELL_ROOT="$workspace"
+export HERMES_KANBAN_SHELL_ROOT="$shell_root"
+export HERMES_KANBAN_SHELL_WORKSPACE="$workspace"
 unset DIRENV_DIR DIRENV_FILE DIRENV_DIFF DIRENV_WATCHES DIRENV_DUMP_FILE_PATH
 
 startup=$(mktemp -d "${TMPDIR:-/tmp}/hermes-shell.XXXXXXXX")
