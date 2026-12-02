@@ -132,13 +132,15 @@ bash "$HERMES_HOME"/scripts/hermes-kanban-architect.sh
 bash "$HERMES_HOME"/scripts/hermes-kanban-coordinator.sh
 ```
 
-With the workspace gateway running, create schedules for unattended passes using the Hermes cron CLI. This example runs the Coordinator every 15 minutes and the Architect each morning. Choose frequencies and a timezone appropriate for the project.
+Project setup installs two recurring Hermes cron jobs in this installation’s default profile. The Coordinator runs every 15 minutes to check quota, blockers and eligible cards. The Architect runs daily at 09:00 to review project direction and produce its report. The schedules use the default profile’s configured timezone, or the host timezone when none is configured.
+
+After authenticating, run `hermes gateway run` in the project shell and leave it running for unattended processing. To see the next run and job ID for each role, use:
 
 ```sh
-hermes cron create '*/15 * * * *' --script hermes-kanban-coordinator.sh --no-agent --name 'Example Coordinator'
-hermes cron create '0 9 * * *' --script hermes-kanban-architect.sh --no-agent --name 'Example Architect' --timezone Europe/Paris
+hermes -p default cron list
 ```
 
+Project updates add missing default schedules. To suspend a role across updates, use `hermes -p default cron pause JOB_ID`. You can change its cadence with `hermes -p default cron edit JOB_ID --schedule '0 10 * * *'`. The installer preserves existing recurring schedules for the role scripts, including paused and customized jobs. A one-off run does not replace a recurring schedule.
 
 ## Verify template changes
 

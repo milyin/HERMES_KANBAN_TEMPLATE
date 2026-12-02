@@ -1,7 +1,9 @@
 """Regression tests for the coordinator and Architect boundaries."""
 # Copyright (c) 2026
 
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
+from io import StringIO
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -42,6 +44,16 @@ def reviewed_card():
 
 
 class RolesTest(unittest.TestCase):
+    def test_scheduled_plain_architect_prints_local_report_for_cron(self):
+        output = StringIO()
+        report = {"status": "reported", "path": "/test/Architect.md", "report": "# Architecture report\n"}
+        with patch.object(sys, "argv", ["roles.py", "run", "architect"]), \
+                patch.dict(os.environ), patch.object(roles, "hermes_home", return_value=Path("/test/runtime")), \
+                patch.object(roles, "scheduled_run", return_value=report) as run, redirect_stdout(output):
+            self.assertEqual(0, roles.main())
+        run.assert_called_once_with("architect")
+        self.assertEqual("# Architecture report\n", output.getvalue())
+
     def test_role_boundaries(self):
         for role, arguments in [
             ("coordinator", ["create", "work", "--body", "scope", "--key", "scope"]),

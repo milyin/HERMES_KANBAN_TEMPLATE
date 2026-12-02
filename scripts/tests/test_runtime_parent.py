@@ -74,7 +74,9 @@ class RuntimeParentTest(unittest.TestCase):
         marker.parent.mkdir(parents=True)
         marker.write_text(str(workspace) + "\n")
         with patch.object(install, "validate_workspace") as validate, \
+                patch.object(install, "ensure_default_jobs") as cron, \
                 patch.object(install, "check_deployment", return_value="p_example") as verify, redirect_stdout(StringIO()):
             install.install(workspace, MANIFEST, "check", False, False, None)
         validate.assert_called_once_with(workspace, MANIFEST, home=runtime)
         verify.assert_called_once_with(workspace, MANIFEST, None)
+        cron.assert_not_called()

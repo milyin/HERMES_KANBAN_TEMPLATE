@@ -29,6 +29,8 @@ HERMES_KANBAN_PREBINDGEN/
 
 Use a dedicated parent directory for each installation. The parent can be an ordinary directory outside Git. From the installation directory, run `./env.sh`, then use `hermes` there. Type `exit` to leave it.
 
+Project setup schedules the Coordinator every 15 minutes and the Architect daily at 09:00 in the deployment’s timezone. After authentication, run `hermes gateway run` from the project shell to process the schedules. Use `hermes -p default cron list` to see the jobs and their IDs.
+
 Run `./update.sh` from the installation directory to fetch the latest changes on the template’s tracked branch and refresh the installed profiles, skills, and workflow helpers. Both root commands forward to their implementations in `hermes-kanban-workflow/`. Project memory stays in `.hermes-local/`, and role adaptations stay in their own Git history.
 
 The [project deployment guide](doc/PROJECT.md) covers board binding, schedules, upgrades, and optional manifest-based installations. The [workflow specification](doc/WORKFLOW.md) describes card handoffs and release authority. The [installation guide](INSTALLATION.md) covers prerequisites, authentication and the original single-checkout setup.

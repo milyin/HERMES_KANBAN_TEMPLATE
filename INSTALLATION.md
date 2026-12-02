@@ -104,7 +104,7 @@ enabled = true
 
 ## 5. Run a card
 
-If the workspace gateway is stopped, run `hermes gateway run` from the repository root and leave it running. Use the dashboard or a second terminal for the board. Cards in Triage wait for you to decide what to do. [Hermes Kanban guide](https://hermes-agent.nousresearch.com/docs/user-guide/features/kanban)
+After authenticating, start the workspace gateway with `hermes gateway run` from the project shell if it is stopped. Leave it running so Hermes can run the Coordinator every 15 minutes and the Architect daily at 09:00. In another project shell, use `hermes -p default cron list` to inspect the schedules. [Hermes Kanban guide](https://hermes-agent.nousresearch.com/docs/user-guide/features/kanban)
 
 Create a card in the dashboard or with `hermes kanban create` and assign it to `developer`. Give a clear goal and expected deliverable. Include the repository and branch for repository work and the PR URL when updating one. For longer tasks or operator sessions, set an appropriate card runtime limit.
 

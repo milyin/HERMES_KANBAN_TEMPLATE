@@ -1016,6 +1016,8 @@ def main():
                 return 1
             if result["status"] == "published":
                 print(result["report"].rstrip() + "\n\n[Published report](" + result["url"] + ")")
+            elif result["status"] == "reported":
+                print(result["report"].rstrip())
             else:
                 print(result["summary"].rstrip())
         else:

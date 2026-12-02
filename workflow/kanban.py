@@ -48,11 +48,12 @@ def hermes_home():
     return home.expanduser().resolve()
 
 
-def write_file(path, contents):
+def write_file(path, contents, *, mode=0o600):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
         temporary = Path(output.name)
         try:
+            os.fchmod(output.fileno(), mode)
             output.write(contents.encode())
             output.close()
             temporary.replace(path)
@@ -205,7 +206,7 @@ def cmd_install(args):
                     command([*profile_config, f"platform_toolsets.{platform}", '["hermes_kanban_role"]'], env=env)
             runner = home / "scripts" / f"hermes-kanban-{profile}.sh"
             invocation = shlex.join([sys.executable, str(destination / "roles.py"), "run", profile])
-            write_file(runner, f"#!/usr/bin/env bash\nset -euo pipefail\nexec {invocation}\n")
+            write_file(runner, f"#!/usr/bin/env bash\nset -euo pipefail\nexec {invocation}\n", mode=0o700)
     lock_managed_skills(needs_lock, env)
     if not args.refresh:
         command(["hermes", "config", "set", "kanban.auto_decompose", "false"], env=env)

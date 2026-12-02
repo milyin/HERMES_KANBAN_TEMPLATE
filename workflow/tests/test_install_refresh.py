@@ -5,6 +5,8 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import shlex
+import stat
 import sys
 import tempfile
 import unittest
@@ -88,6 +90,7 @@ class InstallRefreshTest(unittest.TestCase):
             context.enter_context(patch.object(install, "check_prerequisites", return_value=environment(workspace)))
             context.enter_context(patch.object(install, "check_hermes_features"))
             context.enter_context(patch.object(install, "configure_workprompts"))
+            context.enter_context(patch.object(install, "ensure_default_jobs"))
             runner = context.enter_context(patch.object(install.subprocess, "run", side_effect=run_workflow))
             context.enter_context(patch.object(kanban.shutil, "which", return_value="/test/bin/tool"))
             command = context.enter_context(patch.object(kanban, "command", side_effect=hermes_command))
@@ -106,6 +109,11 @@ class InstallRefreshTest(unittest.TestCase):
         self.assertEqual((kanban.SOURCE / "kanban.py").read_bytes(), (home / "kanban-workflow" / "kanban.py").read_bytes())
         self.assertEqual((install.TEMPLATE / "scripts" / "project.py").read_bytes(),
                          (home / "kanban-workflow" / "project.py").read_bytes())
+        for role in ("architect", "coordinator"):
+            runner = home / "scripts" / f"hermes-kanban-{role}.sh"
+            self.assertEqual(0o700, stat.S_IMODE(runner.stat().st_mode))
+            self.assertEqual(["exec", sys.executable, str(home / "kanban-workflow" / "roles.py"), "run", role],
+                             shlex.split(runner.read_text().splitlines()[-1]))
 
 
 class ManagedSkillLockTest(unittest.TestCase):

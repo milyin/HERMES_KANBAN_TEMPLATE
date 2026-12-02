@@ -407,13 +407,26 @@ class InstallRootLauncherTest(unittest.TestCase):
             return "plain-project"
 
         with ExitStack() as stack:
-            for name in ("check_prerequisites", "check_hermes_features", "initialize_workflow", "refresh_workflow", "hermes"):
+            for name in ("check_prerequisites", "check_hermes_features", "initialize_workflow", "hermes"):
                 stack.enter_context(patch.object(install, name))
+            refresh = stack.enter_context(patch.object(install, "refresh_workflow"))
             registration = stack.enter_context(patch.object(install, "register_workspace", side_effect=register_workspace))
             manifest_repos = stack.enter_context(patch.object(install, "prepare_repositories"))
-            stack.enter_context(redirect_stdout(StringIO()))
+
+            def ensure_cron(workspace):
+                self.assertEqual(self.workspace, workspace)
+                refresh.assert_called_once()
+                registration.assert_called_once_with(workspace)
+                return {"coordinator": "created", "architect": "created"}
+
+            cron = stack.enter_context(patch.object(install, "ensure_default_jobs", side_effect=ensure_cron))
+            output = stack.enter_context(redirect_stdout(StringIO()))
             install.install(self.workspace, None, "init", True, False, None)
         registration.assert_called_once_with(self.workspace)
+        cron.assert_called_once_with(self.workspace)
+        self.assertIn("Created the Coordinator cron job.", output.getvalue())
+        self.assertIn("Created the Architect cron job.", output.getvalue())
+        self.assertIn("start it to run the scheduled jobs", output.getvalue())
         manifest_repos.assert_not_called()
         for path in (".gitignore", project.MANIFEST_FILE):
             self.assertFalse((self.workspace / path).exists())
@@ -434,9 +447,16 @@ class InstallRootLauncherTest(unittest.TestCase):
                 stack.enter_context(patch.object(install, name))
             register = stack.enter_context(patch.object(install, "register_workspace"))
             protect = stack.enter_context(patch.object(install, "protect_if_deployed"))
-            stack.enter_context(redirect_stdout(StringIO()))
+            cron = stack.enter_context(patch.object(install, "ensure_default_jobs", return_value={
+                "coordinator": "reused", "architect": "created",
+            }))
+            output = stack.enter_context(redirect_stdout(StringIO()))
             install.install(self.workspace, None, "update", True, False, None)
         register.assert_not_called()
+        cron.assert_called_once_with(self.workspace)
+        self.assertIn("Reused the Coordinator cron job.", output.getvalue())
+        self.assertIn("Created the Architect cron job.", output.getvalue())
+        self.assertIn("start it to run the scheduled jobs", output.getvalue())
         protect.assert_called_once_with(self.template, self.workspace, self.home)
         self.assertEqual(before, binding.read_bytes())
         prompts = workprompts.registered_repository(self.home)
@@ -500,6 +520,15 @@ class InstallRootLauncherTest(unittest.TestCase):
                     install.configure_workprompts(self.workspace, self.home, clone, interactive=False)
                 self.assertEqual("", git(clone, "ls-tree", "--name-only", "HEAD"))
 
+    def test_standalone_install_leaves_cron_unconfigured(self):
+        with ExitStack() as stack:
+            for name in ("check_prerequisites", "check_hermes_features", "initialize_workflow", "refresh_workflow"):
+                stack.enter_context(patch.object(install, name))
+            cron = stack.enter_context(patch.object(install, "ensure_default_jobs"))
+            stack.enter_context(redirect_stdout(StringIO()))
+            install.install(self.template, None, "init", True, True, None)
+        cron.assert_not_called()
+
     def test_project_init_and_update_install_both_launchers(self):
         for mode in ("init", "update"):
             with self.subTest(mode=mode), ExitStack() as stack:
@@ -511,7 +540,11 @@ class InstallRootLauncherTest(unittest.TestCase):
                 output = StringIO()
                 stack.enter_context(redirect_stdout(output))
                 stack.enter_context(patch.dict(os.environ, {"HERMES_DASHBOARD_PORT": "not a port"}))
+                cron = stack.enter_context(patch.object(install, "ensure_default_jobs", return_value={
+                    "coordinator": "reused", "architect": "reused",
+                }))
                 install.install(self.workspace, MANIFEST, mode, True, False, "refs/remotes/origin/main")
+                cron.assert_called_once_with(self.workspace)
                 self.assertEqual("HERMES_DASHBOARD_ACCESS=local\n", (self.home / "dashboard.env").read_text())
                 self.assertTrue(self.launcher.is_file())
                 self.assertTrue(self.update_launcher.is_file())

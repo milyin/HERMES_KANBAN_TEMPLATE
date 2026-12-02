@@ -14,6 +14,7 @@ import tempfile
 import sqlite3
 from urllib.parse import urlsplit
 
+from cron_setup import ensure_default_jobs
 from hermes_dashboard import parse_port, read_dashboard_settings, ssh_defaults
 
 
@@ -326,12 +327,11 @@ def show_next_steps(workspace, settings_file, project, launcher=None):
     print("  codex login status")
     print("\nSign in to Codex if it is logged out.")
     print("  codex login")
-    print("\nIf the workspace gateway is stopped, start it and leave it running.")
-    print("  hermes gateway run")
     if project:
-        print("\nRun the project's coordinator from the project shell.")
-        print('  bash "$HERMES_HOME/scripts/hermes-kanban-coordinator.sh"')
-        print("For scheduling and the Architect runner, see doc/PROJECT.md in the template checkout.")
+        print("\nIf the workspace gateway is stopped, start it to run the scheduled jobs.")
+    else:
+        print("\nIf the workspace gateway is stopped, start it and leave it running.")
+    print("  hermes gateway run")
 
 
 def existing_profiles(home):
@@ -429,6 +429,12 @@ def check_deployment(workspace, manifest, requested_workprompts):
     return verify_workspace_registration(workspace)
 
 
+def configure_cron_jobs(workspace):
+    for role, status in ensure_default_jobs(workspace).items():
+        print(f"{status.capitalize()} the {role.capitalize()} cron job.")
+    print("View the schedules and next run times in the project shell with `hermes -p default cron list`.")
+
+
 def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, workprompts=None):
     external = not legacy and mode == "init" and workspace != TEMPLATE
     home = deployment_home(workspace, external=external)
@@ -465,9 +471,14 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, 
             launcher = install_root_launcher(workspace, home)
             install_root_launcher(workspace, home, script="update.sh")
             protect_if_deployed(TEMPLATE, workspace, home)
+            if not legacy:
+                configure_cron_jobs(workspace)
         print(f"Updated managed workflow files in {home}")
         print("\nOpen the project shell.")
         print(f"  {shell_entry_command(workspace, launcher)}")
+        if not legacy:
+            print("\nIf the workspace gateway is stopped, start it to run the scheduled jobs.")
+            print("  hermes gateway run")
         return
     with installation_lock(workspace, external=external) as home:
         if not legacy:
@@ -528,6 +539,8 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, 
         launcher = install_root_launcher(workspace, home)
         install_root_launcher(workspace, home, script="update.sh")
         protect_if_deployed(TEMPLATE, workspace, home)
+        if not legacy:
+            configure_cron_jobs(workspace)
     show_next_steps(workspace, settings_file, not legacy, launcher)
 
 
