@@ -33,7 +33,7 @@ Choose **local** if the browser runs on the Hermes host, or **ssh** if the brows
 
 The installer creates four profiles using the `openai-codex` provider. The Developer runs Codex on assigned cards. The Reviewer checks the results. Project deployments also supply governing documents and a board binding for the Architect and Coordinator.
 
-Choose a default Codex model for developer jobs. To override it for one job, put a line such as `model: gpt-6.2-astra` in the card description.
+First choose the Hermes model that manages cards for the Developer profile. The next prompt selects the default model for the Codex agent that the Developer profile launches to carry out each coding job. To override it for one job, put a line such as `model: gpt-6.2-astra` in the card description.
 
 For a standalone installation, you can configure the Default board by entering a GitHub `owner/repo` or an HTTPS or SSH Git clone URL. The installer clones it under `.hermes-local/repos/`, uses the clone for the board’s worktree cards, and names the board after the repository. For example, `milyin/prebindgen` produces a board displayed as **prebindgen** with the internal ID `default`. Set up Git credentials on the Hermes host before cloning a private repository.
 

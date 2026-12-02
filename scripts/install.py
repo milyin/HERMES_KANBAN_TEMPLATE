@@ -315,18 +315,26 @@ def existing_profiles(home):
 
 
 def model_settings(home, env, non_interactive):
-    models = {}
     installed = existing_profiles(home)
+    model_file = home / "kanban-workflow" / "default-codex-model"
+    codex_default = "gpt-6.2-sol"
+    saved_codex = model_file.is_file()
+    codex = (model_file.read_text().strip() if saved_codex else "") or codex_default
+    prompt_codex = not non_interactive and not saved_codex
+    if not non_interactive and (ROLES.keys() - installed or prompt_codex):
+        print(
+            "A Hermes profile is a named configuration for an agent role with its own model, skills, and memory.\n"
+            "The developer profile sends implementation jobs to a separate Codex agent that uses its own model."
+        )
+
+    models = {}
     for role, default in ROLES.items():
         if role in installed:
             models[role] = profile_model(home, role, env) or default
         else:
-            models[role] = default if non_interactive else ask(f"Hermes model for {role}", default)
-    model_file = home / "kanban-workflow" / "default-codex-model"
-    codex_default = "gpt-6.2-sol"
-    if model_file.is_file():
-        return models, model_file.read_text().strip() or codex_default
-    codex = codex_default if non_interactive else ask("Default Codex model for developer jobs", codex_default, codex_model_id)
+            models[role] = default if non_interactive else ask(f"Hermes model for the {role} profile", default)
+        if role == "developer" and prompt_codex:
+            codex = ask("Codex agent model for jobs from the developer profile", codex_default, codex_model_id)
     return models, codex
 
 

@@ -210,6 +210,61 @@ class InstallerWizardTest(unittest.TestCase):
                 )
 
 
+class ModelSettingsTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name)
+
+    def test_prompts_for_codex_immediately_after_the_developer_profile(self):
+        output = StringIO()
+        with patch("builtins.input", side_effect=("developer-model", "codex-model", "reviewer-model", "", "")) as prompt:
+            with redirect_stdout(output):
+                models, codex = install.model_settings(self.home, {}, False)
+        self.assertIn("A Hermes profile is a named configuration for an agent role", output.getvalue())
+        self.assertIn("The developer profile sends implementation jobs to a separate Codex agent", output.getvalue())
+        self.assertEqual([
+            "Hermes model for the developer profile [gpt-6.1-terra]: ",
+            "Codex agent model for jobs from the developer profile [gpt-6.2-sol]: ",
+            "Hermes model for the reviewer profile [gpt-6.2-sol]: ",
+            "Hermes model for the coordinator profile [gpt-6.2-sol]: ",
+            "Hermes model for the architect profile [gpt-6.2-sol]: ",
+        ], [call.args[0] for call in prompt.call_args_list])
+        self.assertEqual({
+            "developer": "developer-model", "reviewer": "reviewer-model",
+            "coordinator": "gpt-6.2-sol", "architect": "gpt-6.2-sol",
+        }, models)
+        self.assertEqual("codex-model", codex)
+
+    def test_preserves_saved_profiles_and_codex_model(self):
+        for role in ("developer", "reviewer", "coordinator"):
+            config = self.home / "profiles" / role / "config.yaml"
+            config.parent.mkdir(parents=True)
+            config.touch()
+        model_file = self.home / "kanban-workflow" / "default-codex-model"
+        model_file.parent.mkdir()
+        model_file.write_text("saved-codex\n")
+        saved = {"developer": "saved-developer", "reviewer": None, "coordinator": "saved-coordinator"}
+        with patch.object(install, "profile_model", side_effect=lambda home, role, env: saved[role]):
+            with patch("builtins.input", return_value="architect-model") as prompt, redirect_stdout(StringIO()):
+                models, codex = install.model_settings(self.home, {}, False)
+        prompt.assert_called_once_with("Hermes model for the architect profile [gpt-6.2-sol]: ")
+        self.assertEqual({
+            "developer": "saved-developer", "reviewer": "gpt-6.2-sol",
+            "coordinator": "saved-coordinator", "architect": "architect-model",
+        }, models)
+        self.assertEqual("saved-codex", codex)
+
+    def test_non_interactive_uses_model_defaults_without_prompting(self):
+        output = StringIO()
+        with patch("builtins.input") as prompt, redirect_stdout(output):
+            models, codex = install.model_settings(self.home, {}, True)
+        prompt.assert_not_called()
+        self.assertEqual("", output.getvalue())
+        self.assertEqual(install.ROLES, models)
+        self.assertEqual("gpt-6.2-sol", codex)
+
+
 class ProjectTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
