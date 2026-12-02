@@ -91,12 +91,13 @@ Run `./env.sh` in the installation parent. The shell opens there with the board 
 
 ## Update managed files
 
-Update the template checkout, then run:
+From the installation root, run:
 
 ```sh
-./install.sh update ../my-workspace
-./install.sh check ../my-workspace
+./update.sh
 ```
+
+The root launcher calls the template’s `update.sh`, which fast-forwards its current branch from the configured upstream and applies the managed files to the bound workspace. To apply an already selected template revision directly, run `./install.sh update ../my-workspace` from the template checkout.
 
 `update` refreshes the installed workflow and distribution-owned role files. It preserves profile memory, local settings, credentials, the project registry, checkouts, and card history. Use `init` to create missing profiles or register added folders.
 

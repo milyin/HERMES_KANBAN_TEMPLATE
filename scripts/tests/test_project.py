@@ -270,11 +270,15 @@ class InstallRootLauncherTest(unittest.TestCase):
         self.workspace = self.root / "Project Workspace"
         self.home = self.root / project.HOME_NAME
         self.launcher = self.root / "env.sh"
+        self.update_launcher = self.root / "update.sh"
         self.template.mkdir(parents=True)
         self.workspace.mkdir()
         template_env = self.template / "env.sh"
         template_env.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n")
         template_env.chmod(0o755)
+        template_update = self.template / "update.sh"
+        template_update.write_text("#!/usr/bin/env bash\nprintf '%s\\n' 'template update' \"$@\"\n")
+        template_update.chmod(0o755)
         template_patch = patch.object(install, "TEMPLATE", self.template)
         template_patch.start()
         self.addCleanup(template_patch.stop)
@@ -286,6 +290,28 @@ class InstallRootLauncherTest(unittest.TestCase):
         self.assertEqual(before.st_ino, self.launcher.stat().st_ino)
         result = subprocess.run([str(self.launcher)], cwd=self.workspace, capture_output=True, text=True, check=True)
         self.assertEqual(["--deployment-root", str(self.root)], result.stdout.splitlines())
+
+    def test_update_launcher_dispatches_to_template_and_forwards_arguments(self):
+        self.assertEqual(self.update_launcher, install.install_root_launcher(self.workspace, self.home, script="update.sh"))
+        before = self.update_launcher.stat()
+        self.assertEqual(self.update_launcher, install.install_root_launcher(self.workspace, self.home, script="update.sh"))
+        self.assertEqual(before.st_ino, self.update_launcher.stat().st_ino)
+        result = subprocess.run(
+            [str(self.update_launcher), "--ref", "project-aware-kanban"],
+            cwd=self.workspace, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual([
+            "template update", "--deployment-root", str(self.root), "--ref", "project-aware-kanban",
+        ], result.stdout.splitlines())
+
+    def test_update_collision_keeps_existing_file_and_preserves_env_launcher(self):
+        self.update_launcher.write_text("local update command\n")
+        stderr = StringIO()
+        with redirect_stderr(stderr):
+            self.assertIsNone(install.install_root_launcher(self.workspace, self.home, script="update.sh"))
+        self.assertIn("template update command", stderr.getvalue())
+        self.assertEqual("local update command\n", self.update_launcher.read_text())
+        self.assertEqual(self.launcher, install.install_root_launcher(self.workspace, self.home))
 
     def test_launcher_dispatches_to_a_template_in_a_separate_directory(self):
         external_template = self.root.parent / "Separate Template"
@@ -311,10 +337,11 @@ class InstallRootLauncherTest(unittest.TestCase):
         self.assertTrue(self.launcher.is_symlink())
         self.assertEqual("other content\n", other.read_text())
 
-    def test_project_init_and_update_install_the_launcher(self):
+    def test_project_init_and_update_install_both_launchers(self):
         for mode in ("init", "update"):
             with self.subTest(mode=mode), ExitStack() as stack:
                 self.launcher.unlink(missing_ok=True)
+                self.update_launcher.unlink(missing_ok=True)
                 for name in ("check_prerequisites", "check_hermes_features", "validate_workspace", "initialize_workflow",
                              "prepare_repositories", "refresh_workflow", "check_managed_runtime", "hermes", "register"):
                     stack.enter_context(patch.object(install, name))
@@ -324,6 +351,7 @@ class InstallRootLauncherTest(unittest.TestCase):
                 install.install(self.workspace, MANIFEST, mode, True, False, "refs/remotes/origin/main")
                 self.assertEqual("HERMES_DASHBOARD_ACCESS=local\n", (self.home / "dashboard.env").read_text())
                 self.assertTrue(self.launcher.is_file())
+                self.assertTrue(self.update_launcher.is_file())
                 self.assertIn(f"cd '{self.root}' && ./env.sh", output.getvalue())
 
 

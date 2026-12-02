@@ -15,6 +15,7 @@ Choose the installation directory, then select an existing workspace checkout, c
 ```text
 HERMES_KANBAN_MYPROJECT/
 ├── env.sh                    opens this installation’s Hermes shell
+├── update.sh                 updates this installation’s workflow
 ├── HERMES_KANBAN_TEMPLATE/    installer, role profiles and skills
 ├── MYPROJECT_WORKSPACE/       project rules, manifest and component checkouts
 └── .hermes-local/             local Hermes runtime, credentials, board and sessions
@@ -22,7 +23,7 @@ HERMES_KANBAN_MYPROJECT/
 
 Use a dedicated parent directory for each installation. The parent can be an ordinary directory outside Git. Cleaning or replacing either checkout leaves the sibling runtime in place. From the installation directory, run `./env.sh`, then use `hermes` there. Type `exit` to leave it.
 
-For an explicit setup command, use `./install.sh init ../my-workspace`. To install a newer template revision, select that revision in this checkout and run `./install.sh update ../my-workspace`. The update refreshes managed role definitions and helpers separately from project memory.
+Run `./update.sh` from the installation directory to fetch the latest changes on the template’s tracked branch and refresh the installed profiles, skills, and workflow helpers. Both root commands forward to their implementations in `HERMES_KANBAN_TEMPLATE/`. Project memory stays in `.hermes-local/`.
 
 The [project deployment guide](doc/PROJECT.md) covers the manifest, board binding, schedules, and upgrades. The [workflow specification](doc/WORKFLOW.md) describes card handoffs and release authority. The [installation guide](INSTALLATION.md) covers prerequisites, authentication and the original single-checkout setup.
 
