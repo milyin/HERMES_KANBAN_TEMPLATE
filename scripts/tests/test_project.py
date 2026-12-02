@@ -67,10 +67,12 @@ class InstallerWizardTest(unittest.TestCase):
         git(self.workspace, "update-ref", self.ref, "HEAD")
         git(self.workspace, "checkout", "main")
 
-    def run_installer(self, argv, answers=(), *, tty=True, clone=None):
+    def run_installer(self, argv, answers=(), *, tty=True, clone=None, managed=False):
         output = StringIO()
         with ExitStack() as stack:
             stack.enter_context(patch.object(install, "TEMPLATE", self.template))
+            parent = str(self.template.parent) if managed else ""
+            stack.enter_context(patch.dict(os.environ, {"HERMES_INSTALL_PARENT": parent}))
             stack.enter_context(patch.object(sys.stdin, "isatty", return_value=tty))
             prompt = stack.enter_context(patch("builtins.input", side_effect=answers))
             install_call = stack.enter_context(patch.object(install, "install"))
@@ -83,19 +85,34 @@ class InstallerWizardTest(unittest.TestCase):
 
     def test_discovers_manifest_on_feature_origin_ref_and_confirms_defaults(self):
         self.assertFalse((self.workspace / project.MANIFEST_FILE).exists())
-        prompt, install_call, output = self.run_installer([], ("", "refs/heads/main", ""))
+        project_refs = install.project_refs
+
+        def discover(workspace):
+            self.assertTrue(sys.stdout.getvalue().startswith("Hermes Kanban setup\n"))
+            return project_refs(workspace)
+
+        with patch.object(install, "project_refs", side_effect=discover):
+            prompt, install_call, output = self.run_installer([], ("", "refs/heads/main", ""))
         self.assertIn(str(self.workspace), prompt.call_args_list[0].args[0])
         self.assertIn("(yes/no) [yes]", prompt.call_args_list[0].args[0])
         self.assertIn(self.ref, prompt.call_args_list[1].args[0])
         self.assertEqual(3, prompt.call_count)
-        self.assertIn("project's goals and operating rules", output)
-        self.assertIn("hermes-project.json lists the component repositories", output)
-        self.assertIn(".hermes-local runtime occupy separate directories", output)
+        self.assertIn("The workspace directory holds project goals, rules", output)
+        self.assertIn(f"{self.template.parent} is the local Hermes instance root", output)
+        self.assertIn(".hermes-local/ directory stores the runtime and state", output)
+        self.assertIn(f"{self.template.name}/ holds the workflow, profiles, and skills shared across projects", output)
         self.assertIn("example/workspace", output)
         self.assertIn("a fetched origin branch of this workspace repository", output)
         self.assertIn("committed manifest and project guidance govern", output)
         self.assertIn("pushed to this branch, and fetched here", output)
         self.assertIn("component repository branches separately", output)
+        install_call.assert_called_once_with(self.workspace, MANIFEST, "init", False, False, self.ref)
+
+    def test_bootstrap_handoff_skips_intro_and_still_offers_detected_path(self):
+        prompt, install_call, output = self.run_installer([], ("", ""), managed=True)
+        self.assertNotIn("Hermes Kanban setup", output)
+        self.assertNotIn("stores the runtime and state", output)
+        self.assertIn(f"{self.workspace} (yes/no) [yes]", prompt.call_args_list[0].args[0])
         install_call.assert_called_once_with(self.workspace, MANIFEST, "init", False, False, self.ref)
 
     def test_existing_deployment_keeps_its_pinned_ref(self):

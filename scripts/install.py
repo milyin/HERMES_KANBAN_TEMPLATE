@@ -528,6 +528,15 @@ def select_project():
     install_parent = os.environ.get("HERMES_INSTALL_PARENT")
     if install_parent and Path(install_parent).resolve(strict=True) != parent:
         raise ValueError(f"HERMES_INSTALL_PARENT must match the template's parent directory {parent}")
+    if not install_parent:
+        print(
+            "Hermes Kanban setup\n"
+            f"For a new project alongside this template, {parent} is the local Hermes instance root.\n"
+            "Its .hermes-local/ directory stores the runtime and state.\n"
+            f"  {TEMPLATE.name}/ holds the workflow, profiles, and skills shared across projects.\n"
+            "  The workspace directory holds project goals, rules, and component repository checkouts.\n",
+            flush=True,
+        )
     runtime = parent / HOME_NAME
     binding = bound_workspace(runtime) if runtime.is_dir() and not runtime.is_symlink() else None
     template_project = (binding == TEMPLATE or (TEMPLATE / MANIFEST_FILE).exists()
@@ -540,11 +549,6 @@ def select_project():
         local_pin = path / HOME_NAME / PROJECT_REF_FILE
         if path == binding or refs or (path / MANIFEST_FILE).exists() or local_pin.is_file():
             candidates[path] = refs
-    print(
-        "The project workspace is a Git checkout for your project's goals and operating rules.\n"
-        f"Its {MANIFEST_FILE} lists the component repositories. For a new project deployment,\n"
-        "the workspace, the shared workflow template, and the .hermes-local runtime occupy separate directories."
-    )
 
     def yes_or_no(value):
         value = value.lower()

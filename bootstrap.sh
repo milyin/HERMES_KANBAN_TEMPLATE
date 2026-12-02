@@ -117,10 +117,15 @@ main() {
     if ! { exec 3</dev/tty; } 2>/dev/null; then
         fail "Run setup from an interactive terminal."
     fi
+    printf '%s\n' \
+        'Hermes Kanban setup' \
+        'The directory you choose will be the root of this local Hermes instance.' \
+        '  The .hermes-local/ directory stores the runtime and state.' \
+        '  HERMES_KANBAN_TEMPLATE/ holds the workflow, profiles, and skills shared across projects.' \
+        '  The workspace directory holds project goals, rules, and component repository checkouts.' >&2
     while [[ -z $parent ]]; do
         printf 'Choose a dedicated installation directory, for example ~/HERMES_DEV/HERMES_KANBAN_PREBINDGEN.\n' >&2
         printf 'Enter an absolute path or a path relative to %s.\n' "$(pwd -P)" >&2
-        printf 'The local Hermes runtime will be stored in .hermes-local inside that directory.\n' >&2
         printf 'Installation directory > ' >&2
         IFS= read -r input <&3 || fail "Installation cancelled."
         [[ -n $input ]] || continue
@@ -133,6 +138,7 @@ main() {
     done
     mkdir -p -- "$parent"
     parent=$(resolve_parent "$parent") || exit "$?"
+    printf 'Using %s as the local Hermes instance root.\n' "$parent" >&2
     template=$parent/HERMES_KANBAN_TEMPLATE
     trap cleanup EXIT
     if [[ -e $template || -L $template ]]; then
