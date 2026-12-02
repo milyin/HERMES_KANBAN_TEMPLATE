@@ -897,7 +897,7 @@ def role_workprompt(args):
         raise WorkflowError("Supply the replacement text and the full revision returned by read")
     repository = workprompt_repository()
     if repository is None:
-        raise WorkflowError("No project workprompts repository is registered")
+        raise WorkflowError("No project workflow prompts repository is registered")
     from workprompts import edit_prompt
 
     commit = edit_prompt(repository, args.role, content, expected_commit=revision)

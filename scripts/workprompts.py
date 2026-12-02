@@ -48,7 +48,7 @@ def _git(path, *args, data=None, index=None, check=True):
     result = subprocess.run(_git_args(path, *args), env=_git_env(index), capture_output=True, **stdin)
     if check and result.returncode:
         # Arguments and Git diagnostics can contain user-controlled config values.
-        raise ValueError(f"Git {args[0]} failed in the workprompts repository {path}")
+        raise ValueError(f"Git {args[0]} failed in the project workflow prompts repository {path}")
     return result
 
 
@@ -60,7 +60,7 @@ def _checkout(path):
     path = Path(path).expanduser().resolve()
     root = _git(path, "rev-parse", "--show-toplevel", check=False)
     if root.returncode or Path(os.fsdecode(root.stdout).rstrip("\n")).resolve() != path:
-        raise ValueError(f"Choose a separate Git checkout for workprompts: {path}")
+        raise ValueError(f"Choose a separate Git checkout for project workflow prompts: {path}")
     return path
 
 
@@ -71,7 +71,7 @@ def _head(path):
 def prompt_commit(path):
     revision = _head(_checkout(path))
     if revision is None:
-        raise ValueError("The workprompts repository has no committed prompts yet")
+        raise ValueError("The project workflow prompts repository has no committed prompts yet")
     return revision
 
 
@@ -83,7 +83,7 @@ def _entry(path, revision, name):
         return None
     mode, kind, oid = tree.split(b"\t", 1)[0].decode("ascii").split()
     if kind != "blob" or mode not in {"100644", "100755"}:
-        raise ValueError(f"{name} must be a regular Markdown file in the workprompts repository")
+        raise ValueError(f"{name} must be a regular Markdown file in the project workflow prompts repository")
     return mode, oid
 
 
@@ -94,7 +94,7 @@ def read_prompt(path, profile, *, revision=None):
     if revision is None or not COMMIT.fullmatch(revision):
         raise ValueError("Provide the complete Git commit ID for the work prompt")
     if _git_text(path, "rev-parse", "--verify", f"{revision}^{{commit}}", check=False) != revision:
-        raise ValueError("The specified workprompts revision is unavailable")
+        raise ValueError("The specified project workflow prompts revision is unavailable")
     entry = _entry(path, revision, name)
     if entry is None:
         raise ValueError(f"No committed work prompt for {profile} at {revision}")
@@ -139,7 +139,7 @@ def _check_targets(path, head, names):
         target = path / name
         entry = _entry(path, head, name)
         if entry is None and (target.exists() or target.is_symlink()):
-            raise ValueError(f"Commit or move the existing {name} before initializing workprompts")
+            raise ValueError(f"Commit or move the existing {name} before initializing project workflow prompts")
         # A Git index flag such as assume-unchanged can hide local edits from status.
         dirty = entry is not None and (
             target.is_symlink() or not target.is_file()
@@ -174,14 +174,14 @@ def _commit_prompts(path, head, changes, message):
             update.stdin.write(f"start\nupdate HEAD {revision} {old_ref}\nprepare\n")
             update.stdin.flush()
             if update.stdout.readline().strip() != "start: ok" or update.stdout.readline().strip() != "prepare: ok":
-                raise ValueError("The workprompts repository changed while preparing the commit. Read it again and retry")
+                raise ValueError("The project workflow prompts repository changed while preparing the commit. Read it again and retry")
             # Git checks the worktree and index before replacing the affected paths.
             _git(path, "read-tree", "--no-sparse-checkout", "-m", "-u", old_tree, revision)
             applied = True
             update.stdin.write("commit\n")
             update.stdin.flush()
             if update.stdout.readline().strip() != "commit: ok":
-                raise ValueError("Git could not finish the workprompts commit")
+                raise ValueError("Git could not finish the project workflow prompts commit")
     except (OSError, ValueError):
         current = _head(path)
         if current == revision:
@@ -205,7 +205,7 @@ def initialize(path, *, templates=None):
         missing = {name: content for name, content in defaults.items() if _entry(path, head, name) is None}
         if missing:
             _check_targets(path, head, missing)
-            _commit_prompts(path, head, missing, "Initialize workprompts")
+            _commit_prompts(path, head, missing, "Initialize project workflow prompts")
     return path
 
 
@@ -216,12 +216,12 @@ def edit_prompt(path, profile, content, *, expected_commit=None):
     with _edit_lock(path):
         head = _head(path)
         if head is None:
-            raise ValueError("Initialize the workprompts repository before editing")
+            raise ValueError("Initialize the project workflow prompts repository before editing")
         entry = _entry(path, head, name)
         if entry and _git(path, "cat-file", "blob", entry[1]).stdout == desired:
             return head
         if expected_commit is not None and head != expected_commit:
-            raise ValueError("The workprompts commit changed. Read the current prompt and retry the edit")
+            raise ValueError("The project workflow prompts commit changed. Read the current prompt and retry the edit")
         _check_targets(path, head, (name,))
         return _commit_prompts(path, head, {name: desired}, f"Update {profile} work prompt")
 
@@ -232,11 +232,11 @@ def recorded_repository(runtime):
     if not marker.exists() and not marker.is_symlink():
         return None
     if marker.is_symlink() or not marker.is_file() or marker.parent.resolve() != marker.parent:
-        raise ValueError(f"The workprompts binding must be a regular file inside {runtime}")
+        raise ValueError(f"The project workflow prompts binding must be a regular file inside {runtime}")
     value = marker.read_text(encoding="utf-8").removesuffix("\n")
     repository = Path(value)
     if not repository.is_absolute() or "\n" in value or repository.resolve() != repository:
-        raise ValueError(f"Invalid workprompts binding in {marker}")
+        raise ValueError(f"Invalid project workflow prompts binding in {marker}")
     return repository
 
 
@@ -249,18 +249,18 @@ def register(runtime, path, *, replace=False):
     runtime = Path(runtime).expanduser().resolve()
     path = _checkout(path)
     if path.is_relative_to(runtime) or runtime.is_relative_to(path) or "\n" in str(path):
-        raise ValueError("Use a separate workprompts directory outside the Hermes runtime")
+        raise ValueError("Use a separate project workflow prompts directory outside the Hermes runtime")
     marker = runtime / WORKPROMPTS_ROOT_FILE
     marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if marker.parent.resolve() != marker.parent:
-        raise ValueError(f"The workprompts binding must be stored inside {runtime}")
+        raise ValueError(f"The project workflow prompts binding must be stored inside {runtime}")
     with marker.with_name("workprompts-root.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         previous = recorded_repository(runtime)
         if previous == path:
             return path
         if previous is not None and not replace:
-            raise ValueError(f"The Hermes runtime already uses workprompts from {previous}")
+            raise ValueError(f"The Hermes runtime already uses project workflow prompts from {previous}")
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=marker.parent, delete=False) as out:
             staged = Path(out.name)
             try:

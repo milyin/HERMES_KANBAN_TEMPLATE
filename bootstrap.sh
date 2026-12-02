@@ -3,7 +3,9 @@
 
 set -euo pipefail
 
-repository=https://github.com/milyin/HERMES_KANBAN_TEMPLATE.git
+repository=https://github.com/milyin/hermes-kanban-workflow.git
+checkout_name=hermes-kanban-workflow
+previous_checkout_name=HERMES_KANBAN_TEMPLATE
 # Set this to main when the bootstrap is released on that branch.
 default_ref=project-aware-kanban
 staging=
@@ -36,6 +38,25 @@ clone_template() {
     reserved=
 }
 
+owned_workflow_origin() {
+    local origin=$1
+    case $(printf '%s' "${origin%/}" | LC_ALL=C tr '[:upper:]' '[:lower:]' | sed 's/\.git$//') in
+        https://github.com/milyin/hermes-kanban-workflow|git@github.com:milyin/hermes-kanban-workflow|\
+        ssh://git@github.com/milyin/hermes-kanban-workflow|https://github.com/milyin/hermes_kanban_template|\
+        git@github.com:milyin/hermes_kanban_template|ssh://git@github.com/milyin/hermes_kanban_template) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+existing_workflow_checkout() {
+    local template=$1 root origin
+    [[ -d $template && ! -L $template ]] || return 1
+    root=$(git -C "$template" rev-parse --show-toplevel 2>/dev/null) || return 1
+    [[ $root == "$template" ]] || return 1
+    origin=$(git -C "$template" config --local --get remote.origin.url) || return 1
+    owned_workflow_origin "$origin"
+}
+
 update_template() {
     local template=$1 ref=$2 root origin branch changes revision
     local GIT_TERMINAL_PROMPT=0
@@ -46,12 +67,7 @@ update_template() {
     [[ $root == "$template" ]] || fail "The existing path is not a checkout root: $template"
     origin=$(git -C "$template" config --local --get remote.origin.url) ||
         fail "The existing template has no origin: $template"
-    case $(printf '%s' "$origin" | LC_ALL=C tr '[:upper:]' '[:lower:]') in
-        https://github.com/milyin/hermes_kanban_template|https://github.com/milyin/hermes_kanban_template.git|\
-        git@github.com:milyin/hermes_kanban_template|git@github.com:milyin/hermes_kanban_template.git|\
-        ssh://git@github.com/milyin/hermes_kanban_template|ssh://git@github.com/milyin/hermes_kanban_template.git) ;;
-        *) fail "The existing template checkout has a different origin: $template" ;;
-    esac
+    owned_workflow_origin "$origin" || fail "The existing workflow checkout has a different origin: $template"
     branch=$(git -C "$template" symbolic-ref --quiet --short HEAD) ||
         fail "The existing template has a detached HEAD: $template"
     [[ $branch == "$ref" ]] ||
@@ -98,7 +114,7 @@ except (OSError, RuntimeError) as error:
 }
 
 main() {
-    local parent= ref=$default_ref template input status
+    local parent= ref=$default_ref template previous input status
     while (( $# )); do
         case $1 in
             --parent|--ref)
@@ -122,12 +138,12 @@ main() {
         fail "Run setup from an interactive terminal."
     fi
     printf '%s\n' \
-        'Hermes Kanban setup' \
+        'Hermes Kanban Workflow setup' \
         'The directory you choose will be the root of this local Hermes instance.' \
         '  The .hermes-local/ directory stores the runtime and state.' \
-        '  HERMES_KANBAN_TEMPLATE/ holds the workflow, profiles, and skills shared across projects.' \
-        '  workprompts/ is a separate Git checkout for editable project instructions for each role.' \
-        '  Your Git repository supplies the source for native card worktrees.' >&2
+        '  hermes-kanban-workflow/ holds the workflow, profiles, and skills shared across projects.' \
+        '  Project workflow prompts hold editable role instructions. The suggested directory is <project>_prompts.' \
+        '  The project workspace is the Git checkout that supplies card worktrees.' >&2
     while [[ -z $parent ]]; do
         printf 'Choose a dedicated installation directory, for example ~/HERMES_DEV/HERMES_KANBAN_PREBINDGEN.\n' >&2
         printf 'Enter an absolute path or a path relative to %s.\n' "$(pwd -P)" >&2
@@ -144,7 +160,12 @@ main() {
     mkdir -p -- "$parent"
     parent=$(resolve_parent "$parent") || exit "$?"
     printf 'Using %s as the local Hermes instance root.\n' "$parent" >&2
-    template=$parent/HERMES_KANBAN_TEMPLATE
+    template=$parent/$checkout_name
+    previous=$parent/$previous_checkout_name
+    if [[ ! -e $template && ! -L $template ]] && existing_workflow_checkout "$previous"; then
+        template=$previous
+        printf 'Reusing the existing workflow checkout at %s.\n' "$template" >&2
+    fi
     trap cleanup EXIT
     if [[ -e $template || -L $template ]]; then
         update_template "$template" "$ref"

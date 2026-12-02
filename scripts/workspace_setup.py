@@ -41,7 +41,7 @@ def destination_for(parent, remote):
     github_repo(remote)
     destination = parent / without_git_suffix(remote).rsplit("/", 1)[1]
     if destination.name.casefold() == HOME_NAME or destination.exists() or destination.is_symlink():
-        raise ValueError(f"Workspace destination {destination} is taken. Select the existing checkout or choose another repository.")
+        raise ValueError(f"The destination {destination} is taken. Select the existing checkout or choose another repository.")
     require_dedicated_install_parent(deployment_home(destination, external=True))
     return destination
 
@@ -54,22 +54,22 @@ def workprompts_destination(workspace, template, value):
     parent = workspace.parent
     path = Path(os.path.abspath(parent / Path(value).expanduser()))
     if path.parent.resolve() != parent:
-        raise ValueError(f"Choose a workprompts checkout directly under {parent}.")
+        raise ValueError(f"Choose a project workflow prompts checkout directly under {parent}.")
     path = parent / path.name
     reserved = {destination_key(workspace.name), destination_key(HOME_NAME)}
     if template.parent == parent:
         reserved.add(destination_key(template.name))
     if (destination_key(path.name) in reserved or path.is_relative_to(template) or template.is_relative_to(path)):
-        raise ValueError("Choose a separate checkout for workprompts alongside the source and template.")
+        raise ValueError("Choose a project workflow prompts checkout alongside the project workspace and template.")
     if path.is_symlink() or path.exists() and not path.is_dir():
-        raise ValueError(f"The workprompts checkout path {path} is occupied.")
+        raise ValueError(f"The project workflow prompts path {path} is occupied.")
     if path.is_dir() and any(path.iterdir()):
         validate_git_workspace(path)
         common = git_common_directory(path)
         for checkout in (workspace, template):
             checkout_common = git_common_directory(checkout)
             if checkout_common is not None and common is not None and checkout_common.samefile(common):
-                raise ValueError(f"Workprompts must use a separate Git repository from {checkout}.")
+                raise ValueError(f"Project workflow prompts must use a separate Git repository from {checkout}.")
     return path
 
 
@@ -83,24 +83,39 @@ def default_workprompts_destination(workspace, template):
     names = {destination_key(workspace.name)}
     if template != parent and template.is_relative_to(parent):
         names.add(destination_key(template.relative_to(parent).parts[0]))
-    name = "workprompts"
+    basename = f"{workspace.name}_prompts"
+    name = basename
     suffix = 2
-    while name in names:
-        name = f"workprompts-{suffix}"
+    while destination_key(name) in names:
+        name = f"{basename}-{suffix}"
         suffix += 1
     return parent / name
+
+
+def workprompts_request(value, *, github_shorthand=False):
+    value = os.fspath(value)
+    if "://" in value or value.startswith("git@"):
+        return github_clone_url(value)
+    if value.startswith(("./", "../")):
+        return Path(value).absolute()
+    if github_shorthand and value.count("/") == 1 and not value.startswith(("/", "~/")):
+        try:
+            return github_clone_url(value)
+        except ValueError:
+            pass
+    return Path(value).expanduser()
 
 
 def download_destination(parent, value, excluded):
     path = Path(value).expanduser()
     path = Path(os.path.abspath(parent / path))
     if path.parent.resolve() != parent:
-        raise ValueError(f"Choose a workspace checkout directly under {parent}.")
+        raise ValueError(f"Choose a destination directly under {parent}.")
     destination = parent / path.name
     if destination_key(destination.name) in excluded:
         raise ValueError(f"Choose a different destination from {destination}.")
     if destination.is_symlink() or destination.exists() and not destination.is_dir():
-        raise ValueError(f"Workspace destination {destination} is taken.")
+        raise ValueError(f"The destination {destination} is taken.")
     return destination
 
 
@@ -119,22 +134,22 @@ def destination_state(destination, url):
     try:
         validate_download_checkout(destination, url)
     except ValueError as error:
-        raise ValueError(f"Workspace destination {destination} is occupied by a different checkout or files.") from error
+        raise ValueError(f"The destination {destination} is occupied by a different checkout or files.") from error
     return "checkout"
 
 
-def choose_download_destination(parent, url, ask, excluded):
+def choose_download_destination(parent, url, ask, excluded, *, default, label, validate=None):
     # Reserve exclusions by name before inspecting any candidate or its Git
     # metadata. This also covers case-insensitive filesystems.
     exclusions = {destination_key(Path(path).name) for path in excluded}
     exclusions.add(destination_key(HOME_NAME))
-    basename = without_git_suffix(url).rsplit("/", 1)[1]
-
     def available(value):
         destination = download_destination(parent, value, exclusions)
+        if validate is not None:
+            validate(destination)
         return destination, destination_state(destination, url)
 
-    default = parent / basename
+    basename = default.name
     try:
         available(default)
     except ValueError:
@@ -146,7 +161,7 @@ def choose_download_destination(parent, url, ask, excluded):
                 default = suggestion
                 break
             number += 1
-    return ask("Workspace checkout destination", default, available) if ask else available(default)
+    return ask(label, default, available) if ask else available(default)
 
 
 def fast_forwardable(checkout, local, remote):
@@ -215,13 +230,13 @@ def publish_download(checkout, destination, empty):
         try:
             destination.mkdir()
         except FileExistsError as error:
-            raise ValueError(f"Workspace destination {destination} appeared during download.") from error
+            raise ValueError(f"The destination {destination} appeared during download.") from error
         empty = destination.lstat()
     try:
         before = destination.lstat()
         if (not stat.S_ISDIR(before.st_mode) or (before.st_dev, before.st_ino) != (empty.st_dev, empty.st_ino)
                 or any(destination.iterdir())):
-            raise ValueError(f"Workspace destination {destination} changed during download.")
+            raise ValueError(f"The destination {destination} changed during download.")
         checkout.chmod(stat.S_IMODE(empty.st_mode))
         checkout.rename(destination)
     finally:
@@ -238,7 +253,9 @@ def clone_workspace(parent, url, select_ref, *, ask=None, excluded=()):
     repo = github_repo(url)
     parent = Path(parent).resolve(strict=True)
     require_dedicated_install_parent(parent / HOME_NAME)
-    destination, state = choose_download_destination(parent, url, ask, excluded)
+    default = parent / without_git_suffix(url).rsplit("/", 1)[1]
+    destination, state = choose_download_destination(parent, url, ask, excluded, default=default,
+                                                     label="Project workspace destination")
     deployment_home(destination, external=True)
     if state == "checkout":
         print(f"Fetching origin branches in the existing checkout at {destination}. Local work is preserved.")
@@ -262,6 +279,36 @@ def clone_workspace(parent, url, select_ref, *, ask=None, excluded=()):
         subprocess.run(["git", "clone", "--no-checkout", "--", url, str(checkout)], check=True)
         checkout_download_branch(checkout, destination, select_ref, fresh=True)
         deployment_home(destination, external=True)
+        publish_download(checkout, destination, empty)
+    return destination
+
+
+def clone_workprompts(workspace, template, url, select_ref, *, ask=None, current=None):
+    parent = workspace.parent
+    default = default_workprompts_destination(workspace, template)
+    if current is not None and current.parent == parent:
+        try:
+            workprompts_destination(workspace, template, current)
+            validate_download_checkout(current, url)
+        except ValueError:
+            pass
+        else:
+            default = current
+
+    def validate(path):
+        workprompts_destination(workspace, template, path)
+
+    destination, state = choose_download_destination(parent, url, ask, (workspace,), default=default,
+                                                     label="Project workflow prompts destination", validate=validate)
+    if state == "checkout":
+        return destination
+    empty = destination.lstat() if state == "empty" else None
+    print(f"Cloning project workflow prompts into {destination}.")
+    with tempfile.TemporaryDirectory(dir=parent, prefix=".workprompts-") as temporary:
+        checkout = Path(temporary) / "repository"
+        subprocess.run(["git", "clone", "--no-checkout", "--", url, str(checkout)], check=True)
+        validate_download_checkout(checkout, url)
+        checkout_download_branch(checkout, destination, select_ref, fresh=True)
         publish_download(checkout, destination, empty)
     return destination
 

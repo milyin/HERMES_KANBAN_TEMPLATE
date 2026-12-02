@@ -8,15 +8,15 @@ Use the conventional `AGENTS.md` for repository guidance if you have it. The ins
 
 ## Adapt the roles for this project
 
-Select a sibling Git checkout for workprompts during setup. You can also pass its path explicitly.
+For the project workflow prompts, the installer proposes `<project workspace directory name>_prompts` under the installation root. Accept the suggested name, enter a different directory name, or enter the path of an existing local Git checkout. To use an existing GitHub repository, enter `owner/repo` or its HTTPS or SSH clone URL and choose the local directory and branch for a fresh clone. For an unattended installation, you can pass the local path explicitly.
 
 ```sh
-./install.sh init ../my-project --workprompts ../workprompts
+./install.sh init ../prebindgen --workprompts ../prebindgen_prompts
 ```
 
 Setup creates a commit containing `developer.md`, `reviewer.md`, `coordinator.md`, and `architect.md`. For example, put the project's review criteria in `reviewer.md` and the Architect's project priorities in `architect.md`. Keep repository build instructions that apply to everyone in the source checkout's usual `AGENTS.md`.
 
-Hermes reads each role's committed prompt. For example, ask the Reviewer to remember a project-specific regression check. The Reviewer uses the `hermes_workprompt` tool to read its current instructions and commit the edit. You can also edit a file and commit it yourself. A saved but uncommitted edit stays out of role instructions. Inspect the history with `git -C ../workprompts log -p -- reviewer.md`. A Git remote is optional. Configure and push one yourself if you want to share that history. Template updates preserve the workprompts repository.
+Hermes reads each role's committed prompt. For example, ask the Reviewer to remember a project-specific regression check. The Reviewer uses the `hermes_workprompt` tool to read its current instructions and commit the edit. You can also edit a file and commit it yourself. A saved but uncommitted edit stays out of role instructions. Inspect the history with `git -C ../prebindgen_prompts log -p -- reviewer.md`. A Git remote is optional. Configure and push one yourself if you want to share that history. Template updates preserve the project workflow prompts repository.
 
 The base profiles, managed skills and card workflow belong to the template. The deployment makes its tracked source files and their directories read-only during normal use. The operator's updater temporarily opens the directories for a fast-forward. Git metadata remains available to the updater. File modes protect against ordinary writes. The operating-system owner can change them. To promote a project adaptation into the shared workflow, review it in a separate development checkout of the template and distribute it through the usual update.
 

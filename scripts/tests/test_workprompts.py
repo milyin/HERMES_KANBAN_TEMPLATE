@@ -173,7 +173,7 @@ class WorkpromptsTest(unittest.TestCase):
         self.assertEqual(self.path, workprompts.register(runtime, self.path))
         self.assertEqual(data, marker.read_bytes())
         other = workprompts.initialize(self.root / "replacement")
-        with self.assertRaisesRegex(ValueError, "already uses workprompts"):
+        with self.assertRaisesRegex(ValueError, "already uses project workflow prompts"):
             workprompts.register(runtime, other)
         self.assertEqual(other, workprompts.register(runtime, other, replace=True))
         self.assertEqual(other, workprompts.registered_repository(runtime))

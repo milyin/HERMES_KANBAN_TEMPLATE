@@ -61,7 +61,7 @@ case ${1:-} in
         ;;
 esac
 cd -- "$shell_root"
-export HERMES_KANBAN_TEMPLATE_ROOT="$template"
+export HERMES_KANBAN_WORKFLOW_ROOT="$template"
 export HERMES_KANBAN_SHELL_ROOT="$shell_root"
 export HERMES_KANBAN_SHELL_WORKSPACE="$workspace"
 unset DIRENV_DIR DIRENV_FILE DIRENV_DIFF DIRENV_WATCHES DIRENV_DUMP_FILE_PATH
@@ -105,7 +105,7 @@ unset hermes_user_zdotdir
 if [[ -r "${ZDOTDIR-$HOME}/.zshrc" ]]; then
     source "${ZDOTDIR-$HOME}/.zshrc"
 fi
-cd -- "$HERMES_KANBAN_SHELL_ROOT" && source "$HERMES_KANBAN_TEMPLATE_ROOT/.hermes-env.sh" || exit 1
+cd -- "$HERMES_KANBAN_SHELL_ROOT" && source "$HERMES_KANBAN_WORKFLOW_ROOT/.hermes-env.sh" || exit 1
 ZSHRC
     ZDOTDIR="$startup" "$user_shell" -i
 else
@@ -113,7 +113,7 @@ else
 if [[ -r "$HOME/.bashrc" ]]; then
     source "$HOME/.bashrc"
 fi
-cd -- "$HERMES_KANBAN_SHELL_ROOT" && source "$HERMES_KANBAN_TEMPLATE_ROOT/.hermes-env.sh" || exit 1
+cd -- "$HERMES_KANBAN_SHELL_ROOT" && source "$HERMES_KANBAN_WORKFLOW_ROOT/.hermes-env.sh" || exit 1
 BASHRC
     bash --rcfile "$startup/bashrc" -i
 fi

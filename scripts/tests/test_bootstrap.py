@@ -13,9 +13,11 @@ import unittest
 
 
 BOOTSTRAP = Path(__file__).resolve().parents[2] / "bootstrap.sh"
-ORIGIN = "https://github.com/milyin/HERMES_KANBAN_TEMPLATE.git"
+ORIGIN = "https://github.com/milyin/hermes-kanban-workflow.git"
+OLD_ORIGIN = "git@github.com:milyin/HERMES_KANBAN_TEMPLATE.git"
 CURRENT = "project-aware-kanban"
-TEMPLATE = "HERMES_KANBAN_TEMPLATE"
+TEMPLATE = "hermes-kanban-workflow"
+OLD_TEMPLATE = "HERMES_KANBAN_TEMPLATE"
 
 
 class BootstrapTest(unittest.TestCase):
@@ -109,9 +111,9 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertIn("The directory you choose will be the root of this local Hermes instance.", output)
         self.assertIn(".hermes-local/ directory stores the runtime and state", output)
-        self.assertIn("HERMES_KANBAN_TEMPLATE/ holds the workflow, profiles, and skills shared across projects.", output)
-        self.assertIn("workprompts/ is a separate Git checkout", output)
-        self.assertIn("Your Git repository supplies the source for native card worktrees.", output)
+        self.assertIn("hermes-kanban-workflow/ holds the workflow, profiles, and skills shared across projects.", output)
+        self.assertIn("The suggested directory is <project>_prompts", output)
+        self.assertIn("The project workspace is the Git checkout that supplies card worktrees.", output)
         self.assertIn(f"absolute path or a path relative to {self.area}", output)
         self.assertIn(f"Using {parent} as the local Hermes instance root.", output)
         self.assertNotIn(f"Using {self.area} as the local Hermes instance root.", output)
@@ -179,6 +181,40 @@ class BootstrapTest(unittest.TestCase):
         self.assertIn("local changes", output)
         self.assertEqual((checkout / "version").read_text(), "local change\n")
         self.assertFalse(self.receipt.exists())
+
+    def test_previous_installation_reuses_old_checkout_and_fetches_new_repository(self):
+        parent = self.area / "previous installation"
+        previous = parent / OLD_TEMPLATE
+        parent.mkdir()
+        self.git(parent, "clone", "--branch", CURRENT, "--", ORIGIN, str(previous))
+        self.git(previous, "remote", "set-url", "origin", OLD_ORIGIN)
+        runtime = previous / ".hermes-local"
+        runtime.mkdir()
+        (runtime / "memory").write_bytes(b"existing state")
+        (self.remote / "version").write_text("renamed release\n")
+        self.commit("Rename workflow repository")
+
+        code, output = self.run_bootstrap("--parent", parent)
+
+        self.assertEqual(code, 0, output)
+        self.assertIn(f"Reusing the existing workflow checkout at {previous}.", output)
+        self.assertFalse((parent / TEMPLATE).exists())
+        self.assertEqual("renamed release\n", (previous / "version").read_text())
+        self.assertEqual(b"existing state", (runtime / "memory").read_bytes())
+        self.assertEqual(OLD_ORIGIN, self.git(previous, "config", "--local", "--get", "remote.origin.url"))
+        self.assertEqual([str(parent), str(parent), "1"], self.receipt.read_text().splitlines())
+
+    def test_unrelated_old_name_does_not_prevent_a_fresh_canonical_checkout(self):
+        parent = self.area / "with old name"
+        previous = parent / OLD_TEMPLATE
+        previous.mkdir(parents=True)
+        (previous / "keep").touch()
+
+        code, output = self.run_bootstrap("--parent", parent)
+
+        self.assertEqual(code, 0, output)
+        self.assertTrue((previous / "keep").is_file())
+        self.assertEqual(ORIGIN, self.git(parent / TEMPLATE, "config", "--local", "--get", "remote.origin.url"))
 
     def test_refuses_local_commits_and_merge_over_ignored_files(self):
         ahead = self.area / "ahead"

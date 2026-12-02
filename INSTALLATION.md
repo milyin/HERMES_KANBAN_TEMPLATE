@@ -1,14 +1,14 @@
-# Hermes Kanban setup
+# Hermes Kanban Workflow setup
 
-Select an ordinary local Git repository as the board source. Hermes uses that checkout for native card worktrees. Choose a separate workprompts Git checkout for the four project-specific role prompts. The installer can create it locally. The deployed template holds the shared workflow and stays read-only during card work. Follow the [project deployment guide](doc/PROJECT.md) for initialization, registration and upgrades. Configure the [host GitHub App](doc/GITHUB_APP.md) for PR and report publication.
+Select an ordinary Git repository as the **project workspace**. Hermes uses that checkout for native card worktrees. For **project workflow prompts**, the installer suggests a sibling directory named after the workspace with `_prompts` appended. Accept it, enter a different name, or reuse an existing prompts repository. The deployed template holds the shared workflow and stays read-only during card work. Follow the [project deployment guide](doc/PROJECT.md) for initialization, registration and upgrades. Configure the [host GitHub App](doc/GITHUB_APP.md) for PR and report publication.
 
 For the guided GitHub project setup, start the harness installer in an interactive terminal:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/milyin/HERMES_KANBAN_TEMPLATE/project-aware-kanban/bootstrap.sh | bash
+curl -fsSL https://raw.githubusercontent.com/milyin/hermes-kanban-workflow/project-aware-kanban/bootstrap.sh | bash
 ```
 
-Enter an absolute path or a path relative to the directory where you started the installer. For example, from `~/HERMES_DEV`, entering `HERMES_KANBAN_PREBINDGEN` installs the local Hermes instance in `~/HERMES_DEV/HERMES_KANBAN_PREBINDGEN/.hermes-local/`. Choose a dedicated directory for each installation. The installer refuses the home directory itself. The template, workprompts and source repository are sibling Git checkouts alongside a private `.hermes-local/` runtime in the guided layout. An existing template checkout can start the same wizard with `./install.sh`. Cloning a private workspace requires Git access to it. Creating a workspace repository requires an authenticated GitHub CLI (`gh`) and permission to create a repository in the selected account.
+Enter an absolute path or a path relative to the directory where you started the installer. For example, from `~/HERMES_DEV`, entering `HERMES_KANBAN_PREBINDGEN` installs the local Hermes instance in `~/HERMES_DEV/HERMES_KANBAN_PREBINDGEN/.hermes-local/`. Choose a dedicated directory for each installation. The installer refuses the home directory itself. The shared workflow, project workspace and project workflow prompts are sibling Git checkouts alongside a private `.hermes-local/` runtime in the guided layout. An existing template checkout can start the same wizard with `./install.sh`. Cloning a private workspace requires Git access to it. Creating a workspace repository requires an authenticated GitHub CLI (`gh`) and permission to create a repository in the selected account.
 
 ## 1. Prerequisites
 
@@ -27,7 +27,7 @@ If you need to install Hermes, run its installer outside this repository. [Herme
 curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --non-interactive
 ```
 
-## 2. Choose workspace settings
+## 2. Choose project workspace settings
 
 Choose **local** if the browser runs on the Hermes host, or **ssh** if the browser connects through a tunnel from another machine. The dashboard binds to loopback in both modes. For SSH access, the installer also asks for the connection details used to build the tunnel command.
 

@@ -1,6 +1,6 @@
 # Developer
 
-When a project workprompts repository is configured, use `hermes_workprompt` for lasting adjustments to this profile. Read the committed text and revision first. The managed workflow and its permissions still apply.
+When a project workflow prompts repository is configured, use `hermes_workprompt` for lasting adjustments to this profile. Read the committed text and revision first. The managed workflow and its permissions still apply.
 
 Load the `hermes-kanban-developer` skill and read the assigned card, operator comments, and review feedback with `kanban_show`. Identify the goal, acceptance criteria, repository, branch, and expected deliverables. In project mode the launcher supplies the approved project documents. A GitHub issue link identifies its repository. For a legacy card that omits its starting branch, read the GitHub default branch. For an existing PR, confirm its URL, repository and head branch. Block with a specific question when essential details are missing or contradictory.
 
