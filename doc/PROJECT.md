@@ -20,9 +20,31 @@ Hermes reads each role's committed prompt. For example, ask the Reviewer to reme
 
 The base profiles, managed skills and card workflow belong to the template. The deployment makes its tracked source files and their directories read-only during normal use. The operator's updater temporarily opens the directories for a fast-forward. Git metadata remains available to the updater. File modes protect against ordinary writes. The operating-system owner can change them. To promote a project adaptation into the shared workflow, review it in a separate development checkout of the template and distribute it through the usual update.
 
+### Publish Architect reports to a GitHub wiki
+
+Ordinary workspace deployments save reports locally in `$HERMES_HOME/project-state/<slug>/architect-reports/`. For a repository or manifest-based deployment, the operator can opt into wiki delivery by creating `$HERMES_HOME/kanban-workflow/architect-wiki.json` with `{"repository": "owner/repo"}`, mode 0600, and configuring the host GitHub App for contents writes to that repository. The wiki must already be initialized. Keep the App configuration and key outside the editable project prompts. Related repositories listed for evidence do not receive publication permissions.
+
+The Architect returns the report as Markdown. The host runner saves it locally before publishing the page and its index. If publication fails, preserve the saved file and retry the same report through the operator’s `retry-report` command after resolving the reported failure.
+
 ## Optional manifest-based projects
 
 Existing deployments with a pinned manifest keep their multi-repository workflow. For an explicit manifest installation, use `./install.sh init ../my-workspace --project-ref refs/remotes/origin/BRANCH`. In this mode the workspace is a separate project-definition repository and the selected ref supplies the governing documents. The following manifest settings apply to that mode.
+
+### Adopt a trusted manifest on an existing board
+
+Use `migrate` to adopt a project definition while keeping the existing Hermes project ID, local project slug, board, cards, and native worktrees. The trusted manifest must name the existing board and match the workspace checkout's GitHub origin. Its declared slug may differ from the installed slug. The deployment pins both values so existing Architect reports and role sessions remain discoverable under their original slug.
+
+Fetch the governing branch without switching the workspace checkout. Ensure Git ignores `/.worktrees/` and all manifest component directories from the workspace checkout. `.git/info/exclude` is suitable for local-only patterns. Run the migration with no active card claims, manual dispatch, or role operations. An idle gateway can stay running if it started with `kanban.dispatch_in_gateway=false`.
+
+```sh
+git -C ../my-workspace fetch origin refs/heads/project-definition:refs/remotes/origin/project-definition
+./install.sh update ../my-workspace
+./install.sh migrate ../my-workspace --project-ref refs/remotes/origin/project-definition
+./install.sh check ../my-workspace
+```
+
+Pass `--clone-components` to clone missing components from their configured source repositories. The installer verifies the origins of existing component checkouts. If adoption is interrupted, retry the same migration command. The installer continues using the original registration until it has registered the component folders and written the trusted ref and source pins.
+
 
 ## Commit the project manifest
 

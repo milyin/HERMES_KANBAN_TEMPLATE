@@ -1,7 +1,7 @@
 """Portable project manifests and deployment-local Hermes project registration."""
 # Copyright (c) 2026
 
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import fcntl
 import json
 import os
@@ -17,6 +17,7 @@ MANIFEST_FILE = "hermes-project.json"
 HOME_NAME = ".hermes-local"
 PROJECT_REF_FILE = Path("kanban-workflow/project-ref")
 PROJECT_SOURCE_FILE = Path("kanban-workflow/project-source")
+PROJECT_ADOPTION_FILE = Path("kanban-workflow/project-adoption.json")
 WORKSPACE_ROOT_FILE = Path("kanban-workflow/workspace-root")
 PLAIN_REPOSITORY_FILE = Path("kanban-workflow/plain-repository.json")
 SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -135,16 +136,27 @@ def approved_manifest(workspace, *, ref=None):
         manifest = parse_manifest(approved_file(workspace, revision, MANIFEST_FILE))
     except ValueError as error:
         raise ValueError(f"{MANIFEST_FILE} at {ref}: {error}") from error
-    source = deployment_home(workspace) / PROJECT_SOURCE_FILE
+    home = deployment_home(workspace)
+    source = home / PROJECT_SOURCE_FILE
     if source.is_symlink():
         raise ValueError(f"Trusted project source must be a regular file: {source}")
+    expected_source = None
     if source.is_file():
-        expected = source.read_text(encoding="utf-8").strip()
+        expected_source = source.read_text(encoding="utf-8").strip()
         repo = manifest["workspace"]
         origin = run_git(workspace, "config", "--local", "--get", "remote.origin.url")
-        if (origin.returncode or github_repo(origin.stdout.rstrip("\n")) != expected
-                or github_repo(repo.get("source_url", repo["url"])) != expected):
-            raise ValueError(f"Trusted project origin must remain {expected}")
+        if (origin.returncode or github_repo(origin.stdout.rstrip("\n")) != expected_source
+                or github_repo(repo.get("source_url", repo["url"])) != expected_source):
+            raise ValueError(f"Trusted project origin must remain {expected_source}")
+    if (home / PROJECT_REF_FILE).is_file() and (adoption := project_adoption(home)) is not None:
+        settings = adoption["previous_settings"]
+        registered, _ = registry(workspace, settings["slug"])
+        if (expected_source != adoption["source"] or ref != adoption["ref"]
+                or manifest["slug"] != adoption["manifest_slug"] or manifest["board"] != settings["board"]
+                or not registered or registered["id"] != adoption["project_id"] or registered["archived"]
+                or registered["primary_path"] != str(workspace) or registered["board_slug"] != settings["board"]):
+            raise ValueError("Trusted project settings no longer match the adopted Hermes registration")
+        manifest = {**manifest, "slug": settings["slug"]}
     return manifest, revision
 
 
@@ -424,17 +436,27 @@ def bind_board_metadata(workspace, board, project_id):
     write_runtime_json(path, metadata)
 
 
-def write_runtime_json(path, value):
+def write_runtime_text(path, value):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as output:
         staged = Path(output.name)
         try:
-            json.dump(value, output, indent=2, ensure_ascii=False)
-            output.write("\n")
+            output.write(value)
             output.close()
             staged.replace(path)
         finally:
             staged.unlink(missing_ok=True)
+
+
+def write_runtime_json(path, value):
+    write_runtime_text(path, json.dumps(value, indent=2, ensure_ascii=False) + "\n")
+
+
+def register_folders(workspace, manifest, folders):
+    paths = [workspace, *(workspace / repo["path"] for repo in manifest.get("repositories", []))]
+    for path in paths:
+        if str(path) not in folders:
+            hermes(workspace, "project", "add-folder", manifest["slug"], path, profile="architect")
 
 
 def register(workspace, manifest):
@@ -454,9 +476,7 @@ def register(workspace, manifest):
         project, folders = registry(workspace, slug)
         if project is None:
             raise RuntimeError(f"Hermes did not register the expected Architect project {slug!r}")
-    for path in [workspace, *(workspace / repo["path"] for repo in manifest.get("repositories", []))]:
-        if str(path) not in folders:
-            project_command("add-folder", slug, path)
+    register_folders(workspace, manifest, folders)
     if project["primary_path"] != str(workspace):
         project_command("set-primary", slug, workspace)
     if info is None:
@@ -483,6 +503,22 @@ def verify_registration(workspace, manifest):
     return project["id"]
 
 
+def project_adoption(home):
+    path = home / PROJECT_ADOPTION_FILE
+    if path.is_symlink() or path.parent.resolve() != path.parent:
+        raise ValueError(f"Project adoption must be stored inside {home}")
+    if not path.exists():
+        return None
+    adoption = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(adoption, dict) or not isinstance(settings := adoption.get("previous_settings"), dict):
+        raise ValueError(f"Invalid project adoption settings in {path}")
+    for key in ("manifest_slug", "ref", "source", "project_id"):
+        string(adoption, key)
+    if settings.get("board") != "default" or not SLUG.fullmatch(string(settings, "slug")):
+        raise ValueError(f"Invalid previous project registration in {path}")
+    return adoption
+
+
 def plain_workspace(workspace, *, home=None):
     home = deployment_home(workspace) if home is None else Path(home)
     path = home / PLAIN_REPOSITORY_FILE
@@ -492,7 +528,9 @@ def plain_workspace(workspace, *, home=None):
         raise ValueError(f"Plain repository settings must be a regular file inside {home}")
     settings = json.loads(path.read_text(encoding="utf-8"))
     if (home / PROJECT_REF_FILE).exists() or (home / PROJECT_REF_FILE).is_symlink():
-        raise ValueError(f"Hermes runtime {home} has both plain repository and project-ref settings")
+        adoption = project_adoption(home)
+        if adoption is None or settings != adoption["previous_settings"]:
+            raise ValueError(f"Hermes runtime {home} has both plain repository and project-ref settings")
     if not isinstance(settings, dict) or settings.get("board") != "default":
         raise ValueError(f"Invalid plain repository settings in {path}")
     if not SLUG.fullmatch(string(settings, "slug")) or string(settings, "name").startswith("-"):
@@ -528,6 +566,80 @@ def verify_workspace_registration(workspace):
     if settings is None:
         raise ValueError(f"No installed plain repository settings for {workspace}. Run ./install.sh init.")
     return verify_registration(workspace, settings)
+
+
+@contextmanager
+def quiescent_project(workspace, board):
+    home = deployment_home(workspace)
+    root = home / "kanban-workflow"
+    with ExitStack() as stack:
+        for name in ("coordinator", "architect", "dispatch", "release"):
+            lease = stack.enter_context((root / f"{name}.lock").open("a"))
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise ValueError(f"Wait for the {name} operation to finish before migration") from error
+        setting = hermes(workspace, "config", "get", "kanban.dispatch_in_gateway", "--json", capture=True)
+        if setting.strip() != "false":
+            raise ValueError("Disable gateway Kanban dispatch and restart any running gateway before migration")
+        # The native task listing can recompute lanes. Check the same board database read-only.
+        path = home / "kanban.db" if board == "default" else home / "kanban" / "boards" / board / "kanban.db"
+        if path.is_file():
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                running = db.execute("SELECT 1 FROM tasks WHERE status = 'running' OR claim_lock IS NOT NULL LIMIT 1")
+                if running.fetchone():
+                    raise ValueError("Wait for Running cards and work claims to settle before migration")
+        yield
+
+
+def migrate_workspace(workspace, requested_ref, *, clone=False):
+    """Adopt a fetched trusted policy inside an existing deployment lock."""
+    workspace = Path(workspace).resolve()
+    home = deployment_home(workspace)
+    settings = plain_workspace(workspace)
+    adoption = project_adoption(home)
+    if settings is None and adoption is None:
+        raise ValueError("Migration requires an existing plain repository registration")
+    ref = approved_ref(workspace, requested_ref)
+    manifest, revision = approved_manifest(workspace, ref=ref)
+    for doc in manifest.get("authoritative_docs", []):
+        approved_file(workspace, revision, doc)
+    validate_workspace(workspace, manifest, home=home)
+    source_pin = home / PROJECT_SOURCE_FILE
+    ref_pin = home / PROJECT_REF_FILE
+    if settings is None:
+        if not ref_pin.is_file():
+            raise ValueError("The adopted registration is missing its trusted project ref")
+        prepare_repositories(workspace, manifest)
+        return verify_registration(workspace, manifest)
+    if manifest["board"] != settings["board"]:
+        raise ValueError(f"The trusted manifest must use the existing board {settings['board']!r}")
+    with quiescent_project(workspace, settings["board"]):
+        project_id = verify_registration(workspace, settings)
+        repo = manifest["workspace"]
+        source = github_repo(repo.get("source_url", repo["url"]))
+        manifest_slug = adoption["manifest_slug"] if ref_pin.is_file() and adoption else manifest["slug"]
+        expected = {"ref": ref, "source": source, "project_id": project_id,
+                    "manifest_slug": manifest_slug, "previous_settings": settings}
+        if adoption is not None and adoption != expected:
+            raise ValueError("An interrupted migration uses a different trusted policy or Hermes registration")
+        prepare_repositories(workspace, manifest, clone=clone)
+        effective = {**manifest, "slug": settings["slug"]}
+        registered, folders = registry(workspace, settings["slug"])
+        if not registered or registered["id"] != project_id:
+            raise RuntimeError("Registration changed during migration")
+        register_folders(workspace, effective, folders)
+        if verify_registration(workspace, effective) != project_id:
+            raise RuntimeError("Registration changed during migration")
+        if approved_manifest(workspace, ref=ref)[1] != revision:
+            raise ValueError("The trusted project ref changed during migration. Retry with the updated revision.")
+        write_runtime_json(home / PROJECT_ADOPTION_FILE, expected)
+        write_runtime_text(source_pin, source + "\n")
+        write_runtime_text(ref_pin, ref + "\n")
+        # The plain marker remains active until both trusted pins are in place.
+        # Leaving it in place after an interruption makes the migration resumable.
+        (home / PLAIN_REPOSITORY_FILE).unlink()
+        return project_id
 
 
 def configured_board(workspace, *, home=None):

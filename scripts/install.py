@@ -22,7 +22,7 @@ from project import (
     HOME_NAME, PLAIN_REPOSITORY_FILE, PROJECT_REF_FILE, PROJECT_SOURCE_FILE, approved_file, approved_manifest,
     approved_ref,
     bind_workspace, bound_workspace, default_workspace, deployment_home, environment, github_repo, hermes,
-    installation_lock, plain_workspace, prepare_repositories, register, register_workspace,
+    installation_lock, migrate_workspace, plain_workspace, prepare_repositories, register, register_workspace,
     require_dedicated_install_parent, run_git, validate_git_workspace, validate_workspace, verify_registration,
     verify_workspace_registration,
 )
@@ -725,13 +725,18 @@ def select_project(requested_workprompts=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("init", "update", "check"), nargs="?")
+    parser.add_argument("mode", choices=("init", "update", "check", "migrate"), nargs="?")
     parser.add_argument("workspace", type=Path, nargs="?", help="project Git checkout")
-    parser.add_argument("--project-ref", help="trusted refs/remotes/origin/<branch> for legacy manifest-based setup")
+    parser.add_argument("--project-ref", help="trusted refs/remotes/origin/<branch> for manifest-based init or migration")
+    parser.add_argument("--clone-components", action="store_true", help="clone missing component repositories during migration")
     parser.add_argument("--workprompts", help="project workflow prompts checkout path or GitHub clone URL")
     parser.add_argument("--non-interactive", action="store_true", help="use defaults for new settings")
     argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
+    if args.mode == "migrate" and (args.project_ref is None or args.workprompts is not None):
+        parser.error("migrate requires --project-ref and keeps the existing workflow prompts checkout")
+    if args.clone_components and args.mode != "migrate":
+        parser.error("--clone-components requires migrate")
     try:
         requested_workprompts = workprompts_request(args.workprompts) if args.workprompts is not None else None
         if isinstance(requested_workprompts, Path):
@@ -742,16 +747,26 @@ def main(argv=None):
             workspace = select_project(requested_workprompts)
         elif args.workspace is not None:
             workspace = args.workspace.resolve(strict=True)
-        elif args.mode in ("update", "check"):
+        elif args.mode in ("update", "check", "migrate"):
             workspace = default_workspace(TEMPLATE)
         else:
             workspace = TEMPLATE
         home = deployment_home(workspace)
+        if args.mode == "migrate":
+            check_managed_runtime(workspace, manifest=None)
+            with installation_lock(workspace):
+                installed_policy = home / "kanban-workflow" / "project.py"
+                if (not installed_policy.is_file()
+                        or installed_policy.read_bytes() != (TEMPLATE / "scripts" / "project.py").read_bytes()):
+                    raise ValueError("Update the installed workflow from this template before migration")
+                project_id = migrate_workspace(workspace, args.project_ref, clone=args.clone_components)
+            print(f"Architect project {project_id} uses the trusted project definition at {args.project_ref}")
+            return 0
         plain = plain_workspace(workspace)
         pin = home / PROJECT_REF_FILE
         manifest_mode = not plain and (args.project_ref is not None or pin.exists() or pin.is_symlink())
         if args.project_ref is not None and (plain or args.mode in ("check", "update")):
-            parser.error("--project-ref can only be used with legacy manifest-based init")
+            parser.error("Use migrate --project-ref for an existing plain deployment, or init --project-ref for a new one")
         legacy = not manifest_mode and not plain and (
             workspace == TEMPLATE or args.mode == "update" and home.parent == workspace
         )
