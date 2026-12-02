@@ -86,8 +86,9 @@ class WorkspaceSetupTest(unittest.TestCase):
 
     def test_clones_workspace_and_checks_out_the_confirmed_feature_branch(self):
         self.push_origin(feature=True)
-        prompts, install_call, _, _ = self.run_wizard((REPO, ""), managed=False)
+        prompts, install_call, _, _ = self.run_wizard((REPO, "", ""), managed=False)
         workspace = self.parent / "Project_Workspace"
+        self.assertIn(f"Workspace checkout destination [{workspace}]", prompts.call_args_list[-2].args[0])
         self.assertIn(FEATURE, prompts.call_args_list[-1].args[0])
         self.assertEqual("project/definition", git(workspace, "branch", "--show-current"))
         self.assertEqual(FEATURE, git(workspace, "rev-parse", "--symbolic-full-name", "@{upstream}"))
@@ -98,11 +99,168 @@ class WorkspaceSetupTest(unittest.TestCase):
 
     def test_clone_without_manifest_explains_how_to_prepare_repository(self):
         self.push_origin()
-        _, install_call, _, error = self.run_wizard(("clone", URL), status=1)
+        _, install_call, _, error = self.run_wizard(("clone", URL, ""), status=1)
         self.assertIn("contains a committed hermes-project.json", error)
         self.assertIn("push it", error)
         self.assertEqual([self.template], list(self.parent.iterdir()))
         install_call.assert_not_called()
+
+    def test_explicit_download_destination_reuses_empty_directory_and_allows_feature_choice(self):
+        source = self.push_origin(feature=True)
+        git(source, "switch", "main")
+        git(source, "cherry-pick", "project/definition")
+        git(source, "push", str(self.bare), "main")
+        workspace = self.parent / "Alternate Workspace"
+        workspace.mkdir(mode=0o700)
+
+        prompts, install_call, _, _ = self.run_wizard((REPO, workspace.name, "project/definition"))
+
+        self.assertIn("refs/remotes/origin/main", prompts.call_args_list[-1].args[0])
+        self.assertEqual("project/definition", git(workspace, "branch", "--show-current"))
+        self.assertEqual(FEATURE, install_call.call_args.args[-1])
+        self.assertEqual(0o700, workspace.stat().st_mode & 0o777)
+
+    def test_matching_download_reuses_dirty_single_branch_checkout_and_fetches_new_default(self):
+        source = self.push_origin(feature=True)
+        workspace = self.parent / "Project_Workspace"
+        with patch.dict(os.environ, self.env):
+            git(self.parent, "clone", "--single-branch", "--branch", "main", URL, str(workspace))
+        (workspace / ".gitignore").write_text("/.worktrees/\n")
+        (workspace / "unfinished.txt").write_text("unfinished local work\n")
+        original_head = git(workspace, "rev-parse", "HEAD")
+        original_status = git(workspace, "status", "--porcelain")
+        git(source, "switch", "main")
+        git(source, "cherry-pick", "project/definition")
+        git(source, "push", str(self.bare), "main")
+        git(self.bare, "symbolic-ref", "HEAD", "refs/heads/project/definition")
+
+        prompts, install_call, output, _ = self.run_wizard((REPO, "", ""))
+
+        self.assertIn(f"Fetching origin branches in the existing checkout at {workspace}", output)
+        self.assertIn("the checkout has local changes", output)
+        self.assertIn(FEATURE, prompts.call_args_list[-1].args[0])
+        self.assertEqual(FEATURE, install_call.call_args.args[-1])
+        self.assertEqual("main", git(workspace, "branch", "--show-current"))
+        self.assertEqual(original_head, git(workspace, "rev-parse", "HEAD"))
+        self.assertEqual(original_status, git(workspace, "status", "--porcelain"))
+        self.assertEqual("unfinished local work\n", (workspace / "unfinished.txt").read_text())
+
+    def test_clean_matching_checkout_can_switch_from_main_to_a_feature_with_required_ignores(self):
+        source = self.push_origin(feature=True)
+        workspace = self.parent / "Project_Workspace"
+        with patch.dict(os.environ, self.env):
+            git(self.parent, "clone", "--single-branch", "--branch", "main", URL, str(workspace))
+        git(workspace, "update-ref", "refs/remotes/origin/obsolete", "HEAD")
+        git(workspace, "config", "fetch.pruneTags", "true")
+        git(workspace, "tag", "keep-local-tag")
+        main_head = git(workspace, "rev-parse", "HEAD")
+        self.assertFalse((workspace / ".gitignore").exists())
+
+        _, install_call, output, _ = self.run_wizard((REPO, "", ""))
+
+        self.assertEqual("project/definition", git(workspace, "branch", "--show-current"), output)
+        self.assertEqual(git(source, "rev-parse", "HEAD"), git(workspace, "rev-parse", "HEAD"))
+        self.assertEqual(main_head, git(workspace, "rev-parse", "main"))
+        self.assertEqual("", git(workspace, "for-each-ref", "refs/remotes/origin/obsolete"))
+        self.assertEqual(main_head, git(workspace, "rev-parse", "keep-local-tag"))
+        self.assertIn("/.worktrees/", (workspace / ".gitignore").read_text())
+        self.assertEqual(FEATURE, install_call.call_args.args[-1])
+
+    def test_existing_feature_is_fast_forwarded_without_discarding_divergent_work(self):
+        source = self.push_origin(feature=True)
+        checkout_name = "Project_Workspace"
+        workspace = self.parent / checkout_name
+        with patch.dict(os.environ, self.env):
+            git(self.parent, "clone", "--single-branch", "--branch", "main", URL, str(workspace))
+        git(workspace, "switch", "-c", "project/definition")
+        _, install_call, _, _ = self.run_wizard((REPO, "", ""))
+        self.assertEqual(git(source, "rev-parse", "HEAD"), git(workspace, "rev-parse", "HEAD"))
+        self.assertEqual(FEATURE, install_call.call_args.args[-1])
+
+        # Hide the fetched feature from discovery and make the local branch
+        # diverge independently from the remote while retaining its ignore rules.
+        git(workspace, "update-ref", "-d", FEATURE)
+        (workspace / project.MANIFEST_FILE).unlink()
+        git(workspace, "add", "-u")
+        git(workspace, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "-m", "Local development")
+        original_head = git(workspace, "rev-parse", "HEAD")
+        (source / "HERMES.md").write_text("New remote guidance.\n")
+        git(source, "commit", "-am", "Advance the remote feature")
+        git(source, "push", str(self.bare), "project/definition")
+
+        _, install_call, output, _ = self.run_wizard((REPO, "", ""))
+
+        self.assertIn("has commits outside its fetched origin branch", output)
+        self.assertEqual(original_head, git(workspace, "rev-parse", "HEAD"))
+        self.assertEqual(FEATURE, install_call.call_args.args[-1])
+
+    def test_feature_switch_does_not_overwrite_ignored_local_files(self):
+        source = self.push_origin(feature=True)
+        git(source, "switch", "main")
+        (source / ".gitignore").write_text("/.worktrees/\n/local-settings\n")
+        git(source, "add", ".gitignore")
+        git(source, "commit", "-m", "Ignore a local settings file")
+        git(source, "push", str(self.bare), "main")
+        git(source, "switch", "project/definition")
+        (source / "local-settings").write_text("feature settings")
+        git(source, "add", "local-settings")
+        git(source, "commit", "-m", "Track settings in the feature branch")
+        git(source, "push", str(self.bare), "project/definition")
+        workspace = self.parent / "Project_Workspace"
+        with patch.dict(os.environ, self.env):
+            git(self.parent, "clone", "--single-branch", "--branch", "main", URL, str(workspace))
+        (workspace / "local-settings").write_text("user settings")
+        self.assertEqual("", git(workspace, "status", "--porcelain"))
+
+        _, install_call, output, _ = self.run_wizard((REPO, "", ""))
+
+        self.assertIn("would be overwritten", output)
+        self.assertEqual("main", git(workspace, "branch", "--show-current"))
+        self.assertEqual("user settings", (workspace / "local-settings").read_text())
+        self.assertEqual(FEATURE, install_call.call_args.args[-1])
+
+    def test_other_repository_and_nonempty_directory_are_never_overwritten(self):
+        self.push_origin(feature=True)
+        foreign = self.parent / "Project_Workspace"
+        checkout(foreign, "https://github.com/Other/Project_Workspace.git")
+        foreign_head = git(foreign, "rev-parse", "HEAD")
+        occupied = self.parent / "occupied"
+        occupied.mkdir()
+        (occupied / "keep").write_text("preserved")
+
+        prompts, install_call, _, error = self.run_wizard(
+            (REPO, foreign.name, occupied.name, "nested/workspace", "", ""),
+        )
+
+        self.assertIn(f"Workspace checkout destination [{self.parent / 'Project_Workspace-2'}]",
+                      prompts.call_args_list[1].args[0])
+        self.assertIn("occupied by a different checkout or files", error)
+        self.assertIn(f"directly under {self.parent}", error)
+        self.assertEqual(foreign_head, git(foreign, "rev-parse", "HEAD"))
+        self.assertEqual("preserved", (occupied / "keep").read_text())
+        self.assertEqual(self.parent / "Project_Workspace-2", install_call.call_args.args[0])
+
+    def test_declined_matching_checkout_is_excluded_before_download_inspects_it(self):
+        self.push_origin(feature=True)
+        declined = self.parent / "Project_Workspace"
+        with patch.dict(os.environ, self.env):
+            git(self.parent, "clone", "--branch", "project/definition", URL, str(declined))
+        (declined / "HERMES.md").write_text("operator's unfinished text")
+        original_refs = git(declined, "for-each-ref")
+        self.assertFalse((declined / ".git" / "FETCH_HEAD").exists())
+
+        with patch.object(workspace_setup, "validate_checkout", wraps=workspace_setup.validate_checkout) as inspect:
+            prompts, install_call, _, error = self.run_wizard(("no", REPO, declined.name, "", ""))
+
+        self.assertTrue(all(call.args[0] != declined for call in inspect.call_args_list))
+        self.assertIn("Choose a different destination", error)
+        self.assertIn(f"Workspace checkout destination [{self.parent / 'Project_Workspace-2'}]",
+                      prompts.call_args_list[2].args[0])
+        self.assertEqual(original_refs, git(declined, "for-each-ref"))
+        self.assertFalse((declined / ".git" / "FETCH_HEAD").exists())
+        self.assertEqual("operator's unfinished text", (declined / "HERMES.md").read_text())
+        self.assertEqual(self.parent / "Project_Workspace-2", install_call.call_args.args[0])
 
     def test_creates_private_repository_after_confirmation_and_pushes_seed(self):
         run = subprocess.run

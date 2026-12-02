@@ -67,13 +67,15 @@ class InstallerWizardTest(unittest.TestCase):
         git(self.workspace, "update-ref", self.ref, "HEAD")
         git(self.workspace, "checkout", "main")
 
-    def run_installer(self, argv, answers=(), *, tty=True):
+    def run_installer(self, argv, answers=(), *, tty=True, clone=None):
         output = StringIO()
         with ExitStack() as stack:
             stack.enter_context(patch.object(install, "TEMPLATE", self.template))
             stack.enter_context(patch.object(sys.stdin, "isatty", return_value=tty))
             prompt = stack.enter_context(patch("builtins.input", side_effect=answers))
             install_call = stack.enter_context(patch.object(install, "install"))
+            if clone is not None:
+                stack.enter_context(patch.object(install, "clone_workspace", clone))
             stack.enter_context(redirect_stdout(output))
             stack.enter_context(redirect_stderr(StringIO()))
             self.assertEqual(0, install.main(argv))
@@ -83,6 +85,7 @@ class InstallerWizardTest(unittest.TestCase):
         self.assertFalse((self.workspace / project.MANIFEST_FILE).exists())
         prompt, install_call, output = self.run_installer([], ("", "refs/heads/main", ""))
         self.assertIn(str(self.workspace), prompt.call_args_list[0].args[0])
+        self.assertIn("(yes/no) [yes]", prompt.call_args_list[0].args[0])
         self.assertIn(self.ref, prompt.call_args_list[1].args[0])
         self.assertEqual(3, prompt.call_count)
         self.assertIn("project's goals and operating rules", output)
@@ -105,10 +108,51 @@ class InstallerWizardTest(unittest.TestCase):
         self.assertEqual(3, prompt.call_count)
         install_call.assert_called_once_with(self.workspace, MANIFEST, "init", False, False, self.ref)
 
-    def test_standalone_can_be_selected_when_sibling_is_detected(self):
-        prompt, install_call, _ = self.run_installer([], ("standalone",))
-        self.assertEqual(1, prompt.call_count)
+    def test_rejecting_detected_workspace_allows_standalone(self):
+        prompt, install_call, _ = self.run_installer([], ("no", "standalone"))
+        self.assertEqual(2, prompt.call_count)
+        self.assertNotIn(str(self.workspace), prompt.call_args_list[1].args[0])
         install_call.assert_called_once_with(self.template, None, "init", False, True, None)
+
+    def test_rejected_checkout_is_excluded_and_github_choice_is_independent(self):
+        alias = self.workspace.parent / "workspace-alias"
+        alias.symlink_to(self.workspace, target_is_directory=True)
+        component = self.workspace / "component"
+        checkout(component, "https://github.com/Other/Component.git")
+        rejected = [self.workspace, alias, component]
+        case_alias = self.workspace.with_name(self.workspace.name.upper())
+        if case_alias.exists():
+            rejected.append(case_alias)
+        downloaded = self.workspace.parent / "downloaded"
+        downloaded_ref = "refs/remotes/origin/governing"
+
+        def clone(parent, url, select_ref, *, ask, excluded):
+            self.assertEqual(self.workspace.parent, parent)
+            self.assertEqual("https://github.com/Other/Project.git", url)
+            self.assertEqual({self.template, self.workspace}, excluded)
+            git(parent, "clone", "--branch", "project/definition", str(self.workspace), str(downloaded))
+            git(downloaded, "remote", "set-url", "origin", url)
+            git(downloaded, "update-ref", downloaded_ref, "HEAD")
+            return downloaded, downloaded_ref
+
+        prompt, install_call, _ = self.run_installer(
+            [], ("no", *map(str, rejected), "", "Other/Project"), clone=clone,
+        )
+        self.assertIn(str(self.workspace), prompt.call_args_list[0].args[0])
+        for call in prompt.call_args_list[1:-1]:
+            self.assertIn("[clone]", call.args[0])
+            self.assertNotIn(str(self.workspace), call.args[0])
+        self.assertNotIn("[", prompt.call_args_list[-1].args[0])
+        install_call.assert_called_once_with(downloaded, MANIFEST, "init", False, False, downloaded_ref)
+
+    def test_falls_back_to_first_fetched_manifest_branch_in_refname_order(self):
+        first = "refs/remotes/origin/earlier"
+        git(self.workspace, "update-ref", first, self.ref)
+        prompt, install_call, output = self.run_installer([], ("yes", ""))
+        self.assertIn(first, output)
+        self.assertIn(self.ref, output)
+        self.assertIn(f"[{first}]", prompt.call_args_list[1].args[0])
+        install_call.assert_called_once_with(self.workspace, MANIFEST, "init", False, False, first)
 
     def test_standalone_is_default_with_no_sibling_manifest(self):
         git(self.workspace, "update-ref", "-d", self.ref)

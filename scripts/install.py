@@ -466,7 +466,8 @@ def select_project_ref(workspace, refs):
         raise ValueError(f"Fetch a branch from origin with a committed {MANIFEST_FILE} in {workspace}")
     if default not in refs:
         upstream = run_git(workspace, "rev-parse", "--symbolic-full-name", "@{upstream}").stdout.strip()
-        default = upstream if upstream in refs else refs[0] if len(refs) == 1 else ""
+        head = run_git(workspace, "symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip()
+        default = next((ref for ref in (upstream, ORIGIN_REFS + head) if ref in refs), min(refs))
 
     origin = run_git(workspace, "config", "--local", "--get", "remote.origin.url")
     print(f"Workspace origin: {github_repo(origin.stdout.rstrip())}")
@@ -531,7 +532,7 @@ def select_project():
     binding = bound_workspace(runtime) if runtime.is_dir() and not runtime.is_symlink() else None
     template_project = (binding == TEMPLATE or (TEMPLATE / MANIFEST_FILE).exists()
                         or (TEMPLATE / HOME_NAME / PROJECT_REF_FILE).exists())
-    candidates = {}
+    candidates = {TEMPLATE: project_refs(TEMPLATE)} if template_project else {}
     for path in sorted(parent.iterdir()):
         if path == TEMPLATE or path.is_symlink() or not (path / ".git").exists():
             continue
@@ -539,12 +540,36 @@ def select_project():
         local_pin = path / HOME_NAME / PROJECT_REF_FILE
         if path == binding or refs or (path / MANIFEST_FILE).exists() or local_pin.is_file():
             candidates[path] = refs
-    if candidates:
-        print("Project workspaces found alongside this checkout:")
-        for path in candidates:
-            print(f"  {path}")
+    print(
+        "The project workspace is a Git checkout for your project's goals and operating rules.\n"
+        f"Its {MANIFEST_FILE} lists the component repositories. For a new project deployment,\n"
+        "the workspace, the shared workflow template, and the .hermes-local runtime occupy separate directories."
+    )
+
+    def yes_or_no(value):
+        value = value.lower()
+        if value in ("y", "yes"):
+            return True
+        if value in ("n", "no"):
+            return False
+        raise ValueError("Enter yes or no.")
+
+    for path in sorted(candidates, key=lambda path: path != binding):
+        if ask(f"Use the detected project workspace at {path} (yes/no)", "yes", yes_or_no):
+            return path, select_project_ref(path, candidates[path])
 
     standalone = not template_project and not install_parent
+
+    def declined_checkout(path):
+        for candidate in candidates:
+            if path.is_relative_to(candidate):
+                return candidate
+            try:
+                if any(ancestor.samefile(candidate) for ancestor in (path, *path.parents)):
+                    return candidate
+            except FileNotFoundError:
+                continue
+        return None
 
     def workspace_choice(value):
         if value.lower() in ("clone", "create"):
@@ -560,6 +585,9 @@ def select_project():
                 return github_clone_url(value)
             except ValueError:
                 raise ValueError(f"Workspace path does not exist: {value}") from error
+        declined = declined_checkout(path)
+        if declined is not None:
+            raise ValueError(f"You declined {declined}. Choose a different checkout or a GitHub repository.")
         if not (path / ".git").exists():
             raise ValueError(f"{path} must be a Git checkout root")
         if install_parent and path.parent != parent:
@@ -568,23 +596,10 @@ def select_project():
             raise ValueError("Choose a separate project workspace checkout.")
         return path
 
-    default = "standalone" if standalone else "clone"
-    if template_project:
-        default = TEMPLATE
-    elif binding in candidates:
-        default = binding
-    elif len(candidates) == 1:
-        default = next(iter(candidates))
-    elif candidates:
-        default = ""
+    default = "standalone" if standalone and not candidates else "clone"
     choices = "path, GitHub owner/repo or URL, clone, create"
     if standalone:
         choices += ", or standalone"
-    print(
-        "The project workspace is a Git checkout for your project's goals and operating rules.\n"
-        f"Its {MANIFEST_FILE} lists the component repositories. For a new project deployment,\n"
-        "the workspace, the shared workflow template, and the .hermes-local runtime occupy separate directories."
-    )
     workspace = ask(f"Project workspace checkout ({choices})", default, workspace_choice)
     if workspace == "create":
         return create_project(parent)
@@ -592,11 +607,10 @@ def select_project():
         url = workspace
         if workspace == "clone":
             url = ask("GitHub workspace repository (owner/repo or clone URL)", "", github_clone_url)
-        return clone_workspace(parent, url, select_cloned_ref)
+        return clone_workspace(parent, url, select_cloned_ref, ask=ask, excluded=set(candidates) | {TEMPLATE})
     if workspace == TEMPLATE and standalone:
         return workspace, None
-    refs = candidates.get(workspace)
-    return workspace, select_project_ref(workspace, project_refs(workspace) if refs is None else refs)
+    return workspace, select_project_ref(workspace, project_refs(workspace))
 
 
 def main(argv=None):

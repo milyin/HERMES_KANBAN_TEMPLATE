@@ -57,7 +57,9 @@ Push the manifest, ignore patterns, and documents to the governing branch and fe
 
 ## Initialize and check
 
-Use the guided installer in the [installation guide](../INSTALLATION.md), or run `./install.sh` from the template checkout. Select the installation parent and workspace as prompted. The workspace may be an existing sibling checkout, a repository to clone, or a new GitHub repository. For an existing project, confirm the fetched origin branch containing its authoritative manifest. The installer records the trusted ref for later launches and updates.
+Run the [guided installer](../INSTALLATION.md), or start `./install.sh` from the template checkout. When setup finds a project workspace inside the installation directory, it shows the full path and asks whether to use it. Declining removes that checkout from consideration for the rest of the run.
+
+To download a workspace, enter its GitHub repository, confirm the destination directory, then confirm the trusted workspace branch. The destination defaults to a directory named after the repository inside the installation directory. If you declined that path, the wizard suggests another one. It can reuse an empty directory or a checkout of the requested repository. The trusted branch must contain `hermes-project.json`; the installer saves your choice for future runs. You can also create a new workspace repository from the wizard.
 
 For explicit initialization, supply the workspace path. By default, `init` uses the branch named by `refs/remotes/origin/HEAD`, or `refs/remotes/origin/main` if the origin default ref is absent. Use `--project-ref refs/remotes/origin/BRANCH` to select a different governing branch for a new deployment. Add `--non-interactive` to use defaults for new settings.
 
