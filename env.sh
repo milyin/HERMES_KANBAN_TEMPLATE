@@ -34,7 +34,8 @@ case ${1:-} in
         shell_root=$(CDPATH= cd -- "$2" && pwd -P)
         runtime_home="$shell_root/.hermes-local"
         if [[ -L "$runtime_home" || ! -f "$runtime_home/kanban-workflow/workspace-root" ||
-              ! -f "$runtime_home/kanban-workflow/project-ref" ]]; then
+              ( ! -f "$runtime_home/kanban-workflow/project-ref" &&
+                ! -f "$runtime_home/kanban-workflow/plain-repository.json" ) ]]; then
             printf 'Initialize a Hermes project deployment in %s first.\n' "$shell_root" >&2
             exit 1
         fi
@@ -51,7 +52,8 @@ case ${1:-} in
             workspace=$(python3 "$template/scripts/project.py" --default-workspace "$template")
         fi
         runtime_home=$(python3 "$template/scripts/project.py" --home "$workspace")
-        if [[ "$workspace" != "$template" && ! -f "$runtime_home/kanban-workflow/project-ref" ]]; then
+        if [[ "$workspace" != "$template" && ! -f "$runtime_home/kanban-workflow/project-ref" &&
+              ! -f "$runtime_home/kanban-workflow/plain-repository.json" ]]; then
             printf 'Initialize the Hermes project deployment in %s first.\n' "$workspace" >&2
             exit 1
         fi

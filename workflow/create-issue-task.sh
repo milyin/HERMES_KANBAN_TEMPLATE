@@ -23,7 +23,7 @@ fi
 
 issue_path=$1
 printf -v body 'Work on this issue and prepare a pull request.\n\nIssue: %s' "$issue_path"
-if [[ -f "$HERMES_HOME/kanban-workflow/project-ref" ]]; then
+if [[ -f "$HERMES_HOME/kanban-workflow/project-ref" || -f "$HERMES_HOME/kanban-workflow/plain-repository.json" ]]; then
     if [[ ! $issue_path =~ ^(https://github\.com/)?([[:alnum:]_.-]+/[[:alnum:]_.-]+)/issues/([1-9][0-9]*)/?$ ]]; then
         printf 'Expected a GitHub issue URL or owner/repository/issues/number.\n' >&2
         exit 2

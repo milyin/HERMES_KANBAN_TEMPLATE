@@ -110,7 +110,7 @@ class BootstrapTest(unittest.TestCase):
         self.assertIn("The directory you choose will be the root of this local Hermes instance.", output)
         self.assertIn(".hermes-local/ directory stores the runtime and state", output)
         self.assertIn("HERMES_KANBAN_TEMPLATE/ holds the workflow, profiles, and skills shared across projects.", output)
-        self.assertIn("The workspace directory holds project goals, rules, and component repository checkouts.", output)
+        self.assertIn("Your Git repository supplies the code and AGENTS.md instructions for card worktrees.", output)
         self.assertIn(f"absolute path or a path relative to {self.area}", output)
         self.assertIn(f"Using {parent} as the local Hermes instance root.", output)
         self.assertNotIn(f"Using {self.area} as the local Hermes instance root.", output)

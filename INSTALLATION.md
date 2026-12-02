@@ -1,6 +1,6 @@
 # Hermes Kanban setup
 
-For a GitHub-backed project, keep the workspace and template in separate checkouts. Follow the [project deployment guide](doc/PROJECT.md) for initialization, registration and upgrades. Configure the [host GitHub App](doc/GITHUB_APP.md) for PR and report publication.
+Select an ordinary local Git repository as the board source. Its existing files and standard `AGENTS.md` supply the code and instructions for worktree cards. Keep the template and source repository in separate checkouts. Follow the [project deployment guide](doc/PROJECT.md) for initialization, registration and upgrades. Configure the [host GitHub App](doc/GITHUB_APP.md) for PR and report publication.
 
 For the guided GitHub project setup, start the harness installer in an interactive terminal:
 
@@ -8,7 +8,7 @@ For the guided GitHub project setup, start the harness installer in an interacti
 curl -fsSL https://raw.githubusercontent.com/milyin/HERMES_KANBAN_TEMPLATE/project-aware-kanban/bootstrap.sh | bash
 ```
 
-Enter an absolute path or a path relative to the directory where you started the installer. For example, from `~/HERMES_DEV`, entering `HERMES_KANBAN_PREBINDGEN` installs the local Hermes instance in `~/HERMES_DEV/HERMES_KANBAN_PREBINDGEN/.hermes-local/`. Choose a dedicated directory for each installation. The installer refuses the home directory itself. The template and workspace are sibling Git checkouts alongside a private `.hermes-local/` runtime. An existing template checkout can start the same wizard with `./install.sh`. Cloning a private workspace requires Git access to it. Creating a workspace repository requires an authenticated GitHub CLI (`gh`) and permission to create a repository in the selected account.
+Enter an absolute path or a path relative to the directory where you started the installer. For example, from `~/HERMES_DEV`, entering `HERMES_KANBAN_PREBINDGEN` installs the local Hermes instance in `~/HERMES_DEV/HERMES_KANBAN_PREBINDGEN/.hermes-local/`. Choose a dedicated directory for each installation. The installer refuses the home directory itself. The template and source repository are sibling Git checkouts alongside a private `.hermes-local/` runtime in the guided layout. An existing template checkout can start the same wizard with `./install.sh`. Cloning a private workspace requires Git access to it. Creating a workspace repository requires an authenticated GitHub CLI (`gh`) and permission to create a repository in the selected account.
 
 ## 1. Prerequisites
 
@@ -31,7 +31,7 @@ curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --non-i
 
 Choose **local** if the browser runs on the Hermes host, or **ssh** if the browser connects through a tunnel from another machine. The dashboard binds to loopback in both modes. For SSH access, the installer also asks for the connection details used to build the tunnel command.
 
-The installer creates four profiles using the `openai-codex` provider. The Developer runs Codex on assigned cards. The Reviewer checks the results. Project deployments also supply governing documents and a board binding for the Architect and Coordinator.
+The installer creates four profiles using the `openai-codex` provider. The Developer runs Codex on assigned cards. The Reviewer checks the results. The board is bound to the selected repository. Architect and Coordinator can read its committed root `AGENTS.md` when present.
 
 First choose the Hermes model that manages cards for the Developer profile. The next prompt selects the default model for the Codex agent that the Developer profile launches to carry out each coding job. To override it for one job, put a line such as `model: gpt-6.2-astra` in the card description.
 

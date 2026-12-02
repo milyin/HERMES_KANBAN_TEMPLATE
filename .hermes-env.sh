@@ -18,12 +18,9 @@ if [[ ${HERMES_DASHBOARD_PORT+x} && -f "$hermes_home/dashboard.env" ]]; then
         --export-settings "$hermes_home/dashboard.env" 2>/dev/null) || hermes_dashboard_exports=
 fi
 
-hermes_project_board=
-if [[ -f "$hermes_home/kanban-workflow/project-ref" ]]; then
-    if ! hermes_project_board=$(python3 "$hermes_template/scripts/project.py" --board "$hermes_workspace"); then
-        unset hermes_template hermes_workspace hermes_dashboard_exports hermes_home hermes_project_board
-        return 1
-    fi
+if ! hermes_project_board=$(python3 "$hermes_template/scripts/project.py" --board "$hermes_workspace"); then
+    unset hermes_template hermes_workspace hermes_dashboard_exports hermes_home hermes_project_board
+    return 1
 fi
 
 if [[ -n ${HERMES_KANBAN_HOME-} && "$HERMES_KANBAN_HOME" != "$hermes_home" ]]; then

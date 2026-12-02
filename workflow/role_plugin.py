@@ -8,7 +8,7 @@ import subprocess
 
 NAME = "hermes_kanban_role"
 COMMON = {
-    "project": "Load the approved manifest and its commit SHA.",
+    "project": "Read the board, repository settings, available instruction files and source commit.",
     "document": "PATH from authoritative_docs.",
     "list": "[--archived] [--status LANE].",
     "show": "CARD.",

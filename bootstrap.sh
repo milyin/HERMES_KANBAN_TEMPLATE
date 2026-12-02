@@ -122,7 +122,7 @@ main() {
         'The directory you choose will be the root of this local Hermes instance.' \
         '  The .hermes-local/ directory stores the runtime and state.' \
         '  HERMES_KANBAN_TEMPLATE/ holds the workflow, profiles, and skills shared across projects.' \
-        '  The workspace directory holds project goals, rules, and component repository checkouts.' >&2
+        '  Your Git repository supplies the code and AGENTS.md instructions for card worktrees.' >&2
     while [[ -z $parent ]]; do
         printf 'Choose a dedicated installation directory, for example ~/HERMES_DEV/HERMES_KANBAN_PREBINDGEN.\n' >&2
         printf 'Enter an absolute path or a path relative to %s.\n' "$(pwd -P)" >&2

@@ -18,6 +18,7 @@ HOME_NAME = ".hermes-local"
 PROJECT_REF_FILE = Path("kanban-workflow/project-ref")
 PROJECT_SOURCE_FILE = Path("kanban-workflow/project-source")
 WORKSPACE_ROOT_FILE = Path("kanban-workflow/workspace-root")
+PLAIN_REPOSITORY_FILE = Path("kanban-workflow/plain-repository.json")
 SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 GITHUB_REPO = re.compile(
     r"(?:(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:))?"
@@ -315,10 +316,15 @@ def run_git(directory, *args):
     )
 
 
+def validate_git_workspace(workspace):
+    workspace = Path(workspace).resolve()
+    root = run_git(workspace, "rev-parse", "--show-toplevel")
+    if root.returncode or Path(root.stdout.rstrip("\n")).resolve() != workspace:
+        raise ValueError(f"{workspace} must be a Git checkout root")
+
+
 def validate_checkout(path, url):
-    root = run_git(path, "rev-parse", "--show-toplevel")
-    if root.returncode or Path(root.stdout.strip()).resolve() != path:
-        raise ValueError(f"{path} must be a Git checkout root")
+    validate_git_workspace(path)
     origin = run_git(path, "config", "--local", "--get", "remote.origin.url")
     if origin.returncode or github_repo(origin.stdout.rstrip("\n")) != github_repo(url):
         raise ValueError(f"{path} must have origin {github_repo(url)}")
@@ -415,10 +421,15 @@ def bind_board_metadata(workspace, board, project_id):
     if metadata.get("project_id"):
         raise ValueError(f"Board {board!r} belongs to another Hermes project")
     metadata["project_id"] = project_id
+    write_runtime_json(path, metadata)
+
+
+def write_runtime_json(path, value):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as output:
         staged = Path(output.name)
         try:
-            json.dump(metadata, output, indent=2, ensure_ascii=False)
+            json.dump(value, output, indent=2, ensure_ascii=False)
             output.write("\n")
             output.close()
             staged.replace(path)
@@ -472,8 +483,66 @@ def verify_registration(workspace, manifest):
     return project["id"]
 
 
+def plain_workspace(workspace, *, home=None):
+    home = deployment_home(workspace) if home is None else Path(home)
+    path = home / PLAIN_REPOSITORY_FILE
+    if not path.exists() and not path.is_symlink():
+        return None
+    if path.is_symlink() or not path.is_file() or path.parent.resolve() != path.parent:
+        raise ValueError(f"Plain repository settings must be a regular file inside {home}")
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    if (home / PROJECT_REF_FILE).exists() or (home / PROJECT_REF_FILE).is_symlink():
+        raise ValueError(f"Hermes runtime {home} has both plain repository and project-ref settings")
+    if not isinstance(settings, dict) or settings.get("board") != "default":
+        raise ValueError(f"Invalid plain repository settings in {path}")
+    if not SLUG.fullmatch(string(settings, "slug")) or string(settings, "name").startswith("-"):
+        raise ValueError(f"Invalid project name or slug in {path}")
+    return settings
+
+
+def register_workspace(workspace):
+    workspace = Path(workspace).resolve()
+    validate_git_workspace(workspace)
+    home = deployment_home(workspace)
+    settings = plain_workspace(workspace)
+    if settings is None:
+        pin = home / PROJECT_REF_FILE
+        if pin.exists() or pin.is_symlink():
+            raise ValueError(f"Hermes runtime {home} already uses a trusted project manifest")
+        name = " ".join(workspace.name.split()) or "Repository"
+        if name.startswith("-"):
+            name = f"Repository {name}"
+        slug = re.sub(r"[^a-z0-9_-]+", "-", name.lower()).strip("-_")[:64] or "repository"
+        settings = {"slug": slug, "name": name, "board": "default"}
+        marker = home / PLAIN_REPOSITORY_FILE
+        if marker.parent.resolve() != marker.parent:
+            raise ValueError(f"Plain repository settings must be stored inside {home}")
+        write_runtime_json(marker, settings)
+    return register(workspace, settings)
+
+
+def verify_workspace_registration(workspace):
+    workspace = Path(workspace).resolve()
+    validate_git_workspace(workspace)
+    settings = plain_workspace(workspace)
+    if settings is None:
+        raise ValueError(f"No installed plain repository settings for {workspace}. Run ./install.sh init.")
+    return verify_registration(workspace, settings)
+
+
+def configured_board(workspace, *, home=None):
+    home = deployment_home(workspace) if home is None else Path(home)
+    settings = plain_workspace(workspace, home=home)
+    if settings is not None:
+        return settings["board"]
+    pin = home / PROJECT_REF_FILE
+    if pin.exists() or pin.is_symlink():
+        return load_manifest(workspace)["board"]
+    return ""
+
+
 def main():
-    actions = {"--board": lambda workspace: load_manifest(workspace)["board"],
+    actions = {"--board": configured_board,
                "--home": deployment_home, "--default-workspace": default_workspace,
                "--workspace": workspace_from_home}
     if len(sys.argv) != 3 or sys.argv[1] not in actions:

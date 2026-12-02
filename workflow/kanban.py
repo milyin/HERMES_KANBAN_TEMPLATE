@@ -23,7 +23,8 @@ from codex_session import Cancelled, RpcError, WorkflowError, app_server, read_r
 from components import (COMMIT, check_component_stack, check_components, component_plans, intake_components,
                         prepare_components, project_final, save_verified_components)
 from references import add_references, reference_url, write_references
-from repository import PR_PATTERN, command, git_evidence, github_repo, head_repository, prepare_workspace, read_pr, verify_pr_checkout
+from repository import (PR_PATTERN, command, git_evidence, github_repo, head_repository, prepare_native_workspace,
+                        prepare_workspace, read_pr, verify_native_worktree, verify_pr_checkout)
 
 
 SOURCE = Path(__file__).resolve().parent
@@ -91,7 +92,7 @@ def cli(*args):
 
 def codex_env(workspace=None):
     env = {**os.environ, "CODEX_HOME": str(hermes_home() / "codex"), "GIT_TERMINAL_PROMPT": "0"}
-    if project_pin().is_file():
+    if project_pin().is_file() or plain_repository_marker().is_file():
         for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
                     "HERMES_GITHUB_APP_CONFIG", "HERMES_GITHUB_APP_KEY"):
             env.pop(key, None)
@@ -309,6 +310,23 @@ def project_pin():
     return hermes_home() / "kanban-workflow" / "project-ref"
 
 
+def plain_repository_marker():
+    return hermes_home() / "kanban-workflow" / "plain-repository.json"
+
+
+def plain_repository_workspace(args):
+    marker = plain_repository_marker()
+    if not marker.exists() and not marker.is_symlink():
+        return None
+    from project import plain_workspace
+
+    workspace = project_workspace()
+    settings = plain_workspace(workspace, home=hermes_home())
+    if not settings or settings["board"] != args.board:
+        raise WorkflowError("This card is outside the configured single-repository board")
+    return workspace
+
+
 def project_manifest(args):
     pin = project_pin()
     if not pin.exists() and not pin.is_symlink():
@@ -389,7 +407,7 @@ def files_for_run(directory, run_id):
 
 
 def operator_session_command(args):
-    if project_pin().is_file():
+    if project_pin().is_file() or plain_repository_marker().is_file():
         return cli("connect", args.card, "--board", args.board)
     board = () if args.board == "default" else ("--board", args.board)
     return shlex.join(["./workflow/session.sh", args.card, *board])
@@ -405,7 +423,7 @@ def cmd_prepare(args):
     description_path = run_dir / "description.md"
     edit = shlex.join(["env", f"HERMES_HOME={hermes_home()}", "hermes", "kanban", *board, "edit", args.card])
     read_description = f"kanban_description=$(cat -- {shlex.quote(str(description_path))})"
-    emit({
+    prepared = {
         "intake_path": str(run_dir / "intake.json"),
         "description_path": str(description_path),
         "description_command": f'{read_description} && test -n "$kanban_description" && {edit} --body="$kanban_description"',
@@ -413,7 +431,11 @@ def cmd_prepare(args):
         "run_command": cli("run", args.card, run_id, *board),
         "session_command": cli("session", args.card, run_id, *board),
         "result_path": str(run_dir / "result.json"),
-    })
+    }
+    if plain_repository_workspace(args):
+        prepared.update(workspace_mode="single-repository", workspace_path=card["workspace_path"],
+                        worktree_branch=card.get("branch_name") or f"wt/{args.card}")
+    emit(prepared)
 
 
 def codex_model(card, comments, default):
@@ -455,7 +477,7 @@ def cmd_network_proxy(args):
     emit({"card": args.card, "next_managed_network_proxy": args.mode})
 
 
-def read_intake(path):
+def read_intake(path, *, plain=False):
     value = load(path)
     if not isinstance(value, dict):
         raise WorkflowError("Supply the task information in the intake JSON file")
@@ -467,6 +489,8 @@ def read_intake(path):
         return dict(instruction=instruction.strip(), deliverable=deliverable,
                     components=intake_components(value["components"], deliverable))
     keys = {"instruction", "repository", "branch", "pr", "deliverable"}
+    if plain and {"instruction", "deliverable"} <= set(value) <= keys:
+        value = {key: value.get(key) for key in keys}
     if set(value) != keys or not all(item is None or isinstance(item, str) for item in value.values()):
         raise WorkflowError("Intake needs instruction, repository, branch, pr, and deliverable fields")
     value = {key: (item or "").strip() or None for key, item in value.items()}
@@ -482,7 +506,20 @@ def codex_instruction(card, intake, work):
         "Report a concise factual summary and verification evidence. Use blocked if the task cannot be completed. "
         "List deliverable files as paths relative to the workspace.\n\n"
     )
-    if "components" in work:
+    if work.get("workspace_mode") == "single-repository":
+        instruction += (f"Use this Hermes card worktree on branch {work['push_branch']}. Read the repository's "
+                        "AGENTS.md when present. Keep the worktree on this branch, commit repository changes here, "
+                        "and leave the worktree clean. Set verification_checkout to null.\n")
+        if work["target"]:
+            destination = work.get("verified_pr") or work["initial_pr"]
+            if destination:
+                instruction += f"Update {destination} from this branch.\n"
+            else:
+                instruction += f"Publish this branch to {work['target']} and open a PR into {work['base_branch']}.\n"
+            instruction += "Return the PR URL.\n\n"
+        else:
+            instruction += "Keep the changes and verification local. Set pr_url to null.\n\n"
+    elif "components" in work:
         instruction += "Use the prepared Git checkouts at these workspace-relative paths for component work.\n"
         for component in work["components"]:
             path = Path(component["cwd"]).relative_to(work["cwd"])
@@ -507,7 +544,7 @@ def codex_instruction(card, intake, work):
         instruction += "This card uses a standalone scratch directory. Verify the requested deliverable directly.\n\n"
     if "components" not in work:
         instruction += "Set pull_requests to an empty list for this card.\n"
-    if work["target"]:
+    if work["target"] and work.get("workspace_mode") != "single-repository":
         pr = work.get("verified_pr") or work["initial_pr"]
         target = f"GitHub target {work['target']}, base branch {work['base_branch']}."
         if pr:
@@ -586,7 +623,13 @@ def finish(directory, work, thread_id, initial, report, operator_attached, conve
         return {"status": status, "summary": None if operator_attached else report["summary"],
                 "verification": None if operator_attached else report["verification"],
                 "metadata": evidence, "artifacts": artifacts, "conversation": conversation if operator_attached else None}
-    if work["repository"]:
+    plain = work.get("workspace_mode") == "single-repository"
+    if plain:
+        try:
+            native_worktree_evidence(work, evidence)
+        except WorkflowError as error:
+            return {"status": "blocked", "reason": str(error), "metadata": evidence, "artifacts": artifacts}
+    elif work["repository"]:
         evidence.update(git_evidence(workspace))
     if work["target"]:
         proposed = report.get("pr_url") if report and not operator_attached else None
@@ -598,13 +641,17 @@ def finish(directory, work, thread_id, initial, report, operator_attached, conve
         except (WorkflowError, OSError, ValueError, RuntimeError) as exc:
             return {"status": "blocked", "reason": str(exc), "metadata": evidence, "artifacts": artifacts}
         relative = Path(evidence["verification_checkout"]).relative_to(workspace.resolve())
-        save(directory / "work.json", {**work, "verified_pr": evidence["pr_url"],
-                                       "verification_checkout": str(relative) if relative.parts else None})
-    elif work["repository"]:
+        work = {**work, "verified_pr": evidence["pr_url"],
+                "verification_checkout": str(relative) if relative.parts else None}
+        if not plain:
+            save(directory / "work.json", work)
+    elif work["repository"] or plain:
         if evidence["local_changes"]:
             raise WorkflowError("Uncommitted files remain in the card workspace: " + ", ".join(evidence["local_changes"][:12]))
-        if evidence["unpushed_commits"] != 0:
+        if not plain and evidence["unpushed_commits"] != 0:
             raise WorkflowError("The Git checkout contains unpushed commits or their remote state is unknown")
+    if plain:
+        save(directory / "work.json", {**work, "verified_head_sha": evidence["head_sha"]})
 
     return {
         "status": "needs_assessment" if operator_attached and not work["target"] else "ready",
@@ -614,6 +661,15 @@ def finish(directory, work, thread_id, initial, report, operator_attached, conve
         "artifacts": artifacts,
         "conversation": conversation if operator_attached else None,
     }
+
+
+def native_worktree_evidence(work, evidence):
+    workspace = Path(work["cwd"])
+    branch = work["push_branch"]
+    evidence.update(workspace_mode="single-repository", repository=work["repository"], worktree_branch=branch,
+                    starting_head_sha=work.get("starting_head_sha"))
+    verify_native_worktree(workspace, work["source_workspace"], branch)
+    evidence.update(git_evidence(workspace))
 
 
 def collect_verified_prs(evidence):
@@ -755,17 +811,23 @@ def cmd_run(args):
             kind = card["workspace_kind"]
             if kind not in ("scratch", "worktree"):
                 raise WorkflowError("Choose a Hermes scratch or worktree workspace for this card")
-            intake = read_intake(run_dir / "intake.json")
             workspace = Path(card["workspace_path"]).resolve(strict=True)
             previous = load(directory / "work.json")
-            manifest = project_manifest(args)
+            source = plain_repository_workspace(args)
+            manifest = project_manifest(args) if source is None else None
+            intake = read_intake(run_dir / "intake.json", plain=source is not None)
             if manifest and not (
                 workspace.is_relative_to(hermes_home() / "kanban")
                 or workspace == project_workspace() / ".worktrees" / args.card
             ):
                 raise WorkflowError("Use the project's isolated Hermes card workspace for component builds")
-            specs = component_specs(intake, manifest)
-            if specs is None:
+            specs = component_specs(intake, manifest) if source is None else None
+            if source is not None:
+                if kind != "worktree":
+                    raise WorkflowError("Choose a native worktree for this single-repository card")
+                branch = card.get("branch_name") or f"wt/{args.card}"
+                work = prepare_native_workspace(workspace, source, branch, intake, previous)
+            elif specs is None:
                 if previous and "components" in previous:
                     raise WorkflowError("The saved session uses a component plan")
                 work = prepare_workspace(workspace, kind, args.card, intake, previous)
@@ -900,7 +962,18 @@ def cmd_inspect(args):
             evidence["pr_problem"] = str(exc)
         emit(evidence)
         return
-    if work["repository"]:
+    if work.get("workspace_mode") == "single-repository":
+        try:
+            native_worktree_evidence(work, evidence)
+            if evidence["local_changes"]:
+                raise WorkflowError("The native worktree has uncommitted changes")
+            if work.get("verified_head_sha") and evidence["head_sha"] != work["verified_head_sha"]:
+                raise WorkflowError("The worktree head changed after the verified handoff")
+        except WorkflowError as error:
+            evidence["workspace_problem"] = str(error)
+            emit(evidence)
+            return
+    elif work["repository"]:
         evidence.update(git_evidence(workspace))
     if work["target"]:
         try:

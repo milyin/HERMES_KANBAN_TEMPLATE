@@ -1,8 +1,14 @@
 # Deploy a Hermes Kanban project
 
-The **project workspace** is the Git repository where you keep the project's goals, rules, and `hermes-project.json`. Its manifest lists the component repositories where agents work on code. Hermes registers the workspace checkout as the primary folder for the shared board.
+## Use an ordinary repository
 
-The **trusted workspace branch** is the branch of that repository from which Hermes reads the manifest and governing documents. Choose the branch whose rules you want the agents to follow. For example, selecting `main` uses the last fetched commit at `origin/main`. Each component repository can have its own development branch.
+Select the Git checkout that contains the code. The installer configures the board’s default working directory and the native project’s primary folder to that checkout. Hermes creates one linked worktree of the repository per worktree card, at `<repository>/.worktrees/<card-id>/`. The card checkout uses the source revision at the time Hermes creates it. A first commit is necessary for Git to create a worktree.
+
+Use the conventional `AGENTS.md` for repository guidance if you have it. The installer requires no harness-specific files and adds no policy or ignore rules to an existing checkout. Local work can proceed without an origin, GitHub credentials, or a component list. The Architect saves reports under `$HERMES_HOME/project-state/`. GitHub PR delivery requires a GitHub remote and the relevant authentication. An ordinary checkout alone grants no automated merge authority.
+
+## Optional manifest-based projects
+
+Existing deployments with a pinned manifest keep their multi-repository workflow. For an explicit manifest installation, use `./install.sh init ../my-workspace --project-ref refs/remotes/origin/BRANCH`. In this mode the workspace is a separate project-definition repository and the selected ref supplies the governing documents. The following manifest settings apply to that mode.
 
 ## Commit the project manifest
 
@@ -57,11 +63,7 @@ Push the manifest, ignore patterns, and documents to the governing branch and fe
 
 ## Initialize and check
 
-Run the [guided installer](../INSTALLATION.md), or start `./install.sh` from the template checkout. When setup finds a project workspace inside the installation directory, it shows the full path and asks whether to use it. Declining removes that checkout from consideration for the rest of the run.
-
-To download a workspace, enter its GitHub repository, confirm the destination directory, then confirm the trusted workspace branch. The destination defaults to a directory named after the repository inside the installation directory. If you declined that path, the wizard suggests another one. It can reuse an empty directory or a checkout of the requested repository. The trusted branch must contain `hermes-project.json`; the installer saves your choice for future runs. You can also create a new workspace repository from the wizard.
-
-For explicit initialization from the template checkout, supply the workspace path. By default, `init` uses the branch named by `refs/remotes/origin/HEAD`, or `refs/remotes/origin/main` if the origin default ref is absent. Use `--project-ref refs/remotes/origin/BRANCH` to select a different governing branch for a new deployment. Add `--non-interactive` to use defaults for new settings.
+For ordinary repository setup run the [guided installer](../INSTALLATION.md), or initialize explicitly from the template checkout. When setup finds a local Git checkout, it offers the path. Declining a checkout excludes it from further download choices. For downloads, confirm the destination and branch. Use `--non-interactive` for defaults on an explicit initialization.
 
 ```sh
 ./install.sh init ../my-workspace

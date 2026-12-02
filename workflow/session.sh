@@ -24,7 +24,8 @@ for argument in "$@"; do
         --board|--board=*) board_option=1 ;;
     esac
 done
-if [[ -z "$board_option" && -z ${HERMES_KANBAN_BOARD-} && -f "$workflow_home/kanban-workflow/project-ref" ]]; then
+if [[ -z "$board_option" && -z ${HERMES_KANBAN_BOARD-} ]] &&
+   [[ -f "$workflow_home/kanban-workflow/project-ref" || -f "$workflow_home/kanban-workflow/plain-repository.json" ]]; then
     workspace=$(python3 "$template/scripts/project.py" --workspace "$workflow_home")
     HERMES_KANBAN_BOARD=$(python3 "$template/scripts/project.py" --board "$workspace")
     export HERMES_KANBAN_BOARD

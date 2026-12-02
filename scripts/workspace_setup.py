@@ -1,10 +1,8 @@
 """Acquire a project workspace checkout alongside the template."""
 # Copyright (c) 2026
 
-import json
 import os
 from pathlib import Path
-import re
 import shlex
 import shutil
 import stat
@@ -13,8 +11,7 @@ import tempfile
 import unicodedata
 
 from project import (
-    HOME_NAME, MANIFEST_FILE, approved_file, approved_manifest, deployment_home, github_repo, parse_manifest, run_git,
-    require_dedicated_install_parent, validate_checkout, validate_workspace,
+    HOME_NAME, deployment_home, github_repo, run_git, require_dedicated_install_parent, validate_git_workspace,
 )
 
 
@@ -66,13 +63,20 @@ def download_destination(parent, value, excluded):
     return destination
 
 
+def validate_download_checkout(checkout, url):
+    validate_git_workspace(checkout)
+    origin = run_git(checkout, "config", "--local", "--get", "remote.origin.url")
+    if origin.returncode or github_repo(origin.stdout.rstrip("\n")) != github_repo(url):
+        raise ValueError(f"{checkout} must have origin {github_repo(url)}")
+
+
 def destination_state(destination, url):
     if not destination.exists():
         return "missing"
     if not any(destination.iterdir()):
         return "empty"
     try:
-        validate_checkout(destination, url)
+        validate_download_checkout(destination, url)
     except ValueError as error:
         raise ValueError(f"Workspace destination {destination} is occupied by a different checkout or files.") from error
     return "checkout"
@@ -146,29 +150,20 @@ def align_existing_checkout(checkout, ref, revision):
     return None
 
 
-def verify_download(checkout, destination, select_ref, home, *, fresh):
+def checkout_download_branch(checkout, destination, select_ref, *, fresh):
     ref = select_ref(checkout, destination)
-    manifest, revision = approved_manifest(checkout, ref=ref)
-    for doc in manifest.get("authoritative_docs", []):
-        approved_file(checkout, revision, doc)
-    preserved = None
+    if ref is None:
+        return
+    result = run_git(checkout, "rev-parse", "--verify", f"{ref}^{{commit}}")
+    if result.returncode:
+        raise ValueError(f"Could not resolve fetched branch {ref}")
     if fresh:
         branch = ref.removeprefix(ORIGIN_REFS)
         subprocess.run(["git", "-C", str(checkout), "switch", "-C", branch, "--track", ref], check=True)
     else:
-        policy_repo = manifest["workspace"]
-        validate_checkout(checkout, policy_repo.get("source_url", policy_repo["url"]))
-        preserved = align_existing_checkout(checkout, ref, revision)
+        preserved = align_existing_checkout(checkout, ref, result.stdout.strip())
         if preserved:
-            print(f"Keeping the local work in {checkout} because {preserved}. "
-                  f"Hermes will use {ref} as the trusted workspace branch.")
-    try:
-        validate_workspace(checkout, manifest, home=home)
-    except ValueError as error:
-        if preserved:
-            raise ValueError(f"{error} Choose a new or empty destination to check out {ref} separately.") from error
-        raise
-    return ref
+            print(f"Keeping the current checkout at {checkout} because {preserved}.")
 
 
 def publish_download(checkout, destination, empty):
@@ -203,10 +198,10 @@ def clone_workspace(parent, url, select_ref, *, ask=None, excluded=()):
     parent = Path(parent).resolve(strict=True)
     require_dedicated_install_parent(parent / HOME_NAME)
     destination, state = choose_download_destination(parent, url, ask, excluded)
-    home = deployment_home(destination, external=True)
+    deployment_home(destination, external=True)
     if state == "checkout":
         print(f"Fetching origin branches in the existing checkout at {destination}. Local work is preserved.")
-        validate_checkout(destination, url)
+        validate_download_checkout(destination, url)
         subprocess.run(
             ["git", "-C", str(destination), "fetch", "--prune", "--no-prune-tags", "--no-tags",
              "--no-recurse-submodules", "origin",
@@ -216,52 +211,31 @@ def clone_workspace(parent, url, select_ref, *, ask=None, excluded=()):
         # A single-branch checkout can lack origin/HEAD. Refresh the symbolic
         # default where the remote declares one, without changing the local HEAD.
         run_git(destination, "remote", "set-head", "origin", "--auto")
-        return destination, verify_download(destination, destination, select_ref, home, fresh=False)
+        checkout_download_branch(destination, destination, select_ref, fresh=False)
+        return destination
 
     empty = destination.lstat() if state == "empty" else None
     print(f"Cloning {repo} into {destination}")
     with tempfile.TemporaryDirectory(dir=parent, prefix=".workspace-") as temporary:
         checkout = Path(temporary) / "repository"
         subprocess.run(["git", "clone", "--no-checkout", "--", url, str(checkout)], check=True)
-        ref = verify_download(checkout, destination, select_ref, home, fresh=True)
+        checkout_download_branch(checkout, destination, select_ref, fresh=True)
         deployment_home(destination, external=True)
         publish_download(checkout, destination, empty)
-    return destination, ref
+    return destination
 
 
-def seed_workspace(checkout, repo, name):
-    slug = re.sub(r"[^a-z0-9_-]+", "-", github_repo(repo).split("/", 1)[1]).strip("-_")[:64] or "workspace"
-    manifest = {
-        "version": 1,
-        "slug": slug,
-        "name": name,
-        "board": "default",
-        "workspace": {"url": repo, "base_branch": "main"},
-        "authoritative_docs": ["HERMES.md", "AGENTS.md"],
-    }
-    contents = json.dumps(manifest, indent=2) + "\n"
-    parse_manifest(contents)
+def seed_workspace(checkout, name):
     subprocess.run(["git", "init", "--template=", "--initial-branch=main", str(checkout)], check=True)
-    files = {
-        MANIFEST_FILE: contents,
-        ".gitignore": "/.hermes-local/\n/.worktrees/\n",
-        "README.md": f"# {name}\n\nThis repository holds the Hermes project manifest and workspace guidance.\n",
-        "HERMES.md": (
-            f"# {name} project guidance\n\n"
-            "Record the project's goals, component responsibilities, and verification commands here.\n"
-            "Use the project board to track planned work and record decisions alongside the relevant cards.\n"
-        ),
-        "AGENTS.md": (
-            "# Workspace guidance\n\n"
-            "Read HERMES.md for project guidance and hermes-project.json for the configured repositories.\n"
-            "Follow the instructions in each component repository when working there.\n"
-        ),
-    }
-    for path, content in files.items():
-        (checkout / path).write_text(content, encoding="utf-8")
-    subprocess.run(["git", "-C", str(checkout), "add", "--force", "--", *files], check=True)
+    (checkout / "AGENTS.md").write_text(
+        f"# {name} workspace\n\n"
+        "Record this project's goals, repository responsibilities, and verification commands here.\n"
+        "Follow each repository's own guidance when working in it.\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(checkout), "add", "--force", "--", "AGENTS.md"], check=True)
     subprocess.run(
-        ["git", "-C", str(checkout), "-c", "core.hooksPath=/dev/null", "commit", "-m", "Initialize Hermes project workspace"],
+        ["git", "-C", str(checkout), "-c", "core.hooksPath=/dev/null", "commit", "-m", "Add workspace guidance"],
         check=True,
     )
 
@@ -274,7 +248,7 @@ def create_workspace(parent, repo, name, visibility):
         raise ValueError("Install and sign in to the GitHub CLI (gh) before creating a workspace repository.")
     with tempfile.TemporaryDirectory(dir=parent, prefix=".workspace-") as temporary:
         checkout = Path(temporary) / "repository"
-        seed_workspace(checkout, repo, name)
+        seed_workspace(checkout, name)
         destination_for(parent, repo)
         checkout.rename(destination)
 
@@ -289,8 +263,5 @@ def create_workspace(parent, repo, name, visibility):
             f"GitHub repository creation or initial push failed. The initial commit is at {destination}. "
             f"Check whether {repo} was created, set its origin if needed, and run {push} before retrying setup."
         )
-    ref = ORIGIN_REFS + "main"
-    if run_git(destination, "show-ref", "--verify", "--quiet", ref).returncode:
-        subprocess.run(["git", "-C", str(destination), "fetch", "origin", "main"], check=True)
-    approved_manifest(destination, ref=ref)
-    return destination, ref
+    validate_download_checkout(destination, repo)
+    return destination

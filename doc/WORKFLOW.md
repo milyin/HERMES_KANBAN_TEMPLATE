@@ -2,6 +2,10 @@
 
 The workflow uses the standard Hermes dispatcher and one card from development through review. It supports repository work, PRs, and tasks with other deliverables. The repository contains reusable configuration and launch scripts. A GitHub-backed workspace supplies the governing project policy. Each card identifies the work and its deliverables.
 
+## Worktree cards in an ordinary repository
+
+The board uses the selected source checkout as its default working directory. Hermes creates a linked Git worktree for a card and launches the assigned worker there. The Developer runs Codex in that worktree, following the repository’s `AGENTS.md` and the card. The Reviewer checks the same repository and recorded commit. A local result can go through review without a remote. The multi-repository component and host publication procedures below apply to installations explicitly configured with a project manifest.
+
 ## Profiles
 
 | Hermes profile | Work performed |
@@ -19,7 +23,7 @@ In a standalone deployment, the operator creates a free-form card in the Kanban 
 
 Use the native Hermes worktree when the card has one. Otherwise, use the Hermes scratch directory and clone the repository there if needed. Hermes owns workspace cleanup. Store Codex session state outside the workspace and preserve deliverables as card attachments or durable links before completion.
 
-## Project-linked work
+## Manifest-based multi-repository work
 
 The Architect creates unassigned Triage cards from the profile that owns the Hermes project registry. The board and cards are shared. Workers receive the card's resolved workspace. The Coordinator admits work according to the project's quota windows and dependency order. Cards can combine PR-producing repositories and pinned, read-only consumer checkouts in the same test run. Record the tested revisions separately for each repository.
 

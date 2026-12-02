@@ -94,6 +94,92 @@ class ExternalLayoutTest(unittest.TestCase):
         self.assertTrue((self.home / "kanban" / "boards" / self.policy["board"] / "kanban.db").is_file())
         self.assertFalse((self.workspace / ".hermes-local").exists())
 
+    def setup_plain_workspace(self):
+        workspace = self.parent / "Plain Git Repository"
+        checkout(workspace, "example/plain")
+        git(workspace, "remote", "remove", "origin")
+        (workspace / "AGENTS.md").write_text("# Repository guide\n\nRun the ordinary project tests.\n")
+        git(workspace, "add", "AGENTS.md")
+        git(workspace, "commit", "-m", "Document repository workflow")
+        (workspace / "local-note.txt").write_text("Preserve local work.\n")
+        with project.installation_lock(workspace, external=True) as home:
+            project.bind_workspace(workspace, home)
+        return workspace
+
+    def test_plain_repository_registers_and_sets_board_without_manifest_or_ignore_file(self):
+        workspace = self.setup_plain_workspace()
+        expected = {"name": workspace.name, "slug": "plain-git-repository", "board": "default"}
+        before = git(workspace, "status", "--porcelain")
+        with patch.object(project, "register", return_value="p_plain") as register, \
+                patch.object(project, "verify_registration", return_value="p_plain") as verify:
+            self.assertEqual("p_plain", project.register_workspace(workspace))
+            self.assertEqual("p_plain", project.verify_workspace_registration(workspace))
+            register.assert_called_once_with(workspace, expected)
+            verify.assert_called_once_with(workspace, expected)
+        self.assertEqual(expected, project.plain_workspace(workspace))
+        self.assertEqual("default", project.configured_board(workspace))
+        self.assertEqual(before, git(workspace, "status", "--porcelain"))
+        self.assertEqual("", git(workspace, "remote"))
+        for path in (".gitignore", ".worktrees", project.MANIFEST_FILE):
+            self.assertFalse((workspace / path).exists())
+        self.assertFalse((self.home / project.PROJECT_REF_FILE).exists())
+
+        self.copy_shell_launch_files()
+        user_home = self.parent / "user home"
+        user_home.mkdir()
+        env = {"HOME": str(user_home), "SHELL": "/bin/bash", "PATH": os.environ.get("PATH", os.defpath)}
+        launch = subprocess.run(
+            ["bash", str(self.template / "env.sh"), "--deployment-root", str(self.parent)],
+            input='printf "%s\\n" "$PWD" "$HERMES_KANBAN_WORKSPACE" "$HERMES_KANBAN_BOARD"; exit\n',
+            env=env, text=True, capture_output=True, check=True,
+        )
+        self.assertEqual([str(self.parent), str(workspace), "default"], launch.stdout.splitlines())
+
+    @unittest.skipUnless(os.environ.get("TEST_HERMES_PROJECT_CLI") == "1", "requires installed Hermes CLI")
+    def test_native_plain_board_uses_repository_for_worktree_card(self):
+        workspace = self.setup_plain_workspace()
+        profile = self.home / "profiles" / "architect"
+        profile.mkdir(parents=True)
+        for directory in (self.home, profile):
+            (directory / "config.yaml").write_text("security:\n  allow_lazy_installs: false\n")
+        project_id = project.register_workspace(workspace)
+        self.assertEqual(project_id, project.verify_workspace_registration(workspace))
+        card = json.loads(project.hermes(
+            workspace, "kanban", "--board", "default", "create", "--json", "--triage",
+            "--assignee", "coordinator", "Verify plain worktree", profile="architect", capture=True,
+        ))
+        self.assertEqual(project_id, card["project_id"])
+        worktree = workspace / ".worktrees" / card["id"]
+        self.assertEqual(worktree, Path(card["workspace_path"]))
+        if native_python := os.environ.get("TEST_HERMES_NATIVE_PYTHON"):
+            # Optional dependency interpreter for exercising Hermes's dispatcher resolver without starting a worker.
+            resolve = """import os
+import sys
+if source := os.environ.get("TEST_HERMES_NATIVE_SOURCE"):
+    sys.path.insert(0, source)
+from hermes_cli.kanban_db import get_task
+from hermes_cli.kanban_db_connect import connect_closing
+from hermes_cli.kanban_db_workspace import resolve_workspace
+with connect_closing(board="default") as db:
+    task = get_task(db, sys.argv[1])
+    print(resolve_workspace(task, board="default"))
+"""
+            resolved = subprocess.run(
+                [native_python, "-I", "-B", "-c", resolve, card["id"]], env=project.environment(workspace),
+                cwd=workspace, text=True, capture_output=True,
+            )
+            self.assertEqual(0, resolved.returncode, resolved.stderr)
+            self.assertEqual(worktree, Path(resolved.stdout.strip()))
+            self.assertEqual((workspace / "AGENTS.md").read_bytes(), (worktree / "AGENTS.md").read_bytes())
+            source_git = git(workspace, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            self.assertEqual(source_git, git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+            self.assertEqual(card["branch_name"], git(worktree, "branch", "--show-current"))
+            for path in ("local-note.txt", ".gitignore", project.MANIFEST_FILE):
+                self.assertFalse((worktree / path).exists())
+            self.assertEqual("", git(worktree, "remote"))
+        self.assertFalse((workspace / ".gitignore").exists())
+        self.assertFalse((workspace / project.MANIFEST_FILE).exists())
+
     def test_dashboard_defaults_and_shell_select_the_same_external_deployment(self):
         self.initialize_external()
         for source in (".hermes-env.sh", "scripts/project.py", "scripts/hermes_dashboard.py", "workflow/session.sh"):

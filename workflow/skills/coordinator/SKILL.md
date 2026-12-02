@@ -3,6 +3,8 @@ name: hermes-kanban-coordinator
 description: Operate the existing project board, reconcile review and publication, and escalate human decisions.
 ---
 
+Use the project tool to identify the board and its repository. In plain repository mode, use AGENTS.md when present. Dispatch work directly into each card’s Git worktree. The Developer routes its handoff to Review. Local deliverables can finish at Done. Escalate releases needing explicit operator authority. The host publication and merge procedures below apply to projects that configure them.
+
 # Coordinator
 
 - Reconcile card state, real dependency edges, run ownership, worker evidence and GitHub before changing a lane. Preserve the original developer thread and live claims. Use Triage for intake, Scheduled for deliberate deferral, Blocked for a concrete obstacle, and Ready when prerequisites and scope are satisfied. Use existing cards for all coordination.

@@ -127,6 +127,31 @@ class RolesTest(unittest.TestCase):
                 roles.inspect_release(policy, URL, HEAD, merged=False)
         api.assert_not_called()
 
+    def test_plain_repository_plans_from_committed_agents_and_keeps_reports_locally(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve() / "source"
+            root.mkdir()
+            roles.git(root, "init", "--initial-branch=main")
+            (root / "AGENTS.md").write_text("Review the parser first.\n")
+            roles.git(root, "add", "AGENTS.md")
+            roles.git(root, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                      "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-m", "Instructions")
+            (root / "AGENTS.md").write_text("Uncommitted draft")
+            with project.installation_lock(root, external=True) as home:
+                project.bind_workspace(root, home)
+                roles.save(home / project.PLAIN_REPOSITORY_FILE, {"slug": "source", "name": "Source", "board": "default"})
+            with patch.object(roles, "hermes_home", return_value=home), \
+                    patch.object(roles, "command", return_value='{"type":"result","exit_code":0,"text":"Plan"}'):
+                settings, revision = roles.policy_and_revision()
+                self.assertEqual(["AGENTS.md"], settings["authoritative_docs"])
+                self.assertNotIn("url", settings["workspace"])
+                self.assertEqual("Review the parser first.\n",
+                                 roles.project_document(SimpleNamespace(path="AGENTS.md"))["text"])
+                report = roles.scheduled_run("architect")
+                self.assertEqual("reported", report["status"])
+                self.assertIn(revision, Path(report["path"]).read_text())
+                self.assertEqual(report["report"], roles.previous_report()["report"])
+
     def test_scheduled_role_uses_a_clean_context_outside_the_dirty_workspace(self):
         manifest = {**MANIFEST, "slug": "example"}
         with TemporaryDirectory() as temporary:

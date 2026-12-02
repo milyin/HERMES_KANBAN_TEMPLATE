@@ -14,7 +14,7 @@ import socket
 import subprocess
 import sys
 
-from project import PROJECT_REF_FILE, bound_workspace, default_workspace, deployment_home, environment, load_manifest
+from project import bound_workspace, configured_board, default_workspace, deployment_home, environment
 
 
 HOST = "127.0.0.1"
@@ -97,9 +97,7 @@ def start_dashboard(workspace, home, port, log):
         return
 
     env = environment(workspace, home=home)
-    board = os.environ.get("HERMES_KANBAN_BOARD")
-    if not board and (home / PROJECT_REF_FILE).is_file():
-        board = load_manifest(workspace)["board"]
+    board = os.environ.get("HERMES_KANBAN_BOARD") or configured_board(workspace, home=home)
     if board:
         env["HERMES_KANBAN_BOARD"] = board
     env["HERMES_DASHBOARD_FILES_ROOT"] = str(workspace)

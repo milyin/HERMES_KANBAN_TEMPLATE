@@ -84,46 +84,40 @@ class InstallerWizardTest(unittest.TestCase):
             self.assertEqual(0, install.main(argv))
         return prompt, install_call, output.getvalue()
 
-    def test_discovers_manifest_on_feature_origin_ref_and_confirms_defaults(self):
+    def test_discovers_plain_git_checkout_without_origin_and_offers_reuse(self):
+        git(self.workspace, "remote", "remove", "origin")
         self.assertFalse((self.workspace / project.MANIFEST_FILE).exists())
-        project_refs = install.project_refs
+        validate_git_workspace = install.validate_git_workspace
 
         def discover(workspace):
             self.assertTrue(sys.stdout.getvalue().startswith("Hermes Kanban setup\n"))
-            return project_refs(workspace)
+            return validate_git_workspace(workspace)
 
-        with patch.object(install, "project_refs", side_effect=discover):
-            prompt, install_call, output = self.run_installer([], ("", "refs/heads/main", ""))
-        self.assertIn(str(self.workspace), prompt.call_args_list[0].args[0])
-        self.assertIn("(yes/no) [yes]", prompt.call_args_list[0].args[0])
-        self.assertIn(self.ref, prompt.call_args_list[1].args[0])
-        self.assertEqual(3, prompt.call_count)
-        self.assertIn("The workspace directory holds project goals, rules", output)
+        with patch.object(install, "validate_git_workspace", side_effect=discover):
+            prompt, install_call, output = self.run_installer([], ("",))
+        self.assertIn(f"{self.workspace} (yes/no) [yes]", prompt.call_args.args[0])
+        self.assertEqual(1, prompt.call_count)
+        self.assertIn("Your Git repository supplies the code and AGENTS.md instructions for card worktrees.", output)
+        self.assertIn(f"Card worktrees will use {self.workspace}.", output)
         self.assertIn(f"{self.template.parent} is the local Hermes instance root", output)
         self.assertIn(".hermes-local/ directory stores the runtime and state", output)
         self.assertIn(f"{self.template.name}/ holds the workflow, profiles, and skills shared across projects", output)
-        self.assertIn("example/workspace", output)
-        self.assertIn("a fetched origin branch of this workspace repository", output)
-        self.assertIn("committed manifest and project guidance govern", output)
-        self.assertIn("pushed to this branch, and fetched here", output)
-        self.assertIn("component repository branches separately", output)
-        install_call.assert_called_once_with(self.workspace, MANIFEST, "init", False, False, self.ref)
+        install_call.assert_called_once_with(self.workspace, None, "init", False, False, None)
 
     def test_bootstrap_handoff_skips_intro_and_still_offers_detected_path(self):
-        prompt, install_call, output = self.run_installer([], ("", ""), managed=True)
+        prompt, install_call, output = self.run_installer([], ("",), managed=True)
         self.assertNotIn("Hermes Kanban setup", output)
         self.assertNotIn("stores the runtime and state", output)
-        self.assertIn(f"{self.workspace} (yes/no) [yes]", prompt.call_args_list[0].args[0])
-        install_call.assert_called_once_with(self.workspace, MANIFEST, "init", False, False, self.ref)
+        self.assertIn(f"{self.workspace} (yes/no) [yes]", prompt.call_args.args[0])
+        install_call.assert_called_once_with(self.workspace, None, "init", False, False, None)
 
-    def test_existing_deployment_keeps_its_pinned_ref(self):
+    def test_existing_manifest_deployment_keeps_its_pinned_ref_without_prompting(self):
         git(self.workspace, "update-ref", "refs/remotes/origin/main", self.ref)
         pin = self.workspace / project.HOME_NAME / project.PROJECT_REF_FILE
         pin.parent.mkdir(parents=True)
         pin.write_text(self.ref + "\n")
-        prompt, install_call, _ = self.run_installer([], ("", "main", "project/definition"))
-        self.assertIn(self.ref, prompt.call_args_list[1].args[0])
-        self.assertEqual(3, prompt.call_count)
+        prompt, install_call, _ = self.run_installer([], ("",))
+        self.assertEqual(1, prompt.call_count)
         install_call.assert_called_once_with(self.workspace, MANIFEST, "init", False, False, self.ref)
 
     def test_rejecting_detected_workspace_allows_standalone(self):
@@ -142,16 +136,13 @@ class InstallerWizardTest(unittest.TestCase):
         if case_alias.exists():
             rejected.append(case_alias)
         downloaded = self.workspace.parent / "downloaded"
-        downloaded_ref = "refs/remotes/origin/governing"
-
         def clone(parent, url, select_ref, *, ask, excluded):
             self.assertEqual(self.workspace.parent, parent)
             self.assertEqual("https://github.com/Other/Project.git", url)
             self.assertEqual({self.template, self.workspace}, excluded)
             git(parent, "clone", "--branch", "project/definition", str(self.workspace), str(downloaded))
             git(downloaded, "remote", "set-url", "origin", url)
-            git(downloaded, "update-ref", downloaded_ref, "HEAD")
-            return downloaded, downloaded_ref
+            return downloaded
 
         prompt, install_call, _ = self.run_installer(
             [], ("no", *map(str, rejected), "", "Other/Project"), clone=clone,
@@ -161,19 +152,19 @@ class InstallerWizardTest(unittest.TestCase):
             self.assertIn("[clone]", call.args[0])
             self.assertNotIn(str(self.workspace), call.args[0])
         self.assertNotIn("[", prompt.call_args_list[-1].args[0])
-        install_call.assert_called_once_with(downloaded, MANIFEST, "init", False, False, downloaded_ref)
+        install_call.assert_called_once_with(downloaded, None, "init", False, False, None)
 
-    def test_falls_back_to_first_fetched_manifest_branch_in_refname_order(self):
+    def test_download_falls_back_to_first_origin_branch_in_refname_order(self):
         first = "refs/remotes/origin/earlier"
+        git(self.workspace, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+        git(self.workspace, "update-ref", "-d", "refs/remotes/origin/main")
         git(self.workspace, "update-ref", first, self.ref)
-        prompt, install_call, output = self.run_installer([], ("yes", ""))
-        self.assertIn(first, output)
-        self.assertIn(self.ref, output)
-        self.assertIn(f"[{first}]", prompt.call_args_list[1].args[0])
-        install_call.assert_called_once_with(self.workspace, MANIFEST, "init", False, False, first)
+        with patch("builtins.input", return_value="") as prompt, redirect_stdout(StringIO()):
+            self.assertEqual(first, install.select_download_ref(self.workspace, self.workspace))
+        self.assertIn("[earlier]", prompt.call_args.args[0])
 
-    def test_standalone_is_default_with_no_sibling_manifest(self):
-        git(self.workspace, "update-ref", "-d", self.ref)
+    def test_standalone_is_default_with_no_sibling_git_checkout(self):
+        (self.workspace / ".git").rename(self.workspace / ".git-fixture")
         prompt, install_call, _ = self.run_installer([], ("",))
         self.assertIn("[standalone]", prompt.call_args.args[0])
         install_call.assert_called_once_with(self.template, None, "init", False, True, None)
@@ -194,21 +185,31 @@ class InstallerWizardTest(unittest.TestCase):
                 prompt.assert_not_called()
                 install_call.assert_called_once_with(self.workspace, MANIFEST, mode, False, False, self.ref)
 
-    def test_explicit_commands_skip_workspace_prompt(self):
-        git(self.workspace, "update-ref", "refs/remotes/origin/main", self.ref)
+    def test_explicit_init_only_uses_manifest_when_requested(self):
         git(self.workspace, "checkout", "project/definition")
-        for mode, option, requested in (
-            ("init", ("--project-ref", self.ref), self.ref),
-            ("init", ("--non-interactive",), "refs/remotes/origin/main"),
-            ("update", (), "refs/remotes/origin/main"),
-            ("check", (), "refs/remotes/origin/main"),
+        for options, manifest, ref in (
+            (["--non-interactive"], None, None),
+            (["--project-ref", self.ref], MANIFEST, self.ref),
         ):
-            with self.subTest(mode=mode, option=option):
-                prompt, install_call, _ = self.run_installer([mode, str(self.workspace), *option])
+            with self.subTest(options=options):
+                prompt, install_call, _ = self.run_installer(["init", str(self.workspace), *options])
                 prompt.assert_not_called()
                 install_call.assert_called_once_with(
-                    self.workspace, MANIFEST, mode, "--non-interactive" in option, False, requested,
+                    self.workspace, manifest, "init", "--non-interactive" in options, False, ref,
                 )
+
+    def test_implicit_update_and_check_use_a_bound_plain_checkout(self):
+        with project.installation_lock(self.workspace, external=True) as home:
+            project.bind_workspace(self.workspace, home)
+            (home / project.PLAIN_REPOSITORY_FILE).write_text(json.dumps({
+                "slug": "workspace", "name": "Workspace", "board": "default",
+            }))
+        git(self.workspace, "checkout", "project/definition")
+        for mode in ("update", "check"):
+            with self.subTest(mode=mode):
+                prompt, install_call, _ = self.run_installer([mode])
+                prompt.assert_not_called()
+                install_call.assert_called_once_with(self.workspace, None, mode, False, False, None)
 
 
 class DashboardSetupTest(unittest.TestCase):
@@ -336,6 +337,32 @@ class InstallRootLauncherTest(unittest.TestCase):
             self.assertIsNone(install.install_root_launcher(self.workspace, self.home))
         self.assertTrue(self.launcher.is_symlink())
         self.assertEqual("other content\n", other.read_text())
+
+    def test_plain_init_binds_runtime_and_registers_existing_git_checkout(self):
+        git(self.workspace, "init", "-b", "main")
+
+        def register_workspace(workspace):
+            self.assertEqual(self.workspace, workspace)
+            self.assertEqual(self.workspace, project.bound_workspace(self.home))
+            (self.home / project.PLAIN_REPOSITORY_FILE).write_text(json.dumps({
+                "slug": "workspace", "name": "Workspace", "board": "default",
+            }))
+            return "plain-project"
+
+        with ExitStack() as stack:
+            for name in ("check_prerequisites", "check_hermes_features", "initialize_workflow", "refresh_workflow", "hermes"):
+                stack.enter_context(patch.object(install, name))
+            registration = stack.enter_context(patch.object(install, "register_workspace", side_effect=register_workspace))
+            manifest_repos = stack.enter_context(patch.object(install, "prepare_repositories"))
+            stack.enter_context(redirect_stdout(StringIO()))
+            install.install(self.workspace, None, "init", True, False, None)
+        registration.assert_called_once_with(self.workspace)
+        manifest_repos.assert_not_called()
+        for path in (".gitignore", project.MANIFEST_FILE):
+            self.assertFalse((self.workspace / path).exists())
+        self.assertFalse((self.home / project.PROJECT_REF_FILE).exists())
+        self.assertTrue(self.launcher.is_file())
+        self.assertTrue(self.update_launcher.is_file())
 
     def test_project_init_and_update_install_both_launchers(self):
         for mode in ("init", "update"):

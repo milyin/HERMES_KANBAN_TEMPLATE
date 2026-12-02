@@ -49,9 +49,27 @@ def workspace():
 
 
 def policy_and_revision():
-    from project import approved_manifest
+    from project import approved_manifest, github_repo as github_identity, plain_workspace, run_git
 
-    manifest, revision = approved_manifest(workspace())
+    root = workspace()
+    metadata = plain_workspace(root)
+    if metadata is None:
+        manifest, revision = approved_manifest(root)
+    else:
+        revision = git(root, "rev-parse", "--verify", "HEAD^{commit}")
+        branch = run_git(root, "symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip()
+        origin = run_git(root, "config", "--local", "--get", "remote.origin.url").stdout.strip()
+        repository = {}
+        if origin:
+            try:
+                repository["url"] = github_identity(origin)
+            except ValueError:
+                pass  # Local repositories and non-GitHub remotes also support card worktrees.
+        if branch:
+            repository["base_branch"] = branch
+        guidance = git(root, "ls-tree", revision, "--", "AGENTS.md")
+        manifest = {**metadata, "mode": "repository", "workspace": repository,
+                    "authoritative_docs": ["AGENTS.md"] if guidance.startswith(("100644 blob ", "100755 blob ")) else []}
     pinned = os.environ.get("HERMES_KANBAN_APPROVED_SHA")
     if pinned and pinned != revision:
         raise WorkflowError("The approved project revision changed during this role pass; reconcile on the next pass")
@@ -100,6 +118,8 @@ def gh_api(endpoint, *, paginate=False, key=None):
 
 def repo_policy(manifest, repository, *, read_only=False):
     for entry in [manifest["workspace"], *manifest.get("repositories", [])]:
+        if not entry.get("url"):
+            continue
         if github_repo(entry["url"]) == repository.lower() or (
             read_only and github_repo(entry.get("source_url", entry["url"])) == repository.lower()
         ):
@@ -521,9 +541,11 @@ def escalate(args):
 
 
 def create(args):
-    from project import verify_registration
+    from project import verify_registration, verify_workspace_registration
 
-    project_id = verify_registration(workspace(), policy())
+    settings = policy()
+    project_id = (verify_workspace_registration(workspace()) if settings.get("mode") == "repository"
+                  else verify_registration(workspace(), settings))
     if not args.title.strip() or not args.body.strip() or not args.key.strip():
         raise WorkflowError("Specify a title, an actionable body and a stable idempotency key")
     flags = ["--project", project_id, "--triage", "--completion-contract", "local-only", "--created-by", "architect",
@@ -755,17 +777,18 @@ def scheduled_run(role):
     with lock(home / "kanban-workflow" / f"{role}.lock", blocking=False) as lease:
         if lease is None:
             raise WorkflowError(f"A {role} run is already active")
-        before, _ = policy_and_revision()
-        if github_repo(git(root, "remote", "get-url", "origin")) != github_repo(
-            before["workspace"].get("source_url", before["workspace"]["url"])
-        ):
-            raise WorkflowError("The workspace origin does not match the approved GitHub repository")
-        ref = approved_ref(root)
-        branch = ref.removeprefix("refs/remotes/origin/")
-        with lock(home / "kanban-workflow" / "project-fetch.lock"):
-            git(root, "fetch", "--no-tags", "--no-recurse-submodules", "origin",
-                f"refs/heads/{branch}:{ref}")
-            manifest, revision = policy_and_revision()
+        manifest, revision = policy_and_revision()
+        if manifest.get("mode") != "repository":
+            if github_repo(git(root, "remote", "get-url", "origin")) != github_repo(
+                manifest["workspace"].get("source_url", manifest["workspace"]["url"])
+            ):
+                raise WorkflowError("The workspace origin does not match the approved GitHub repository")
+            ref = approved_ref(root)
+            branch = ref.removeprefix("refs/remotes/origin/")
+            with lock(home / "kanban-workflow" / "project-fetch.lock"):
+                git(root, "fetch", "--no-tags", "--no-recurse-submodules", "origin",
+                    f"refs/heads/{branch}:{ref}")
+                manifest, revision = policy_and_revision()
         if role == "coordinator":
             try:
                 quota = read_quota()
@@ -811,6 +834,12 @@ def scheduled_run(role):
             return {"status": "reconciled", "summary": content}
         name = f"Architect-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.md"
         destination = report_directory(manifest) / name
+        if manifest.get("mode") == "repository":
+            if policy_and_revision()[1] != revision:
+                raise WorkflowError("Repository HEAD changed during planning. Reconcile the board before reporting.")
+            content = f"Repository revision `{revision}`\n\n" + content
+            write_file(destination, content)
+            return {"status": "reported", "path": str(destination), "report": content}
         source_repo = manifest["workspace"]
         repository = github_repo(source_repo.get("source_url", source_repo["url"]))
         content = f"Approved workspace revision [`{revision}`](https://github.com/{repository}/commit/{revision})\n\n" + content
@@ -832,6 +861,8 @@ def retry_report(name):
     from publication import publish_report
 
     manifest, current = policy_and_revision()
+    if manifest.get("mode") == "repository":
+        raise WorkflowError("Repository-mode reports are available locally in " + str(report_directory(manifest)))
     path = report_directory(manifest) / name
     saved = load(path.with_suffix(".json")) or {}
     revision = saved.get("revision") or ""
