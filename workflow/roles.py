@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import sys
 import tempfile
 import time
@@ -797,6 +798,66 @@ def publish_wiki_report(repository, name, content):
     return publish_report(repository, name, content, config_path=config)
 
 
+def scheduled_revision_path(home, role):
+    return home / "kanban-workflow" / f"{role}-scheduled-revision.json"
+
+
+def scheduled_revision(home, role):
+    value = load(scheduled_revision_path(home, role))
+    if value is not None and (not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", value)):
+        raise WorkflowError(f"Invalid saved governing revision for the {role} scheduled pass")
+    return value
+
+
+def scheduled_chat(home, root, slug, role, revision, instructions, env):
+    state_path = home / "kanban-workflow" / f"{role}-scheduled-session.json"
+    state = load(state_path)
+    temporary_root = Path(tempfile.gettempdir()).resolve()
+    if state is None:
+        context = Path(tempfile.mkdtemp(prefix="hermes-role-context-", dir=temporary_root))
+        state = {"cwd": str(context), "title": f"{slug}-{role}-scheduled-{context.name.rsplit('-', 1)[-1]}"}
+        save(state_path, state)
+    else:
+        context = Path(state["cwd"])
+    if (context.parent != temporary_root or context.is_relative_to(root)
+            or not context.name.startswith("hermes-role-context-") or context.resolve() != context
+            or any((parent / ".git").exists() for parent in context.parents)):
+        raise WorkflowError("The scheduled role requires an isolated working directory outside Git checkouts")
+    context.mkdir(mode=0o700, exist_ok=True)
+    info = context.stat()
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700 or any(context.iterdir()):
+        raise WorkflowError("The scheduled role working directory must be private and empty")
+
+    pin_path = scheduled_revision_path(home, role)
+    pending = scheduled_revision(home, role)
+    if pending and pending != revision:
+        raise WorkflowError(f"The previous {role} pass did not confirm completion at {pending}. "
+                            f"Verify that it stopped before clearing {pin_path}")
+    save(pin_path, revision)
+    session = (["--resume", state["session_id"]] if state.get("session_id")
+               else ["--continue", state["title"], "--create-if-missing"])
+    env["TERMINAL_CWD"] = str(context)
+    # On a gateway resume --in and the explicit tool flags check the owner's frozen policy.
+    output = command(["hermes", "-p", role, "chat", *session, "--in", str(context),
+                      "--toolsets", TOOLSET, "--skills", f"hermes-kanban-{role}",
+                      "--oneshot", "--format", "stream-json", "-q", instructions],
+                     cwd=context, env=env, timeout=900)
+    final = None
+    for line in output.splitlines():
+        if line.startswith("{"):
+            event = json.loads(line)
+            if event.get("type") == "result":
+                final = event
+    if not final or final.get("exit_code") != 0 or not str(final.get("text") or "").strip():
+        raise WorkflowError(f"The {role} session returned no completed result")
+    if session_id := final.get("session_id"):
+        if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", session_id):
+            raise WorkflowError(f"The {role} session returned an invalid session ID")
+        save(state_path, {**state, "session_id": session_id})
+    pin_path.unlink()
+    return final["text"].strip() + "\n"
+
+
 def scheduled_run(role):
     home = hermes_home()
     root = workspace()
@@ -825,7 +886,6 @@ def scheduled_run(role):
                 quota = {"windows": []}
             if any(window["used_percent"] >= 100 for window in quota["windows"]):
                 return {"status": "paused", "summary": "Codex allowance is exhausted. New work will be checked on the next scheduled pass."}
-        session = f"{manifest['slug']}-{role}"
         instructions = {
             "architect": ("Read the approved project documents, the latest report and the live board. "
                           "Record actionable direction on verified cards and return the operator's complete Markdown report."),
@@ -837,26 +897,7 @@ def scheduled_run(role):
                "HERMES_KANBAN_APPROVED_SHA": revision}
         for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME"):
             env.pop(name, None)
-        # Hermes automatically loads instruction files while walking from its working directory
-        # to a Git root. Read project rules through the SHA-pinned tool, even after a session resumes.
-        with tempfile.TemporaryDirectory(prefix="hermes-role-context-") as directory:
-            context = Path(directory).resolve()
-            if context.is_relative_to(root):
-                raise WorkflowError("The role temp directory must be outside the project checkout")
-            env["TERMINAL_CWD"] = str(context)
-            output = command(["hermes", "-p", role, "chat", "--continue", session, "--create-if-missing",
-                              "--in", str(context), "--no-restore-cwd", "--toolsets", TOOLSET,
-                              "--skills", f"hermes-kanban-{role}", "--oneshot", "--format", "stream-json",
-                              "-q", instructions[role]], cwd=context, env=env, timeout=900)
-        final = None
-        for line in output.splitlines():
-            if line.startswith("{"):
-                event = json.loads(line)
-                if event.get("type") == "result":
-                    final = event
-        if not final or final.get("exit_code") != 0 or not str(final.get("text") or "").strip():
-            raise WorkflowError(f"The {role} session returned no completed result")
-        content = final["text"].strip() + "\n"
+        content = scheduled_chat(home, root, manifest["slug"], role, revision, instructions[role], env)
         if role == "coordinator":
             if policy_and_revision()[1] != revision:
                 raise WorkflowError("The governing revision changed during the role pass; reconcile the board before rerunning")
@@ -1072,6 +1113,8 @@ def main():
     home = hermes_home()
     os.environ.update(HERMES_HOME=str(home), HERMES_KANBAN_HOME=str(home))
     try:
+        if args.role in {"architect", "coordinator"} and (revision := scheduled_revision(home, args.role)):
+            os.environ["HERMES_KANBAN_APPROVED_SHA"] = revision
         result = perform(args)
         if args.action == "run":
             if result["status"] == "publication_blocked":
