@@ -19,8 +19,12 @@ HERMES_KANBAN_MYPROJECT/
 └── .hermes-local/             local Hermes runtime, credentials, board and sessions
 ```
 
-Use a dedicated parent directory for each installation. The parent can be an ordinary directory outside Git. Cleaning or replacing either checkout leaves the sibling runtime in place. The project shell sets the Hermes and Codex homes for that installation.
+Use a dedicated parent directory for each installation. The parent can be an ordinary directory outside Git. Cleaning or replacing either checkout leaves the sibling runtime in place. From the template checkout, run `./env.sh` to open the project shell. Type `exit` to leave it.
 
 For an explicit setup command, use `./install.sh init ../my-workspace`. To install a newer template revision, select that revision in this checkout and run `./install.sh update ../my-workspace`. The update refreshes managed role definitions and helpers separately from project memory.
 
 The [project deployment guide](doc/PROJECT.md) covers the manifest, board binding, schedules, and upgrades. The [workflow specification](doc/WORKFLOW.md) describes card handoffs and release authority. The [installation guide](INSTALLATION.md) covers prerequisites, authentication and the original single-checkout setup.
+
+## Optional direnv activation
+
+If you use direnv with its shell hook enabled, run `direnv allow` in the template checkout. Its `.envrc` loads the same project settings automatically when you enter that checkout. [Shell hook setup](https://direnv.net/docs/hook.html)

@@ -210,6 +210,35 @@ class InstallerWizardTest(unittest.TestCase):
                 )
 
 
+class InstallNextStepsTest(unittest.TestCase):
+    def test_uses_env_script_for_all_deployment_layouts(self):
+        for layout in ("standalone", "bound sibling", "explicit workspace"):
+            with self.subTest(layout=layout), tempfile.TemporaryDirectory() as temporary:
+                parent = Path(temporary).resolve()
+                template = parent / "Hermes Template"
+                workspace = template if layout == "standalone" else parent / "Project Workspace"
+                template.mkdir()
+                workspace.mkdir(exist_ok=True)
+                (workspace / ".envrc").touch()
+                if layout == "bound sibling":
+                    with project.installation_lock(workspace, external=True) as home:
+                        project.bind_workspace(workspace, home)
+                settings_file = project.deployment_home(workspace) / "dashboard.env"
+                settings = {"HERMES_DASHBOARD_ACCESS": "local"}
+                output = StringIO()
+                env = {"DIRENV_FILE": str(workspace / ".envrc"), "DIRENV_DIFF": "active"}
+                with patch.object(install, "TEMPLATE", template), patch.dict(os.environ, env), redirect_stdout(output):
+                    install.show_next_steps(workspace, settings_file, settings, 9119, layout != "standalone")
+                instructions = output.getvalue()
+                command = f"cd '{template}' && ./env.sh"
+                if layout == "explicit workspace":
+                    command += f" '{workspace}'"
+                self.assertIn(f"\n  {command}\n", instructions)
+                self.assertNotIn("direnv", instructions)
+                self.assertNotIn("PS1", instructions)
+                self.assertIn("http://127.0.0.1:9119/kanban", instructions)
+
+
 class ModelSettingsTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

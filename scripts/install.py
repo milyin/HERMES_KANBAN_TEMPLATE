@@ -76,11 +76,6 @@ def check_hermes_features(env, project):
             raise RuntimeError("Upgrade Hermes to a version with project-linked Kanban cards.")
 
 
-def direnv_active(workspace, env):
-    envrc = env.get("DIRENV_FILE")
-    return bool(envrc and env.get("DIRENV_DIFF") and Path(envrc).resolve() == workspace / ".envrc")
-
-
 def profile_model(home, profile, env):
     if not (home / "profiles" / profile / "config.yaml").is_file():
         return None
@@ -270,27 +265,20 @@ def initialize_workflow(workspace, env):
     )
 
 
-def show_next_steps(workspace, settings_file, settings, port, automatic_env, project):
+def show_next_steps(workspace, settings_file, settings, port, project):
     url, tunnel = dashboard_access(port, settings)
-    shell = "zsh" if Path(os.environ.get("SHELL", "")).name == "zsh" else "bash"
-    startup_file = "~/.zshrc" if shell == "zsh" else "~/.bashrc"
     print(f"\nWorkspace prepared. Dashboard settings saved to {settings_file}")
-    if not automatic_env:
-        print("\nOpen the project shell and start the dashboard.")
-        print(f"  {shlex.join(['cd', str(workspace)])}")
-        shell_command = ["./env.sh"] if workspace == TEMPLATE else [str(TEMPLATE / "env.sh"), str(workspace)]
-        print(f"  {shlex.join(shell_command)}")
-        print("Your prompt will show (hermes). Type exit to return to your previous shell.")
-        print(f"\nFor automatic loading, install direnv and add these lines once after your prompt setup in {startup_file}.")
-        print(f'  eval "$(direnv hook {shell})"')
-    else:
-        print(f"\nFor the (hermes) prompt, update {startup_file} once after your prompt setup.")
-    if shell == "zsh":
-        print("  setopt PROMPT_SUBST")
-    print("  PS1='${HERMES_KANBAN_PROMPT-}'\"$PS1\"")
-    print("Open a new terminal and enter the project directory.")
-    if (workspace / ".envrc").is_file():
-        print("\nTo activate the project's .envrc from the project directory, run direnv allow.")
+    print("\nOpen the project shell and start the dashboard.")
+    shell_command = ["./env.sh"]
+    if workspace != TEMPLATE:
+        try:
+            inferred_workspace = default_workspace(TEMPLATE)
+        except (OSError, ValueError):
+            inferred_workspace = None
+        if workspace != inferred_workspace:
+            shell_command.append(str(workspace))
+    print(f"  {shlex.join(['cd', str(TEMPLATE)])} && {shlex.join(shell_command)}")
+    print("Your prompt will show (hermes). Type exit to return to your previous shell.")
     print("\nCheck the shared Hermes login for the Hermes profiles.")
     print(f"  hermes -p default auth status {HERMES_PROVIDER}")
     print("If Hermes is logged out, sign in once for the profiles.")
@@ -436,7 +424,7 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref):
             subprocess.run(["hermes", "-p", "default", "dashboard", "--stop"], cwd=workspace, env=env, check=True)
         if not settings_exist or legacy:
             save_settings(settings_file, settings)
-    show_next_steps(workspace, settings_file, settings, port, direnv_active(workspace, env), bool(manifest))
+    show_next_steps(workspace, settings_file, settings, port, bool(manifest))
 
 
 def project_refs(workspace):
