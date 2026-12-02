@@ -14,10 +14,7 @@ import tempfile
 import sqlite3
 from urllib.parse import urlsplit
 
-from hermes_dashboard import (
-    DEFAULT_PORT, DashboardPortInUse, dashboard_access, dashboard_home, dashboard_running,
-    parse_port, read_dashboard_settings, ssh_defaults,
-)
+from hermes_dashboard import parse_port, read_dashboard_settings, ssh_defaults
 
 
 from project import (
@@ -101,7 +98,7 @@ def ask(label, default, validate=str):
         value = input(f"{prompt}: ").strip() or str(default)
         try:
             return validate(value)
-        except (ValueError, DashboardPortInUse) as error:
+        except ValueError as error:
             print(error, file=sys.stderr)
 
 
@@ -178,23 +175,11 @@ def clone_worktree_repository(home, repository):
     return checkout
 
 
-def select_dashboard(home, settings):
-    try:
-        previous_port = parse_port(settings.get("HERMES_DASHBOARD_PORT") or DEFAULT_PORT)
-    except ValueError:
-        previous_port = DEFAULT_PORT
-
-    def available_port(value):
-        port = parse_port(value)
-        dashboard_running(home, port)
-        return port
-
+def select_dashboard(settings):
     inferred_mode = "ssh" if settings.get("HERMES_DASHBOARD_SSH_HOST") or os.environ.get("SSH_CONNECTION") else "local"
     mode = ask("Dashboard access (local/ssh)", settings.get("HERMES_DASHBOARD_ACCESS") or inferred_mode,
                access_mode)
-    port = ask("Dashboard port on the Hermes host", previous_port, available_port)
     settings["HERMES_DASHBOARD_ACCESS"] = mode
-    settings["HERMES_DASHBOARD_PORT"] = str(port)
     if mode == "ssh":
         host, ssh_port, user = ssh_defaults()
         settings["HERMES_DASHBOARD_SSH_HOST"] = ask(
@@ -207,10 +192,12 @@ def select_dashboard(home, settings):
         settings["HERMES_DASHBOARD_SSH_PORT"] = str(ask(
             "SSH server port", settings.get("HERMES_DASHBOARD_SSH_PORT") or ssh_port, parse_port,
         ))
-        settings["HERMES_DASHBOARD_FORWARD_PORT"] = str(ask(
-            "Forwarded port on your client", settings.get("HERMES_DASHBOARD_FORWARD_PORT") or port, parse_port,
-        ))
-    return previous_port, port
+        forward_port = ask(
+            "Forwarded port on your client (optional)", settings.get("HERMES_DASHBOARD_FORWARD_PORT") or "",
+            lambda value: str(parse_port(value)) if value else "",
+        )
+        if forward_port:
+            settings["HERMES_DASHBOARD_FORWARD_PORT"] = forward_port
 
 
 def save_settings(settings_file, settings):
@@ -313,10 +300,9 @@ def shell_entry_command(workspace, launcher):
     return f"{shlex.join(['cd', str(directory)])} && {shlex.join(command)}"
 
 
-def show_next_steps(workspace, settings_file, settings, port, project, launcher=None):
-    url, tunnel = dashboard_access(port, settings)
+def show_next_steps(workspace, settings_file, project, launcher=None):
     print(f"\nWorkspace prepared. Dashboard settings saved to {settings_file}")
-    print("\nOpen the project shell and start the dashboard.")
+    print("\nOpen the project shell.")
     print(f"  {shell_entry_command(workspace, launcher)}")
     print("Your prompt will show (hermes). Type exit to return to your previous shell.")
     print("\nCheck the shared Hermes login for the Hermes profiles.")
@@ -333,9 +319,6 @@ def show_next_steps(workspace, settings_file, settings, port, project, launcher=
         print("\nRun the project's coordinator from the project shell.")
         print('  bash "$HERMES_HOME/scripts/hermes-kanban-coordinator.sh"')
         print("For scheduling and the Architect runner, see doc/PROJECT.md in the template checkout.")
-    if tunnel:
-        print(f"\nRun this on your client machine and leave the tunnel open.\n  {tunnel}")
-    print(f"\nOpen {url}")
 
 
 def existing_profiles(home):
@@ -424,12 +407,9 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref):
         settings = read_dashboard_settings(settings_file)
         settings_exist = settings_file.is_file()
         if non_interactive or (settings_exist and not legacy):
-            previous_port = port = parse_port(settings.get("HERMES_DASHBOARD_PORT") or DEFAULT_PORT)
             settings.setdefault("HERMES_DASHBOARD_ACCESS", "local")
-            settings.setdefault("HERMES_DASHBOARD_PORT", str(port))
-            dashboard_running(home, port)
         else:
-            previous_port, port = select_dashboard(home, settings)
+            select_dashboard(settings)
         initialize_workflow(workspace, env)
         env = environment(workspace)
         check_hermes_features(env, manifest)
@@ -462,13 +442,10 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref):
                 ["hermes", "-p", "default", "kanban", "boards", "rename", "default", "--", checkout.name],
                 cwd=workspace, env=env, check=True,
             )
-        dashboard_running(home, port)
-        if previous_port != port and dashboard_home(previous_port) == str(home):
-            subprocess.run(["hermes", "-p", "default", "dashboard", "--stop"], cwd=workspace, env=env, check=True)
         if not settings_exist or legacy:
             save_settings(settings_file, settings)
         launcher = install_root_launcher(workspace, home)
-    show_next_steps(workspace, settings_file, settings, port, bool(manifest), launcher)
+    show_next_steps(workspace, settings_file, bool(manifest), launcher)
 
 
 def project_refs(workspace):

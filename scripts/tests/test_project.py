@@ -211,6 +211,24 @@ class InstallerWizardTest(unittest.TestCase):
                 )
 
 
+class DashboardSetupTest(unittest.TestCase):
+    def test_prompts_for_ssh_with_an_optional_client_forwarding_port(self):
+        for forwarded in ("", "9124"):
+            with self.subTest(forwarded=forwarded):
+                settings = {}
+                with patch.object(install, "ssh_defaults", return_value=("hermes.example.com", 2222, "operator")):
+                    with patch("builtins.input", side_effect=("ssh", "", "", "", forwarded)) as prompts:
+                        install.select_dashboard(settings)
+                self.assertEqual(5, prompts.call_count)
+                self.assertIn("Forwarded port on your client (optional)", prompts.call_args.args[0])
+                self.assertEqual("ssh", settings["HERMES_DASHBOARD_ACCESS"])
+                self.assertEqual("hermes.example.com", settings["HERMES_DASHBOARD_SSH_HOST"])
+                self.assertEqual("operator", settings["HERMES_DASHBOARD_SSH_USER"])
+                self.assertEqual("2222", settings["HERMES_DASHBOARD_SSH_PORT"])
+                self.assertEqual(forwarded, settings.get("HERMES_DASHBOARD_FORWARD_PORT", ""))
+                self.assertNotIn("HERMES_DASHBOARD_PORT", settings)
+
+
 class InstallNextStepsTest(unittest.TestCase):
     def test_uses_env_script_for_all_deployment_layouts(self):
         for layout in ("standalone", "bound sibling", "explicit workspace"):
@@ -225,12 +243,11 @@ class InstallNextStepsTest(unittest.TestCase):
                     with project.installation_lock(workspace, external=True) as home:
                         project.bind_workspace(workspace, home)
                 settings_file = project.deployment_home(workspace) / "dashboard.env"
-                settings = {"HERMES_DASHBOARD_ACCESS": "local"}
                 output = StringIO()
                 env = {"DIRENV_FILE": str(workspace / ".envrc"), "DIRENV_DIFF": "active"}
                 with patch.object(install, "TEMPLATE", template), patch.dict(os.environ, env), redirect_stdout(output):
                     launcher = install.install_root_launcher(workspace, settings_file.parent)
-                    install.show_next_steps(workspace, settings_file, settings, 9119, layout != "standalone", launcher)
+                    install.show_next_steps(workspace, settings_file, layout != "standalone", launcher)
                 instructions = output.getvalue()
                 directory = parent if layout == "bound sibling" else template
                 command = f"cd {shlex.quote(str(directory))} && ./env.sh"
@@ -239,7 +256,9 @@ class InstallNextStepsTest(unittest.TestCase):
                 self.assertIn(f"\n  {command}\n", instructions)
                 self.assertNotIn("direnv", instructions)
                 self.assertNotIn("PS1", instructions)
-                self.assertIn("http://127.0.0.1:9119/kanban", instructions)
+                self.assertNotIn("http://", instructions)
+                self.assertNotIn("ssh -N", instructions)
+                self.assertIn("hermes -p default auth status openai-codex", instructions)
 
 
 class InstallRootLauncherTest(unittest.TestCase):
@@ -297,12 +316,13 @@ class InstallRootLauncherTest(unittest.TestCase):
             with self.subTest(mode=mode), ExitStack() as stack:
                 self.launcher.unlink(missing_ok=True)
                 for name in ("check_prerequisites", "check_hermes_features", "validate_workspace", "initialize_workflow",
-                             "prepare_repositories", "refresh_workflow", "check_managed_runtime", "hermes", "register",
-                             "dashboard_running"):
+                             "prepare_repositories", "refresh_workflow", "check_managed_runtime", "hermes", "register"):
                     stack.enter_context(patch.object(install, name))
                 output = StringIO()
                 stack.enter_context(redirect_stdout(output))
+                stack.enter_context(patch.dict(os.environ, {"HERMES_DASHBOARD_PORT": "not a port"}))
                 install.install(self.workspace, MANIFEST, mode, True, False, "refs/remotes/origin/main")
+                self.assertEqual("HERMES_DASHBOARD_ACCESS=local\n", (self.home / "dashboard.env").read_text())
                 self.assertTrue(self.launcher.is_file())
                 self.assertIn(f"cd '{self.root}' && ./env.sh", output.getvalue())
 

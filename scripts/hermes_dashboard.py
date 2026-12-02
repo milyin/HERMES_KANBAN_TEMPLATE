@@ -18,7 +18,7 @@ from project import PROJECT_REF_FILE, bound_workspace, default_workspace, deploy
 
 
 HOST = "127.0.0.1"
-DEFAULT_PORT = 9119
+PORT_ENV = "HERMES_DASHBOARD_PORT"
 LOCK_BUSY = 75
 
 
@@ -39,6 +39,8 @@ def read_dashboard_settings(path):
             continue
         name, separator, value = line.partition("=")
         name = name.rstrip()
+        if name == PORT_ENV:
+            continue
         if not separator or not re.fullmatch(r"HERMES_DASHBOARD_[A-Z0-9_]+", name):
             raise ValueError(f"{path}:{number}: expected a HERMES_DASHBOARD_* setting")
         try:
@@ -173,42 +175,50 @@ def main():
             print(f"export {name}={shlex.quote(value)}")
         return 0
 
+    port_value = os.environ.get(PORT_ENV)
+    if port_value is None:
+        return 0
+    try:
+        port = parse_port(port_value)
+    except ValueError:
+        print(f"Hermes dashboard not started: {PORT_ENV} must be an integer from 1 to 65535.", file=sys.stderr)
+        return 1
+
     try:
         workspace, home = dashboard_context(Path(__file__).resolve().parents[1], args.workspace)
         settings = {**read_dashboard_settings(home / "dashboard.env"), **os.environ}
-        port = parse_port(settings.get("HERMES_DASHBOARD_PORT") or DEFAULT_PORT)
     except (OSError, ValueError) as error:
-        print(error, file=sys.stderr)
+        print(f"Hermes dashboard not started: {error}", file=sys.stderr)
         return 1
-    log = home / "cache" / "dashboard.log"
 
-    status = 0
-    if settings.get("HERMES_DASHBOARD_AUTOSTART") != "0":
+    try:
+        url, tunnel = dashboard_access(port, settings)
+    except ValueError:
+        print("Hermes dashboard not started: HERMES_DASHBOARD_SSH_PORT and HERMES_DASHBOARD_FORWARD_PORT "
+              "must be ports from 1 to 65535.", file=sys.stderr)
+        return 1
+
+    log = home / "cache" / "dashboard.log"
+    autostart = settings.get("HERMES_DASHBOARD_AUTOSTART") != "0"
+    if autostart:
         try:
             path = environment(workspace, home=home)["PATH"]
             if not all(shutil.which(command, path=path) for command in ("hermes", "flock")):
                 raise RuntimeError("hermes and flock are required")
             start_dashboard(workspace, home, port, log)
         except DashboardPortInUse as error:
-            print(f"Hermes dashboard not started: {error} "
-                  f"Set HERMES_DASHBOARD_PORT in {home / 'dashboard.env'}.", file=sys.stderr)
-            status = 1
+            print(f"Hermes dashboard not started: {error} Choose a free port by setting {PORT_ENV} "
+                  "before opening the shell.", file=sys.stderr)
+            return 1
         except (OSError, RuntimeError, ValueError) as error:
             print(f"Hermes dashboard not started: {error}", file=sys.stderr)
-            status = 1
+            return 1
 
-    try:
-        url, tunnel = dashboard_access(port, settings)
-    except ValueError:
-        print("HERMES_DASHBOARD_SSH_PORT and HERMES_DASHBOARD_FORWARD_PORT must be ports from 1 to 65535.",
-              file=sys.stderr)
-        url, tunnel = f"http://{HOST}:{port}/kanban", None
-        status = 1
     if tunnel:
         print(f"For remote access, run this on your client and keep SSH running.\n  {tunnel}", file=sys.stderr)
-    label = "Configured Hermes dashboard URL" if status else "Hermes dashboard URL"
+    label = "Hermes dashboard URL" if autostart else "Configured Hermes dashboard URL"
     print(f"{label} {url} (server log: {log})", file=sys.stderr)
-    return status
+    return 0
 
 
 if __name__ == "__main__":

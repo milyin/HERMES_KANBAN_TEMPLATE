@@ -13,12 +13,9 @@ if [[ -z "$hermes_workspace" ]]; then
 fi
 hermes_home=$(python3 "$hermes_template/scripts/project.py" --home "$hermes_workspace") || return 1
 hermes_dashboard_exports=
-if [[ -f "$hermes_home/dashboard.env" ]]; then
-    if ! hermes_dashboard_exports=$(python3 "$hermes_template/scripts/hermes_dashboard.py" \
-            --export-settings "$hermes_home/dashboard.env"); then
-        unset hermes_template hermes_workspace hermes_dashboard_exports hermes_home
-        return 1
-    fi
+if [[ ${HERMES_DASHBOARD_PORT+x} && -f "$hermes_home/dashboard.env" ]]; then
+    hermes_dashboard_exports=$(python3 "$hermes_template/scripts/hermes_dashboard.py" \
+        --export-settings "$hermes_home/dashboard.env" 2>/dev/null) || hermes_dashboard_exports=
 fi
 
 hermes_project_board=
@@ -38,7 +35,7 @@ if [[ -n ${HERMES_KANBAN_HOME-} && "$HERMES_KANBAN_HOME" != "$hermes_home" ]]; t
     hermes_path=${hermes_path#:}
     export PATH="${hermes_path%:}"
     unset hermes_previous_bin hermes_path
-    unset HERMES_DASHBOARD_ACCESS HERMES_DASHBOARD_PORT HERMES_DASHBOARD_SSH_HOST \
+    unset HERMES_DASHBOARD_ACCESS HERMES_DASHBOARD_SSH_HOST \
           HERMES_DASHBOARD_SSH_USER HERMES_DASHBOARD_SSH_PORT HERMES_DASHBOARD_FORWARD_PORT
 fi
 export HERMES_HOME="$hermes_home"
@@ -65,7 +62,8 @@ if [[ -d "$HERMES_HOME/bin" && ${PATH%%:*} != "$HERMES_HOME/bin" ]]; then
 fi
 
 eval "$hermes_dashboard_exports"
-if [[ ${HERMES_DASHBOARD_AUTOSTART:-1} != 0 || $- == *i* || ${DIRENV_IN_ENVRC:-0} == 1 ]]; then
+if [[ ${HERMES_DASHBOARD_PORT+x} &&
+      ( ${HERMES_DASHBOARD_AUTOSTART:-1} != 0 || $- == *i* || ${DIRENV_IN_ENVRC:-0} == 1 ) ]]; then
     python3 "$hermes_template/scripts/hermes_dashboard.py" --workspace "$hermes_workspace" || true
 fi
 unset hermes_template hermes_workspace hermes_dashboard_exports hermes_home

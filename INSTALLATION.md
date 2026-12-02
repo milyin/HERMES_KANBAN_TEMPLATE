@@ -29,7 +29,7 @@ curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --non-i
 
 ## 2. Choose workspace settings
 
-Choose **local** if the browser runs on the Hermes host, or **ssh** if the browser connects through a tunnel from another machine. The dashboard binds to loopback in both modes. The installer suggests Hermes's default port `9119` for a fresh setup and the saved port for an existing checkout. If another process owns the selected port, the installer asks for a free one, such as `9120`. In SSH mode, the installer also asks for the address and login used by your client, the SSH server port, and the forwarded port on your client. Choose a different client port if you already use that port for another tunnel.
+Choose **local** if the browser runs on the Hermes host, or **ssh** if the browser connects through a tunnel from another machine. The dashboard binds to loopback in both modes. For SSH access, the installer also asks for the connection details used to build the tunnel command.
 
 The installer creates four profiles using the `openai-codex` provider. The Developer runs Codex on assigned cards. The Reviewer checks the results. Project deployments also supply governing documents and a board binding for the Architect and Coordinator.
 
@@ -41,9 +41,9 @@ In standalone setup, press Enter to skip cloning and keep the **Default** board 
 
 The installer prepares the runtime, creates the workflow virtual environment, and installs the workflow profiles. Settings, credentials, and Kanban data live in the installation parent’s `.hermes-local/` directory for a new project, or the checkout’s existing runtime for a standalone installation. Commands in `.hermes-local/bin/` take precedence inside the workspace when that directory exists.
 
-The installer saves dashboard settings to `.hermes-local/dashboard.env`. Run the installer again to change them. If you select a different dashboard port, the installer stops this checkout's running dashboard so you can start it on the new port.
+The installer saves dashboard access settings in `.hermes-local/dashboard.env`.
 
-## 3. Start the dashboard and sign in
+## 3. Open the shell and sign in
 
 Open the project shell from the installation directory that contains `.hermes-local/`.
 
@@ -53,7 +53,13 @@ Open the project shell from the installation directory that contains `.hermes-lo
 
 Your prompt shows `(hermes)` while the project settings are active. Type `exit` to return to your previous shell and environment.
 
-In this shell, `hermes` and `codex` use the project's settings and credentials. When the environment loads, it starts the dashboard in the background and prints the browser URL. If you chose SSH access, it also prints the tunnel command to run on the machine with your browser. Leave the tunnel running while using the dashboard. The Files tab opens at the repository root. Dashboard startup errors are logged to `.hermes-local/cache/dashboard.log`.
+In this shell, `hermes` and `codex` use the project's settings and credentials. To start the dashboard as well, set `HERMES_DASHBOARD_PORT` when you open the shell. For example:
+
+```bash
+HERMES_DASHBOARD_PORT=9120 ./env.sh
+```
+
+The dashboard uses exactly that port and the launcher prints the browser URL. Leaving the variable unset opens a CLI-only shell. If you chose SSH access, it also prints the tunnel command to run on the machine with your browser. Leave the tunnel running while using the dashboard. The Files tab opens at the repository root. Dashboard startup errors are logged to `.hermes-local/cache/dashboard.log`.
 
 Run the authentication commands printed by the installer from the project shell. The Hermes profiles share the workspace's default Hermes login. If Hermes is logged out, sign in once with `hermes -p default auth add openai-codex --type oauth`. The Codex CLI that does the work on cards has its own session. Run `codex login` if its status reports that it is logged out. [Hermes profile authentication](https://hermes-agent.nousresearch.com/docs/user-guide/profiles)
 

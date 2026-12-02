@@ -112,6 +112,8 @@ class ExternalLayoutTest(unittest.TestCase):
                     patch.object(hermes_dashboard, "subprocess", process):
                 hermes_dashboard.start_dashboard(self.workspace, self.home, 9120, log)
             self.assertEqual(self.workspace, popen.call_args.kwargs["cwd"])
+            argv = popen.call_args.args[0]
+            self.assertEqual("9120", argv[argv.index("--port") + 1])
             spawned = popen.call_args.kwargs["env"]
             self.assertEqual(str(self.home), spawned["HERMES_HOME"])
             self.assertEqual(str(self.workspace), spawned["HERMES_DASHBOARD_FILES_ROOT"])
@@ -177,6 +179,8 @@ class ExternalLayoutTest(unittest.TestCase):
                 with self.subTest(shell=shell, arguments=arguments):
                     env = {"HOME": str(user_home), "SHELL": shell, "PATH": os.environ.get("PATH", os.defpath),
                            "HERMES_DASHBOARD_AUTOSTART": "0"}
+                    if runtime == self.home:
+                        env["HERMES_DASHBOARD_PORT"] = "9132"
                     launch = subprocess.run(
                         ["bash", str(self.template / "env.sh"), *arguments],
                         input="hermes kanban list\nexit\n", text=True, capture_output=True, check=True, env=env,
@@ -186,7 +190,36 @@ class ExternalLayoutTest(unittest.TestCase):
                          str(runtime / "codex"), board, "kanban", "list"], launch.stdout.splitlines(),
                     )
                     if runtime == self.home:
-                        self.assertIn("127.0.0.1:9129/kanban", launch.stderr)
+                        self.assertIn("127.0.0.1:9132/kanban", launch.stderr)
+                        self.assertNotIn("127.0.0.1:9129/kanban", launch.stderr)
+                    else:
+                        self.assertNotIn("dashboard URL", launch.stderr)
+
+    def test_root_cli_still_runs_when_dashboard_port_is_unset_or_invalid(self):
+        self.initialize_external()
+        self.copy_shell_launch_files()
+        user_home = self.parent / "user home"
+        user_home.mkdir()
+        (self.home / "dashboard.env").write_text("HERMES_DASHBOARD_PORT=9129\n")
+        hermes = self.home / "bin" / "hermes"
+        hermes.parent.mkdir()
+        hermes.write_text('#!/bin/sh\nprintf "%s\\n" "$HERMES_HOME"\n')
+        hermes.chmod(0o700)
+        for port in (None, "invalid"):
+            with self.subTest(port=port):
+                env = {"HOME": str(user_home), "SHELL": "/bin/bash", "PATH": os.environ.get("PATH", os.defpath)}
+                if port is not None:
+                    env["HERMES_DASHBOARD_PORT"] = port
+                launch = subprocess.run(
+                    ["bash", str(self.template / "env.sh"), "--deployment-root", str(self.parent)],
+                    input="hermes\nexit\n", text=True, capture_output=True, check=True, env=env,
+                )
+                self.assertEqual([str(self.home)], launch.stdout.splitlines())
+                self.assertNotIn("/kanban", launch.stderr)
+                if port is not None:
+                    self.assertIn("HERMES_DASHBOARD_PORT must be an integer", launch.stderr)
+                else:
+                    self.assertNotIn("Hermes dashboard", launch.stderr)
 
     def test_deployment_root_shell_refuses_unbound_or_wrong_parent(self):
         self.copy_shell_launch_files()
@@ -220,4 +253,4 @@ class ExternalLayoutTest(unittest.TestCase):
         )
         path, database, board, dashboard_port = shell.stdout.splitlines()
         self.assertNotIn(str(other / "bin"), path.split(os.pathsep))
-        self.assertEqual(("cleared", self.policy["board"], "cleared"), (database, board, dashboard_port))
+        self.assertEqual(("cleared", self.policy["board"], "9421"), (database, board, dashboard_port))
