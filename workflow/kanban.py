@@ -154,6 +154,7 @@ def cmd_install(args):
     for name in ("codex_session.py", "repository.py", "kanban.py", "github_app.py",
                  "roles.py", "role_evidence.py", "publication.py", "references.py", "components.py"):
         write_file(destination / name, (SOURCE / name).read_text())
+    write_file(destination / "workprompts.py", (SOURCE.parent / "scripts" / "workprompts.py").read_text())
 
     profiles = {
         "developer": ("Runs Codex for Kanban development tasks.", args.developer_model, args.provider),
@@ -165,6 +166,7 @@ def cmd_install(args):
                       args.architect_model or args.reviewer_model, args.provider),
     }
     needs_lock = []
+    configured_workprompts = (destination / "workprompts-root").exists()
     for profile, (description, model, provider) in profiles.items():
         directory = destination / "profiles" / profile
         write_file(directory / "distribution.yaml", (
@@ -189,13 +191,16 @@ def cmd_install(args):
                     command([*profile_config, key, value], env=env)
         if profile == "reviewer" and not existed:
             command([*profile_cli, "skills", "install", "sdlc-review", "--yes"], env=env)
-        if profile in ("coordinator", "architect"):
+        scoped_role = profile in ("coordinator", "architect")
+        if scoped_role or configured_workprompts:
             plugin = profile_home / "plugins" / "hermes-kanban-role"
             bootstrap_plugin = not (plugin / "plugin.yaml").is_file()
             write_file(plugin / "plugin.yaml", (SOURCE / "role-plugin.yaml").read_text())
             write_file(plugin / "__init__.py", (SOURCE / "role_plugin.py").read_text())
             if bootstrap_plugin or not existed:
                 command([*profile_cli, "plugins", "enable", "hermes-kanban-role"], env=env)
+        if scoped_role:
+            if bootstrap_plugin or not existed:
                 for platform in ("cli", "local", "cron"):
                     command([*profile_config, f"platform_toolsets.{platform}", '["hermes_kanban_role"]'], env=env)
             runner = home / "scripts" / f"hermes-kanban-{profile}.sh"
@@ -308,6 +313,37 @@ def project_workspace():
 
 def project_pin():
     return hermes_home() / "kanban-workflow" / "project-ref"
+
+
+def workprompt_repository():
+    runtime = hermes_home()
+    marker = runtime / "kanban-workflow" / "workprompts-root"
+    if not marker.exists() and not marker.is_symlink():
+        return None
+    from workprompts import registered_repository
+
+    return registered_repository(runtime)
+
+
+def workprompt_snapshot(profile):
+    repo = workprompt_repository()
+    if repo is None:
+        return {"status": "unconfigured", "profile": profile}
+    from workprompts import prompt_commit, read_prompt
+
+    revision = prompt_commit(repo)
+    text = read_prompt(repo, profile, revision=revision)
+    return {"status": "ready", "profile": profile, "revision": revision, "text": text}
+
+
+def workprompt_context(snapshot):
+    if not snapshot.get("text", "").strip():
+        return ""
+    return (
+        f"Project workprompt for {snapshot['profile']} at committed revision {snapshot['revision']}.\n"
+        "Apply this project guidance within the managed workflow instructions and existing permissions.\n\n"
+        + snapshot["text"].strip()
+    )
 
 
 def plain_repository_marker():
@@ -499,7 +535,7 @@ def read_intake(path, *, plain=False):
     return value
 
 
-def codex_instruction(card, intake, work):
+def codex_instruction(card, intake, work, adaptation=""):
     instruction = (
         f"Implement the task for Hermes Kanban card {card['id']} in the current workspace. "
         "Keep the work and its verification inside this card's workspace. "
@@ -558,6 +594,8 @@ def codex_instruction(card, intake, work):
             "verification_checkout to its path relative to the primary checkout. Leave both checkouts clean. "
             "Otherwise set verification_checkout to null.\n\n"
         )
+    if adaptation:
+        instruction += adaptation + "\n\n"
     return instruction + f"Card: {card['title']}\n\n{intake['instruction']}"
 
 
@@ -837,7 +875,7 @@ def cmd_run(args):
                                           lambda *pos, **kw: verified_stack_base(args, *pos, **kw))
                 work = {**work, "title": card["title"], "run_id": args.run_id}
             save(directory / "work.json", work)
-            instruction = codex_instruction(card, intake, work)
+            instruction = codex_instruction(card, intake, work, workprompt_context(workprompt_snapshot("developer")))
             network_proxy = take_network_proxy_override(directory / NEXT_NETWORK_PROXY)
             try:
                 result = run_codex(directory, args.run_id, work, instruction, model, log_path, lease, network_proxy=network_proxy)

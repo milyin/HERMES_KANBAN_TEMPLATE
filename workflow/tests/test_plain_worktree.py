@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import kanban
 import project
 import repository
+import workprompts
 
 
 CARD = "t_a192"
@@ -107,7 +108,7 @@ class PlainWorktreeTest(unittest.TestCase):
         self.git(self.source, "update-ref", "refs/remotes/origin/main", self.start)
         self.git(self.source, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
 
-    def run_developer(self, *, deliverable="other", pr_url=None, verification_checkout=None):
+    def run_developer(self, *, deliverable="other", pr_url=None, verification_checkout=None, guidance=None):
         kanban.save(self.run_dir / "intake.json", {"instruction": "Implement the test change.", "deliverable": deliverable})
         client = MagicMock()
         client.completed = {"turn": {"status": "completed"}}
@@ -117,6 +118,9 @@ class PlainWorktreeTest(unittest.TestCase):
             self.assertEqual(self.workspace, cwd)
             self.assertIn(self.branch, instruction)
             self.assertIn("AGENTS.md", instruction)
+            if guidance:
+                self.assertIn(guidance, instruction)
+                self.assertNotIn("Uncommitted draft", instruction)
             self.assertEqual("Explicit project instructions.\n", (cwd / "AGENTS.md").read_text())
             (cwd / "message.txt").write_text("tested change\n")
             self.git(cwd, "commit", "-am", "Implement and test the card")
@@ -149,7 +153,11 @@ class PlainWorktreeTest(unittest.TestCase):
         self.assertEqual(str(self.workspace), prepared["workspace_path"])
         self.assertEqual(NATIVE_BRANCH, prepared["worktree_branch"])
         self.assertIn(" connect ", prepared["operator_command"])
-        result = self.run_developer()
+        prompts = self.root / "workprompts"
+        workprompts.initialize(prompts, templates={"developer": "Run the extra parser checks.\n"})
+        workprompts.register(self.runtime, prompts)
+        (prompts / "developer.md").write_text("Uncommitted draft\n")
+        result = self.run_developer(guidance="Run the extra parser checks.")
         self.assertEqual("ready", result["status"])
         evidence = result["metadata"]
         self.assertEqual(NATIVE_BRANCH, evidence["worktree_branch"])

@@ -19,13 +19,16 @@ from urllib.parse import quote
 from websockets.exceptions import WebSocketException
 
 from codex_session import WorkflowError, app_server
-from kanban import CARD_PATTERN, codex_env, emit, hermes_home, load, lock, references_db, save, write_file
+from kanban import (CARD_PATTERN, codex_env, emit, hermes_home, load, lock, references_db, save,
+                    workprompt_context, workprompt_repository, workprompt_snapshot, write_file)
 from references import add_references
 from repository import PR_PATTERN, command, git, github_repo
 from role_evidence import archive_done, preserve_artifacts, referenced_attachments
 
 
 TOOLSET = "hermes_kanban_role"
+WORKPROMPT_ACTIONS = {"workprompt-read", "workprompt-commit"}
+ROLE_PROFILES = {"architect", "coordinator", "developer", "reviewer"}
 ARCHITECT = {"project", "document", "list", "show", "github", "previous-report",
              "comment", "create"}
 COORDINATOR = {"project", "document", "list", "show", "github", "attachments",
@@ -880,11 +883,32 @@ def positive(value):
     return number
 
 
+def role_workprompt(args):
+    if args.role not in ROLE_PROFILES:
+        raise WorkflowError("Use the profile's own workprompt tool")
+    if args.action == "workprompt-read":
+        snapshot = workprompt_snapshot(args.role)
+        return {**snapshot, "context": workprompt_context(snapshot)}
+    data = json.load(sys.stdin)
+    if not isinstance(data, dict) or set(data) != {"content", "expected_revision"}:
+        raise WorkflowError("Supply the replacement text and the revision returned by read")
+    content, revision = data["content"], data["expected_revision"]
+    if not isinstance(content, str) or not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", revision):
+        raise WorkflowError("Supply the replacement text and the full revision returned by read")
+    repository = workprompt_repository()
+    if repository is None:
+        raise WorkflowError("No project workprompts repository is registered")
+    from workprompts import edit_prompt
+
+    commit = edit_prompt(repository, args.role, content, expected_commit=revision)
+    return {"status": "committed", "profile": args.role, "revision": commit}
+
+
 def parser():
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    cli.add_argument("--role", choices=("operator", "coordinator", "architect"), default="operator")
+    cli.add_argument("--role", choices=sorted(ROLE_PROFILES | {"operator"}), default="operator")
     sub = cli.add_subparsers(dest="action", required=True)
-    for action in sorted(ARCHITECT | COORDINATOR | {"run", "retry-report"}):
+    for action in sorted(ARCHITECT | COORDINATOR | WORKPROMPT_ACTIONS | {"run", "retry-report"}):
         p = sub.add_parser(action, allow_abbrev=False)
         if action in {"show", "attachments", "comment", "assign", "edit", "link", "specify", "promote",
                       "schedule", "unblock", "reopen-review", "escalate", "clear-escalation", "publish", "ready", "draft", "retarget", "merge", "archive"}:
@@ -941,6 +965,10 @@ def parser():
 
 def perform(args):
     action = args.action
+    if action in WORKPROMPT_ACTIONS:
+        return role_workprompt(args)
+    if args.role in {"developer", "reviewer"}:
+        raise WorkflowError(f"The {args.role} role cannot perform {action}")
     allowed = {"architect": ARCHITECT, "coordinator": COORDINATOR}.get(args.role)
     if allowed is not None and action not in allowed:
         raise WorkflowError(f"The {args.role} role cannot perform {action}")

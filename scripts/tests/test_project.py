@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import install
 import project
+import workprompts
 
 
 MANIFEST = {
@@ -97,19 +98,53 @@ class InstallerWizardTest(unittest.TestCase):
             prompt, install_call, output = self.run_installer([], ("",))
         self.assertIn(f"{self.workspace} (yes/no) [yes]", prompt.call_args.args[0])
         self.assertEqual(1, prompt.call_count)
-        self.assertIn("Your Git repository supplies the code and AGENTS.md instructions for card worktrees.", output)
+        self.assertIn("Your Git repository supplies the code and any AGENTS.md instructions for card worktrees.", output)
         self.assertIn(f"Card worktrees will use {self.workspace}.", output)
         self.assertIn(f"{self.template.parent} is the local Hermes instance root", output)
         self.assertIn(".hermes-local/ directory stores the runtime and state", output)
         self.assertIn(f"{self.template.name}/ holds the workflow, profiles, and skills shared across projects", output)
-        install_call.assert_called_once_with(self.workspace, None, "init", False, False, None)
+        install_call.assert_called_once_with(self.workspace, None, "init", False, False, None, workprompts=None)
 
     def test_bootstrap_handoff_skips_intro_and_still_offers_detected_path(self):
         prompt, install_call, output = self.run_installer([], ("",), managed=True)
         self.assertNotIn("Hermes Kanban setup", output)
         self.assertNotIn("stores the runtime and state", output)
         self.assertIn(f"{self.workspace} (yes/no) [yes]", prompt.call_args.args[0])
-        install_call.assert_called_once_with(self.workspace, None, "init", False, False, None)
+        install_call.assert_called_once_with(self.workspace, None, "init", False, False, None, workprompts=None)
+
+    def test_default_and_registered_workprompts_are_excluded_from_source_discovery(self):
+        parent = self.workspace.parent
+        checkout(parent / "workprompts", "https://github.com/example/workprompts.git")
+        separate = parent / "my-prompts"
+        checkout(separate, "https://github.com/example/my-prompts.git")
+        with project.installation_lock(self.workspace, external=True) as home:
+            project.bind_workspace(self.workspace, home)
+            workprompts.register(home, separate)
+        prompt, install_call, output = self.run_installer([], ("no", "standalone"))
+        self.assertIn("A separate workprompts checkout", output)
+        self.assertEqual(2, prompt.call_count)
+        self.assertIn(str(self.workspace), prompt.call_args_list[0].args[0])
+        self.assertIn("Git repository for card worktrees", prompt.call_args_list[1].args[0])
+        install_call.assert_called_once_with(self.template, None, "init", False, True, None, workprompts=None)
+
+    def test_in_checkout_legacy_runtime_excludes_its_custom_workprompts(self):
+        prompts = self.workspace.parent / "aaa-prompts"
+        checkout(prompts, "https://github.com/example/prompts.git")
+        home = self.workspace / project.HOME_NAME
+        pin = home / project.PROJECT_REF_FILE
+        pin.parent.mkdir(parents=True)
+        pin.write_text(self.ref + "\n")
+        workprompts.register(home, prompts)
+        prompt, install_call, _ = self.run_installer([], ("yes",))
+        self.assertIn(f"{self.workspace} (yes/no)", prompt.call_args.args[0])
+        install_call.assert_called_once_with(self.workspace, MANIFEST, "init", False, False, self.ref, workprompts=None)
+
+    def test_explicit_workprompts_path_can_be_used_with_the_interactive_wizard(self):
+        path = self.workspace.parent / "recorded-prompts"
+        checkout(path, "https://github.com/example/recorded-prompts.git")
+        prompt, install_call, _ = self.run_installer(["--workprompts", str(path)], ("yes",))
+        self.assertIn(str(self.workspace), prompt.call_args.args[0])
+        install_call.assert_called_once_with(self.workspace, None, "init", False, False, None, workprompts=path)
 
     def test_existing_manifest_deployment_keeps_its_pinned_ref_without_prompting(self):
         git(self.workspace, "update-ref", "refs/remotes/origin/main", self.ref)
@@ -118,13 +153,13 @@ class InstallerWizardTest(unittest.TestCase):
         pin.write_text(self.ref + "\n")
         prompt, install_call, _ = self.run_installer([], ("",))
         self.assertEqual(1, prompt.call_count)
-        install_call.assert_called_once_with(self.workspace, MANIFEST, "init", False, False, self.ref)
+        install_call.assert_called_once_with(self.workspace, MANIFEST, "init", False, False, self.ref, workprompts=None)
 
     def test_rejecting_detected_workspace_allows_standalone(self):
         prompt, install_call, _ = self.run_installer([], ("no", "standalone"))
         self.assertEqual(2, prompt.call_count)
         self.assertNotIn(str(self.workspace), prompt.call_args_list[1].args[0])
-        install_call.assert_called_once_with(self.template, None, "init", False, True, None)
+        install_call.assert_called_once_with(self.template, None, "init", False, True, None, workprompts=None)
 
     def test_rejected_checkout_is_excluded_and_github_choice_is_independent(self):
         alias = self.workspace.parent / "workspace-alias"
@@ -139,7 +174,7 @@ class InstallerWizardTest(unittest.TestCase):
         def clone(parent, url, select_ref, *, ask, excluded):
             self.assertEqual(self.workspace.parent, parent)
             self.assertEqual("https://github.com/Other/Project.git", url)
-            self.assertEqual({self.template, self.workspace}, excluded)
+            self.assertEqual({self.template, self.workspace, parent / "workprompts"}, excluded)
             git(parent, "clone", "--branch", "project/definition", str(self.workspace), str(downloaded))
             git(downloaded, "remote", "set-url", "origin", url)
             return downloaded
@@ -152,7 +187,7 @@ class InstallerWizardTest(unittest.TestCase):
             self.assertIn("[clone]", call.args[0])
             self.assertNotIn(str(self.workspace), call.args[0])
         self.assertNotIn("[", prompt.call_args_list[-1].args[0])
-        install_call.assert_called_once_with(downloaded, None, "init", False, False, None)
+        install_call.assert_called_once_with(downloaded, None, "init", False, False, None, workprompts=None)
 
     def test_download_falls_back_to_first_origin_branch_in_refname_order(self):
         first = "refs/remotes/origin/earlier"
@@ -167,12 +202,12 @@ class InstallerWizardTest(unittest.TestCase):
         (self.workspace / ".git").rename(self.workspace / ".git-fixture")
         prompt, install_call, _ = self.run_installer([], ("",))
         self.assertIn("[standalone]", prompt.call_args.args[0])
-        install_call.assert_called_once_with(self.template, None, "init", False, True, None)
+        install_call.assert_called_once_with(self.template, None, "init", False, True, None, workprompts=None)
 
     def test_non_tty_no_arguments_skips_workspace_prompt(self):
         prompt, install_call, _ = self.run_installer([], tty=False)
         prompt.assert_not_called()
-        install_call.assert_called_once_with(self.template, None, "init", False, True, None)
+        install_call.assert_called_once_with(self.template, None, "init", False, True, None, workprompts=None)
 
     def test_update_and_check_default_to_the_bound_sibling(self):
         with project.installation_lock(self.workspace, external=True) as home:
@@ -183,7 +218,7 @@ class InstallerWizardTest(unittest.TestCase):
             with self.subTest(mode=mode):
                 prompt, install_call, _ = self.run_installer([mode])
                 prompt.assert_not_called()
-                install_call.assert_called_once_with(self.workspace, MANIFEST, mode, False, False, self.ref)
+                install_call.assert_called_once_with(self.workspace, MANIFEST, mode, False, False, self.ref, workprompts=None)
 
     def test_explicit_init_only_uses_manifest_when_requested(self):
         git(self.workspace, "checkout", "project/definition")
@@ -195,7 +230,7 @@ class InstallerWizardTest(unittest.TestCase):
                 prompt, install_call, _ = self.run_installer(["init", str(self.workspace), *options])
                 prompt.assert_not_called()
                 install_call.assert_called_once_with(
-                    self.workspace, manifest, "init", "--non-interactive" in options, False, ref,
+                    self.workspace, manifest, "init", "--non-interactive" in options, False, ref, workprompts=None,
                 )
 
     def test_implicit_update_and_check_use_a_bound_plain_checkout(self):
@@ -209,7 +244,7 @@ class InstallerWizardTest(unittest.TestCase):
             with self.subTest(mode=mode):
                 prompt, install_call, _ = self.run_installer([mode])
                 prompt.assert_not_called()
-                install_call.assert_called_once_with(self.workspace, None, mode, False, False, None)
+                install_call.assert_called_once_with(self.workspace, None, mode, False, False, None, workprompts=None)
 
 
 class DashboardSetupTest(unittest.TestCase):
@@ -361,8 +396,77 @@ class InstallRootLauncherTest(unittest.TestCase):
         for path in (".gitignore", project.MANIFEST_FILE):
             self.assertFalse((self.workspace / path).exists())
         self.assertFalse((self.home / project.PROJECT_REF_FILE).exists())
+        self.assertEqual(self.root / "workprompts", workprompts.registered_repository(self.home))
         self.assertTrue(self.launcher.is_file())
         self.assertTrue(self.update_launcher.is_file())
+
+    def test_update_migrates_existing_plain_deployment_without_registering_board_again(self):
+        git(self.workspace, "init", "-b", "main")
+        with project.installation_lock(self.workspace, external=True) as home:
+            project.bind_workspace(self.workspace, home)
+            binding = home / project.PLAIN_REPOSITORY_FILE
+            binding.write_text(json.dumps({"slug": "workspace", "name": "Workspace", "board": "default"}))
+        before = binding.read_bytes()
+        with ExitStack() as stack:
+            for name in ("check_prerequisites", "check_hermes_features", "check_managed_runtime", "refresh_workflow"):
+                stack.enter_context(patch.object(install, name))
+            register = stack.enter_context(patch.object(install, "register_workspace"))
+            protect = stack.enter_context(patch.object(install, "protect_if_deployed"))
+            stack.enter_context(redirect_stdout(StringIO()))
+            install.install(self.workspace, None, "update", True, False, None)
+        register.assert_not_called()
+        protect.assert_called_once_with(self.template, self.workspace, self.home)
+        self.assertEqual(before, binding.read_bytes())
+        prompts = workprompts.registered_repository(self.home)
+        self.assertEqual(self.root / "workprompts", prompts)
+        self.assertEqual(sorted(f"{role}.md" for role in install.ROLES), git(prompts, "ls-tree", "--name-only", "HEAD").splitlines())
+        self.assertEqual("", git(self.workspace, "status", "--porcelain"))
+
+    def test_check_reports_update_until_workprompts_are_configured(self):
+        with project.installation_lock(self.workspace, external=True) as home:
+            project.bind_workspace(self.workspace, home)
+        with patch.object(install, "check_managed_runtime"), patch.object(install, "verify_workspace_registration",
+                                                                        return_value="project") as verify:
+            with self.assertRaisesRegex(ValueError, "No workprompts checkout.*update"):
+                install.check_deployment(self.workspace, None, None)
+            verify.assert_not_called()
+            with redirect_stdout(StringIO()):
+                install.configure_workprompts(self.workspace, self.home, None, interactive=False)
+            self.assertEqual("project", install.check_deployment(self.workspace, None, None))
+            verify.assert_called_once_with(self.workspace)
+
+    def test_workprompts_path_reuses_checkout_and_supports_explicit_rebind(self):
+        existing = self.root / "existing prompts"
+        checkout(existing, "https://github.com/example/prompts.git")
+        (existing / "architect.md").write_text("My architect prompt\n")
+        git(existing, "add", "architect.md")
+        git(existing, "commit", "-m", "Add existing work prompt")
+        with redirect_stdout(StringIO()):
+            with patch("builtins.input", return_value="") as prompt:
+                original = install.configure_workprompts(self.workspace, self.home, None, interactive=True)
+            selected = install.configure_workprompts(self.workspace, self.home, existing, interactive=False)
+            inferred = install.configure_workprompts(self.workspace, self.home, None, interactive=False)
+        self.assertEqual(self.root / "workprompts", original)
+        prompt.assert_called_once_with(f"Workprompts Git checkout [{original}]: ")
+        self.assertTrue(original.is_dir())
+        self.assertEqual(existing, selected)
+        self.assertEqual(existing, inferred)
+        self.assertEqual("My architect prompt", git(existing, "show", "HEAD:architect.md"))
+
+    def test_workprompts_reject_inside_source_and_linked_source_or_template_worktrees(self):
+        checkout(self.workspace, "https://github.com/example/source.git")
+        checkout(self.template, "https://github.com/example/template.git")
+        nested = self.workspace / "workprompts"
+        with self.assertRaisesRegex(ValueError, "directly under"):
+            install.configure_workprompts(self.workspace, self.home, nested, interactive=False)
+        self.assertFalse(nested.exists())
+        for source in (self.workspace, self.template):
+            with self.subTest(source=source):
+                clone = self.root / f"{source.name} linked"
+                git(source, "worktree", "add", "--detach", str(clone), "HEAD")
+                with self.assertRaisesRegex(ValueError, "separate Git repository"):
+                    install.configure_workprompts(self.workspace, self.home, clone, interactive=False)
+                self.assertEqual("", git(clone, "ls-tree", "--name-only", "HEAD"))
 
     def test_project_init_and_update_install_both_launchers(self):
         for mode in ("init", "update"):

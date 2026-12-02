@@ -64,7 +64,11 @@ update_template() {
     revision=$(git -C "$template" rev-parse --verify "refs/remotes/origin/$ref^{commit}")
     git -C "$template" merge-base --is-ancestor HEAD "$revision" ||
         fail "The existing template has local commits absent from $ref: $template"
-    git -C "$template" -c core.hooksPath=/dev/null merge --ff-only --no-overwrite-ignore "$revision" </dev/null
+    if [[ -f $template/scripts/template_guard.py ]]; then
+        python3 -B "$template/scripts/template_guard.py" "$template" "$revision"
+    else
+        git -C "$template" -c core.hooksPath=/dev/null merge --ff-only --no-overwrite-ignore "$revision"
+    fi
     [[ $(git -C "$template" rev-parse HEAD) == "$revision" ]] ||
         fail "The template changed during the update: $template"
 }
@@ -122,7 +126,8 @@ main() {
         'The directory you choose will be the root of this local Hermes instance.' \
         '  The .hermes-local/ directory stores the runtime and state.' \
         '  HERMES_KANBAN_TEMPLATE/ holds the workflow, profiles, and skills shared across projects.' \
-        '  Your Git repository supplies the code and AGENTS.md instructions for card worktrees.' >&2
+        '  workprompts/ is a separate Git checkout for editable project instructions for each role.' \
+        '  Your Git repository supplies the source for native card worktrees.' >&2
     while [[ -z $parent ]]; do
         printf 'Choose a dedicated installation directory, for example ~/HERMES_DEV/HERMES_KANBAN_PREBINDGEN.\n' >&2
         printf 'Enter an absolute path or a path relative to %s.\n' "$(pwd -P)" >&2

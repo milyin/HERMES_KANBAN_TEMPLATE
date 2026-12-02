@@ -62,8 +62,11 @@ update_template() {
     require_clean_template
     template_git merge-base --is-ancestor HEAD "$revision" ||
         fail "Template branch $branch has local commits absent from its upstream. Reconcile them before updating."
-    template_git -c core.hooksPath=/dev/null merge --ff-only --no-overwrite-ignore "$revision" ||
-        fail "Git could not fast-forward the template while preserving local files."
+    if [[ -f $template/scripts/template_guard.py ]]; then
+        python3 -B "$template/scripts/template_guard.py" "$template" "$revision"
+    else
+        git -C "$template" -c core.hooksPath=/dev/null merge --ff-only --no-overwrite-ignore "$revision"
+    fi
     [[ $(template_git symbolic-ref --quiet HEAD) == "$head" &&
         $(template_git rev-parse --verify HEAD) == "$revision" ]] ||
         fail "The template changed during the update."

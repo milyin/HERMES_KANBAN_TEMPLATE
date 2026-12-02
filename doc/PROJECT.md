@@ -6,6 +6,20 @@ Select the Git checkout that contains the code. The installer configures the boa
 
 Use the conventional `AGENTS.md` for repository guidance if you have it. The installer requires no harness-specific files and adds no policy or ignore rules to an existing checkout. Local work can proceed without an origin, GitHub credentials, or a component list. The Architect saves reports under `$HERMES_HOME/project-state/`. GitHub PR delivery requires a GitHub remote and the relevant authentication. An ordinary checkout alone grants no automated merge authority.
 
+## Adapt the roles for this project
+
+Select a sibling Git checkout for workprompts during setup. You can also pass its path explicitly.
+
+```sh
+./install.sh init ../my-project --workprompts ../workprompts
+```
+
+Setup creates a commit containing `developer.md`, `reviewer.md`, `coordinator.md`, and `architect.md`. For example, put the project's review criteria in `reviewer.md` and the Architect's project priorities in `architect.md`. Keep repository build instructions that apply to everyone in the source checkout's usual `AGENTS.md`.
+
+Hermes reads each role's committed prompt. For example, ask the Reviewer to remember a project-specific regression check. The Reviewer uses the `hermes_workprompt` tool to read its current instructions and commit the edit. You can also edit a file and commit it yourself. A saved but uncommitted edit stays out of role instructions. Inspect the history with `git -C ../workprompts log -p -- reviewer.md`. A Git remote is optional. Configure and push one yourself if you want to share that history. Template updates preserve the workprompts repository.
+
+The base profiles, managed skills and card workflow belong to the template. The deployment makes its tracked source files and their directories read-only during normal use. The operator's updater temporarily opens the directories for a fast-forward. Git metadata remains available to the updater. File modes protect against ordinary writes. The operating-system owner can change them. To promote a project adaptation into the shared workflow, review it in a separate development checkout of the template and distribute it through the usual update.
+
 ## Optional manifest-based projects
 
 Existing deployments with a pinned manifest keep their multi-repository workflow. For an explicit manifest installation, use `./install.sh init ../my-workspace --project-ref refs/remotes/origin/BRANCH`. In this mode the workspace is a separate project-definition repository and the selected ref supplies the governing documents. The following manifest settings apply to that mode.

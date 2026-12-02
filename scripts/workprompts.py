@@ -1,0 +1,272 @@
+"""Manage the four committed role work prompts in a separate local Git repository."""
+# Copyright (c) 2026
+
+from contextlib import contextmanager
+import fcntl
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+
+PROFILES = ("architect", "coordinator", "developer", "reviewer")
+WORKPROMPTS_ROOT_FILE = Path("kanban-workflow/workprompts-root")
+COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+DEFAULT_PROMPTS = {
+    profile: f"# {profile.title()} work prompt\n\n"
+             "Add project-specific guidance for this role here.\n"
+    for profile in PROFILES
+}
+
+
+def filename(profile):
+    if profile not in PROFILES:
+        raise ValueError(f"Choose one of these work prompt profiles: {', '.join(PROFILES)}")
+    return f"{profile}.md"
+
+
+def _git_args(path, *args):
+    return ["git", "--no-replace-objects", "-C", str(path), "-c", "core.fsmonitor=false",
+            "-c", f"core.hooksPath={os.devnull}", "-c", "core.filesRefLockTimeout=1000", *args]
+
+
+def _git_env(index=None):
+    env = {
+        "PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C",
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0",
+        "GIT_AUTHOR_NAME": "Hermes", "GIT_AUTHOR_EMAIL": "hermes@localhost",
+        "GIT_COMMITTER_NAME": "Hermes", "GIT_COMMITTER_EMAIL": "hermes@localhost",
+    }
+    if index is not None:
+        env["GIT_INDEX_FILE"] = str(index)
+    return env
+
+
+def _git(path, *args, data=None, index=None, check=True):
+    stdin = {"stdin": subprocess.DEVNULL} if data is None else {"input": data}
+    result = subprocess.run(_git_args(path, *args), env=_git_env(index), capture_output=True, **stdin)
+    if check and result.returncode:
+        # Arguments and Git diagnostics can contain user-controlled config values.
+        raise ValueError(f"Git {args[0]} failed in the workprompts repository {path}")
+    return result
+
+
+def _git_text(path, *args, **kwargs):
+    return _git(path, *args, **kwargs).stdout.decode("utf-8").rstrip("\n")
+
+
+def _checkout(path):
+    path = Path(path).expanduser().resolve()
+    root = _git(path, "rev-parse", "--show-toplevel", check=False)
+    if root.returncode or Path(os.fsdecode(root.stdout).rstrip("\n")).resolve() != path:
+        raise ValueError(f"Choose a separate Git checkout for workprompts: {path}")
+    return path
+
+
+def _head(path):
+    return _git_text(path, "rev-parse", "--quiet", "--verify", "HEAD^{commit}", check=False) or None
+
+
+def prompt_commit(path):
+    revision = _head(_checkout(path))
+    if revision is None:
+        raise ValueError("The workprompts repository has no committed prompts yet")
+    return revision
+
+
+def _entry(path, revision, name):
+    if revision is None:
+        return None
+    tree = _git(path, "ls-tree", "-z", revision, "--", name).stdout
+    if not tree:
+        return None
+    mode, kind, oid = tree.split(b"\t", 1)[0].decode("ascii").split()
+    if kind != "blob" or mode not in {"100644", "100755"}:
+        raise ValueError(f"{name} must be a regular Markdown file in the workprompts repository")
+    return mode, oid
+
+
+def read_prompt(path, profile, *, revision=None):
+    name = filename(profile)
+    path = _checkout(path)
+    revision = _head(path) if revision is None else revision
+    if revision is None or not COMMIT.fullmatch(revision):
+        raise ValueError("Provide the complete Git commit ID for the work prompt")
+    if _git_text(path, "rev-parse", "--verify", f"{revision}^{{commit}}", check=False) != revision:
+        raise ValueError("The specified workprompts revision is unavailable")
+    entry = _entry(path, revision, name)
+    if entry is None:
+        raise ValueError(f"No committed work prompt for {profile} at {revision}")
+    try:
+        text = _git(path, "cat-file", "blob", entry[1]).stdout.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"The committed work prompt {name} must contain UTF-8 text") from error
+    if "\0" in text:
+        raise ValueError(f"The committed work prompt {name} contains a NUL character")
+    return text
+
+
+def _content_bytes(content):
+    if not isinstance(content, str) or "\0" in content:
+        raise ValueError("Work prompts must contain UTF-8 text without NUL characters")
+    try:
+        return content.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ValueError("Work prompts must contain valid UTF-8 text") from error
+
+
+@contextmanager
+def _edit_lock(path):
+    git_dir = Path(_git_text(path, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    with (git_dir / "hermes-workprompts.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _check_targets(path, head, names):
+    attributes = _git(path, "check-attr", "-z", "filter", "--", *names).stdout.split(b"\0")
+    selected = {value.decode("utf-8") for value in attributes[2::3] if value not in (b"unset", b"unspecified")}
+    if selected:
+        settings = _git(path, "config", "--null", "--list").stdout
+        for line in settings.split(b"\0"):
+            key, _, value = line.partition(b"\n")
+            section, _, option = os.fsdecode(key).rpartition(".")
+            if (value and section.startswith("filter.") and section.removeprefix("filter.") in selected
+                    and option in {"clean", "smudge", "process"}):
+                raise ValueError("An executable Git filter applies to a work prompt")
+    for name in names:
+        target = path / name
+        entry = _entry(path, head, name)
+        if entry is None and (target.exists() or target.is_symlink()):
+            raise ValueError(f"Commit or move the existing {name} before initializing workprompts")
+        # A Git index flag such as assume-unchanged can hide local edits from status.
+        dirty = entry is not None and (
+            target.is_symlink() or not target.is_file()
+            or _git_text(path, "hash-object", f"--path={name}", "--", name) != entry[1]
+        )
+        if dirty or _git(path, "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=all",
+                         "--", name).stdout:
+            raise ValueError(f"{name} has local or staged changes. Commit or move them before editing it")
+
+
+def _commit_prompts(path, head, changes, message):
+    # Build the commit from HEAD plus only the requested files. The user's index is independent.
+    with tempfile.TemporaryDirectory(prefix="hermes-workprompts-") as directory:
+        index = Path(directory) / "index"
+        _git(path, "read-tree", head or "--empty", index=index)
+        for name, content in changes.items():
+            entry = _entry(path, head, name)
+            mode = entry[0] if entry else "100644"
+            blob = _git_text(path, "hash-object", "-w", "--stdin", data=content)
+            _git(path, "update-index", "--add", "--cacheinfo", f"{mode},{blob},{name}", index=index)
+        tree = _git_text(path, "write-tree", index=index)
+    parent = ("-p", head) if head else ()
+    revision = _git_text(path, "commit-tree", "--no-gpg-sign", tree, *parent, "-m", message)
+    old_tree = head or _git_text(path, "hash-object", "-t", "tree", "-w", "--stdin", data=b"")
+    old_ref = head or "0" * len(revision)
+
+    args = _git_args(path, "update-ref", "-m", message, "--stdin")
+    applied = False
+    try:
+        with subprocess.Popen(args, env=_git_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True) as update:
+            update.stdin.write(f"start\nupdate HEAD {revision} {old_ref}\nprepare\n")
+            update.stdin.flush()
+            if update.stdout.readline().strip() != "start: ok" or update.stdout.readline().strip() != "prepare: ok":
+                raise ValueError("The workprompts repository changed while preparing the commit. Read it again and retry")
+            # Git checks the worktree and index before replacing the affected paths.
+            _git(path, "read-tree", "--no-sparse-checkout", "-m", "-u", old_tree, revision)
+            applied = True
+            update.stdin.write("commit\n")
+            update.stdin.flush()
+            if update.stdout.readline().strip() != "commit: ok":
+                raise ValueError("Git could not finish the workprompts commit")
+    except (OSError, ValueError):
+        current = _head(path)
+        if current == revision:
+            return revision
+        if applied and current == head:
+            _git(path, "read-tree", "--no-sparse-checkout", "-m", "-u", revision, old_tree)
+        raise
+    return revision
+
+
+def initialize(path, *, templates=None):
+    path = Path(path).expanduser().resolve()
+    supplied = {} if templates is None else templates
+    defaults = {filename(profile): _content_bytes(text) for profile, text in {**DEFAULT_PROMPTS, **supplied}.items()}
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not (path / ".git").exists() and not any(path.iterdir()):
+        _git(path, "init", "--template=", "--initial-branch=main")
+    path = _checkout(path)
+    with _edit_lock(path):
+        head = _head(path)
+        missing = {name: content for name, content in defaults.items() if _entry(path, head, name) is None}
+        if missing:
+            _check_targets(path, head, missing)
+            _commit_prompts(path, head, missing, "Initialize workprompts")
+    return path
+
+
+def edit_prompt(path, profile, content, *, expected_commit=None):
+    name = filename(profile)
+    desired = _content_bytes(content)
+    path = _checkout(path)
+    with _edit_lock(path):
+        head = _head(path)
+        if head is None:
+            raise ValueError("Initialize the workprompts repository before editing")
+        entry = _entry(path, head, name)
+        if entry and _git(path, "cat-file", "blob", entry[1]).stdout == desired:
+            return head
+        if expected_commit is not None and head != expected_commit:
+            raise ValueError("The workprompts commit changed. Read the current prompt and retry the edit")
+        _check_targets(path, head, (name,))
+        return _commit_prompts(path, head, {name: desired}, f"Update {profile} work prompt")
+
+
+def recorded_repository(runtime):
+    runtime = Path(runtime).expanduser().resolve()
+    marker = runtime / WORKPROMPTS_ROOT_FILE
+    if not marker.exists() and not marker.is_symlink():
+        return None
+    if marker.is_symlink() or not marker.is_file() or marker.parent.resolve() != marker.parent:
+        raise ValueError(f"The workprompts binding must be a regular file inside {runtime}")
+    value = marker.read_text(encoding="utf-8").removesuffix("\n")
+    repository = Path(value)
+    if not repository.is_absolute() or "\n" in value or repository.resolve() != repository:
+        raise ValueError(f"Invalid workprompts binding in {marker}")
+    return repository
+
+
+def registered_repository(runtime):
+    repository = recorded_repository(runtime)
+    return _checkout(repository) if repository is not None else None
+
+
+def register(runtime, path, *, replace=False):
+    runtime = Path(runtime).expanduser().resolve()
+    path = _checkout(path)
+    if path.is_relative_to(runtime) or runtime.is_relative_to(path) or "\n" in str(path):
+        raise ValueError("Use a separate workprompts directory outside the Hermes runtime")
+    marker = runtime / WORKPROMPTS_ROOT_FILE
+    marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if marker.parent.resolve() != marker.parent:
+        raise ValueError(f"The workprompts binding must be stored inside {runtime}")
+    with marker.with_name("workprompts-root.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        previous = recorded_repository(runtime)
+        if previous == path:
+            return path
+        if previous is not None and not replace:
+            raise ValueError(f"The Hermes runtime already uses workprompts from {previous}")
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=marker.parent, delete=False) as out:
+            staged = Path(out.name)
+            try:
+                out.write(str(path) + "\n")
+                out.close()
+                staged.replace(marker)
+            finally:
+                staged.unlink(missing_ok=True)
+    return path

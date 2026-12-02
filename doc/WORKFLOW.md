@@ -1,6 +1,6 @@
 # Hermes Kanban workflow specification
 
-The workflow uses the standard Hermes dispatcher and one card from development through review. It supports repository work, PRs, and tasks with other deliverables. The repository contains reusable configuration and launch scripts. A GitHub-backed workspace supplies the governing project policy. Each card identifies the work and its deliverables.
+The workflow uses the standard Hermes dispatcher and one card from development through review. It supports repository work, PRs, and tasks with other deliverables. The read-only template supplies the base profiles, managed skills and shared card workflow. A separate workprompts repository supplies the project’s adaptations for each role. Each card identifies the work and its deliverables.
 
 ## Worktree cards in an ordinary repository
 
@@ -14,6 +14,8 @@ The board uses the selected source checkout as its default working directory. He
 | `coordinator` | Routes existing cards, resolves or escalates blockers, checks quota, and reconciles publication, review, merge and archive. |
 | `developer` | Implements and tests the card in a dedicated Codex session. |
 | `reviewer` | Reviews the deliverable in native Hermes with a fixed model configured on the profile. |
+
+Each profile receives its own committed `<profile>.md` from the workprompts checkout. Those instructions specialize the shared workflow within the role's existing permissions. For example, the Coordinator can adapt how it reports quota pressure and remains responsible for the flow of existing cards. A change to this shared responsibility belongs in the template. Role adaptations use the workprompts Git history, independently of card branches and project memory.
 
 The developer uses its configured Hermes model to manage Codex. For a new or resumed Codex turn, the launcher checks for a standalone `model: MODEL` line in the card description, then the operator's latest standalone `model: MODEL` comment, then the Codex default chosen during installation. An empty operator comment containing only `model:` clears the comment override. If Codex rejects an override, the launcher retries once with the configured default and reuses the saved thread when available.
 

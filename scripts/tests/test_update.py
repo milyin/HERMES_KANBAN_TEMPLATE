@@ -4,11 +4,16 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+sys.path.insert(0, str(ROOT / "scripts"))
+from template_guard import protect_if_deployed
 
 
 class TemplateUpdateTest(unittest.TestCase):
@@ -23,6 +28,7 @@ class TemplateUpdateTest(unittest.TestCase):
         self.git(self.source, "init", "-b", "release")
         (self.source / "scripts").mkdir()
         shutil.copyfile(ROOT / "scripts" / "project.py", self.source / "scripts" / "project.py")
+        shutil.copy2(ROOT / "scripts/template_guard.py", self.source / "scripts/template_guard.py")
         shutil.copy2(ROOT / "update.sh", self.source / "update.sh")
         (self.source / ".gitignore").write_text("/.hermes-local/\n/ignored-settings\n")
         self.install_version("original installer")
@@ -105,6 +111,29 @@ class TemplateUpdateTest(unittest.TestCase):
         self.assertEqual(["updated installer", "update", str(workspace)], self.receipt.read_text().splitlines())
         self.assertEqual(b"preserve local memory", (runtime / "memory").read_bytes())
         self.assertEqual("preserved", (workspace / "local-work").read_text())
+
+    def test_deployed_sources_stay_read_only_across_operator_updates(self):
+        workspace = self.area / "workspace"
+        workspace.mkdir()
+        runtime = self.runtime(self.area)
+        marker = runtime / "kanban-workflow/workspace-root"
+        marker.parent.mkdir()
+        marker.write_text(str(workspace) + "\n")
+        # TemporaryDirectory must be able to remove the locked checkout.
+        def allow_cleanup():
+            for directory, _, _ in os.walk(self.template):
+                Path(directory).chmod(0o700)
+        self.addCleanup(allow_cleanup)
+        protect_if_deployed(self.template, workspace, runtime)
+        (self.source / "scripts/new-helper").write_text("new helper")
+        self.git(self.source, "add", "scripts/new-helper")
+        self.next_release()
+        result = self.run_update("--deployment-root", self.area)
+        self.assertEqual(0, result.returncode, result.stderr)
+        for path in [self.template, self.template / "scripts", self.template / "install.sh",
+                     self.template / "scripts/new-helper"]:
+            self.assertEqual(0, path.stat().st_mode & 0o222)
+        self.assertTrue(workspace.stat().st_mode & 0o200)
 
     def test_unbound_root_does_not_fall_back_to_standalone(self):
         self.runtime(self.template)

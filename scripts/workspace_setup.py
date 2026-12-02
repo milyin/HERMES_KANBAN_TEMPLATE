@@ -50,6 +50,47 @@ def destination_key(name):
     return unicodedata.normalize("NFC", name).casefold()
 
 
+def workprompts_destination(workspace, template, value):
+    parent = workspace.parent
+    path = Path(os.path.abspath(parent / Path(value).expanduser()))
+    if path.parent.resolve() != parent:
+        raise ValueError(f"Choose a workprompts checkout directly under {parent}.")
+    path = parent / path.name
+    reserved = {destination_key(workspace.name), destination_key(HOME_NAME)}
+    if template.parent == parent:
+        reserved.add(destination_key(template.name))
+    if (destination_key(path.name) in reserved or path.is_relative_to(template) or template.is_relative_to(path)):
+        raise ValueError("Choose a separate checkout for workprompts alongside the source and template.")
+    if path.is_symlink() or path.exists() and not path.is_dir():
+        raise ValueError(f"The workprompts checkout path {path} is occupied.")
+    if path.is_dir() and any(path.iterdir()):
+        validate_git_workspace(path)
+        common = git_common_directory(path)
+        for checkout in (workspace, template):
+            checkout_common = git_common_directory(checkout)
+            if checkout_common is not None and common is not None and checkout_common.samefile(common):
+                raise ValueError(f"Workprompts must use a separate Git repository from {checkout}.")
+    return path
+
+
+def git_common_directory(path):
+    result = run_git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    return None if result.returncode else Path(result.stdout.rstrip("\n"))
+
+
+def default_workprompts_destination(workspace, template):
+    parent = workspace.parent
+    names = {destination_key(workspace.name)}
+    if template != parent and template.is_relative_to(parent):
+        names.add(destination_key(template.relative_to(parent).parts[0]))
+    name = "workprompts"
+    suffix = 2
+    while name in names:
+        name = f"workprompts-{suffix}"
+        suffix += 1
+    return parent / name
+
+
 def download_destination(parent, value, excluded):
     path = Path(value).expanduser()
     path = Path(os.path.abspath(parent / path))
@@ -225,22 +266,16 @@ def clone_workspace(parent, url, select_ref, *, ask=None, excluded=()):
     return destination
 
 
-def seed_workspace(checkout, name):
+def seed_workspace(checkout):
     subprocess.run(["git", "init", "--template=", "--initial-branch=main", str(checkout)], check=True)
-    (checkout / "AGENTS.md").write_text(
-        f"# {name} workspace\n\n"
-        "Record this project's goals, repository responsibilities, and verification commands here.\n"
-        "Follow each repository's own guidance when working in it.\n",
-        encoding="utf-8",
-    )
-    subprocess.run(["git", "-C", str(checkout), "add", "--force", "--", "AGENTS.md"], check=True)
     subprocess.run(
-        ["git", "-C", str(checkout), "-c", "core.hooksPath=/dev/null", "commit", "-m", "Add workspace guidance"],
+        ["git", "-C", str(checkout), "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty",
+         "-m", "Initialize repository"],
         check=True,
     )
 
 
-def create_workspace(parent, repo, name, visibility):
+def create_workspace(parent, repo, visibility):
     if visibility not in ("private", "public"):
         raise ValueError("Enter private or public.")
     destination = destination_for(parent, repo)
@@ -248,7 +283,7 @@ def create_workspace(parent, repo, name, visibility):
         raise ValueError("Install and sign in to the GitHub CLI (gh) before creating a workspace repository.")
     with tempfile.TemporaryDirectory(dir=parent, prefix=".workspace-") as temporary:
         checkout = Path(temporary) / "repository"
-        seed_workspace(checkout, name)
+        seed_workspace(checkout)
         destination_for(parent, repo)
         checkout.rename(destination)
 

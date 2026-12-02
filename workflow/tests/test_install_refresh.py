@@ -87,6 +87,7 @@ class InstallRefreshTest(unittest.TestCase):
         with ExitStack() as context:
             context.enter_context(patch.object(install, "check_prerequisites", return_value=environment(workspace)))
             context.enter_context(patch.object(install, "check_hermes_features"))
+            context.enter_context(patch.object(install, "configure_workprompts"))
             runner = context.enter_context(patch.object(install.subprocess, "run", side_effect=run_workflow))
             context.enter_context(patch.object(kanban.shutil, "which", return_value="/test/bin/tool"))
             command = context.enter_context(patch.object(kanban, "command", side_effect=hermes_command))

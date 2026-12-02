@@ -92,7 +92,7 @@ class WorkspaceSetupTest(unittest.TestCase):
         self.assertEqual("project/definition", git(workspace, "branch", "--show-current"))
         self.assertEqual(FEATURE, git(workspace, "rev-parse", "--symbolic-full-name", "@{upstream}"))
         self.assertTrue((workspace / "AGENTS.md").is_file())
-        install_call.assert_called_once_with(workspace, None, "init", False, False, None)
+        install_call.assert_called_once_with(workspace, None, "init", False, False, None, workprompts=None)
         self.assertFalse((self.parent / project.HOME_NAME).exists())
 
     def test_clones_plain_default_branch_without_scaffolding(self):
@@ -102,7 +102,7 @@ class WorkspaceSetupTest(unittest.TestCase):
         workspace = self.parent / "Project_Workspace"
         self.assertEqual("main", git(workspace, "branch", "--show-current"))
         self.assertEqual("", git(workspace, "ls-files"))
-        install_call.assert_called_once_with(workspace, None, "init", False, False, None)
+        install_call.assert_called_once_with(workspace, None, "init", False, False, None, workprompts=None)
 
     def test_clones_empty_repository_without_branch_prompt(self):
         prompts, install_call, output, _ = self.run_wizard((REPO, ""))
@@ -110,7 +110,7 @@ class WorkspaceSetupTest(unittest.TestCase):
         self.assertEqual(2, prompts.call_count)
         self.assertIn("has no branches yet", output)
         self.assertTrue((workspace / ".git").is_dir())
-        install_call.assert_called_once_with(workspace, None, "init", False, False, None)
+        install_call.assert_called_once_with(workspace, None, "init", False, False, None, workprompts=None)
 
     def test_explicit_download_destination_reuses_empty_directory_and_allows_feature_choice(self):
         self.push_origin(feature=True)
@@ -122,7 +122,7 @@ class WorkspaceSetupTest(unittest.TestCase):
         self.assertIn("Git branch to check out [main]", prompts.call_args_list[-1].args[0])
         self.assertEqual("project/definition", git(workspace, "branch", "--show-current"))
         self.assertEqual(0o700, workspace.stat().st_mode & 0o777)
-        install_call.assert_called_once_with(workspace, None, "init", False, False, None)
+        install_call.assert_called_once_with(workspace, None, "init", False, False, None, workprompts=None)
 
     def test_matching_download_reuses_dirty_single_branch_checkout_and_fetches_new_default(self):
         source = self.push_origin(feature=True)
@@ -262,7 +262,7 @@ class WorkspaceSetupTest(unittest.TestCase):
         self.assertEqual("operator's unfinished text", (declined / "AGENTS.md").read_text())
         self.assertEqual(self.parent / "Project_Workspace-2", install_call.call_args.args[0])
 
-    def test_creates_private_repository_after_confirmation_and_pushes_seed(self):
+    def test_creates_private_repository_after_confirmation_and_pushes_empty_commit(self):
         run = subprocess.run
         git_calls = []
 
@@ -275,16 +275,16 @@ class WorkspaceSetupTest(unittest.TestCase):
             git(workspace, "push", "-u", "origin", "main")
             return subprocess.CompletedProcess(command, 0)
 
-        prompts, install_call, output, _ = self.run_wizard(("create", REPO, "", "", "yes"), gh=gh)
-        self.assertIn("The initial commit adds an AGENTS.md", output)
+        prompts, install_call, output, _ = self.run_wizard(("create", REPO, "", "yes"), gh=gh)
+        self.assertIn("The initial empty commit gives Git a starting point", output)
         workspace = self.parent / "Project_Workspace"
         self.assertIn(f"Create private GitHub repository {REPO}", prompts.call_args_list[-1].args[0])
         self.assertEqual([[
             "gh", "repo", "create", REPO, "--private", "--source", str(workspace), "--remote", "origin", "--push",
         ]], git_calls)
-        self.assertEqual("AGENTS.md", git(self.bare, "ls-tree", "--name-only", "refs/heads/main"))
-        self.assertIn("project's goals", git(self.bare, "show", "refs/heads/main:AGENTS.md"))
-        install_call.assert_called_once_with(workspace, None, "init", False, False, None)
+        self.assertEqual("", git(self.bare, "ls-tree", "--name-only", "refs/heads/main"))
+        self.assertEqual("Initialize repository", git(self.bare, "log", "-1", "--format=%s", "refs/heads/main"))
+        install_call.assert_called_once_with(workspace, None, "init", False, False, None, workprompts=None)
 
     def test_bound_parent_refuses_creation_before_checkout_or_gh(self):
         existing = self.parent / "Existing"
@@ -295,14 +295,14 @@ class WorkspaceSetupTest(unittest.TestCase):
         def gh(command, *args, **kwargs):
             self.fail(f"Unexpected command: {command}")
 
-        _, install_call, _, error = self.run_wizard(("create", REPO, "", "", "yes"), status=1, gh=gh)
+        _, install_call, _, error = self.run_wizard(("create", REPO, "", "yes"), status=1, gh=gh)
         self.assertIn(f"already bound to {existing}", error)
         self.assertFalse((self.parent / "Project_Workspace").exists())
         self.assertEqual("", git(self.bare, "for-each-ref"))
         install_call.assert_not_called()
 
     def test_declined_creation_leaves_parent_and_remote_untouched(self):
-        prompts, install_call, _, error = self.run_wizard(("create", REPO, "", "", ""), status=1)
+        prompts, install_call, _, error = self.run_wizard(("create", REPO, "", ""), status=1)
         self.assertIn("[no]", prompts.call_args_list[-1].args[0])
         self.assertIn("Installation cancelled", error)
         self.assertEqual([self.template], list(self.parent.iterdir()))

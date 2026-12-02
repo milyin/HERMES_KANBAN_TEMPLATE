@@ -7,4 +7,5 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 workspace=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+export PYTHONDONTWRITEBYTECODE=1
 exec python3 "$workspace/scripts/install.py" "$@"

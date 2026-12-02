@@ -51,7 +51,7 @@ class RuntimeParentTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "directly in your home directory"):
                 workspace_setup.clone_workspace(self.home, "https://github.com/example/workspace", None)
             with self.assertRaisesRegex(ValueError, "directly in your home directory"):
-                workspace_setup.create_workspace(self.home, "example/workspace", "Example", "private")
+                workspace_setup.create_workspace(self.home, "example/workspace", "private")
         run.assert_not_called()
         self.assertEqual([], list(self.home.iterdir()))
 
@@ -77,4 +77,4 @@ class RuntimeParentTest(unittest.TestCase):
                 patch.object(install, "check_deployment", return_value="p_example") as verify, redirect_stdout(StringIO()):
             install.install(workspace, MANIFEST, "check", False, False, None)
         validate.assert_called_once_with(workspace, MANIFEST, home=runtime)
-        verify.assert_called_once_with(workspace, MANIFEST)
+        verify.assert_called_once_with(workspace, MANIFEST, None)
