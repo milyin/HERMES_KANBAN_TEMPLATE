@@ -10,18 +10,9 @@ import stat
 import subprocess
 import tempfile
 
+from runtime_packages import BUILTINS, CODE_ROOT, ROLES, SKILL_ROOTS, ignored, managed_source, read_state
 
-WORKFLOW_FILES = (
-    "codex_session.py", "repository.py", "kanban.py", "github_app.py", "roles.py", "role_evidence.py",
-    "publication.py", "wiki_reports.py", "references.py", "components.py", "worker_sandbox.py",
-)
-PROJECT_FILES = ("project.py", "project_policy.py", "workprompts.py")
-PROFILES = {
-    "developer": "Runs Codex for Kanban development tasks.",
-    "reviewer": "Independently reviews Kanban deliverables.",
-    "coordinator": "Coordinates the existing project backlog and releases.",
-    "architect": "Sets technical direction and reports to the operator.",
-}
+
 SCHEDULED = ("coordinator", "architect")
 REVISION = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -42,46 +33,100 @@ def _git(template, *args, data=None, index=None):
     return result.stdout
 
 
-def _runtime_file(root, name):
+def _open_directory(root, path, stack):
+    for directory in path.parts:
+        root = os.open(directory, DIRECTORY, dir_fd=root)
+        stack.callback(os.close, root)
+    return root
+
+
+def _read_file(parent, name, display):
+    descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    with os.fdopen(descriptor, "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError(f"Expected a regular managed runtime file at {display}")
+        return ("100755" if info.st_mode & 0o111 else "100644", file.read())
+
+
+def _runtime_entry(root, name):
     """Read one allowlisted regular file without following links inside the runtime."""
     path = Path(name)
     try:
         with ExitStack() as stack:
-            parent = root
-            for directory in path.parts[:-1]:
-                parent = os.open(directory, DIRECTORY, dir_fd=parent)
-                stack.callback(os.close, parent)
-            descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-            with os.fdopen(descriptor, "rb") as file:
-                info = os.fstat(file.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    raise ValueError(f"Expected a regular managed runtime file at {name}")
-                return file.read()
+            return _read_file(_open_directory(root, path.parent, stack), path.name, name)
     except FileNotFoundError:
         return None
     except OSError as error:
         raise ValueError(f"Could not safely read the managed runtime file {name}") from error
 
 
+def _runtime_file(root, name):
+    entry = _runtime_entry(root, name)
+    return None if entry is None else entry[1]
+
+
+def _walk_runtime_tree(root, prefix, *, exclude=()):
+    files = {}
+    for name in sorted(os.listdir(root)):
+        if name in exclude or ignored(name):
+            continue
+        relative = prefix / name
+        if name.casefold() == ".git" or "\\" in name:
+            raise ValueError(f"Invalid managed runtime path {relative}")
+        try:
+            mode = os.stat(name, dir_fd=root, follow_symlinks=False).st_mode
+            if stat.S_ISDIR(mode):
+                with ExitStack() as stack:
+                    subdir = _open_directory(root, Path(name), stack)
+                    files.update(_walk_runtime_tree(subdir, relative))
+            else:
+                files[relative.as_posix()] = _read_file(root, name, relative)
+        except OSError as error:
+            raise ValueError(f"Could not safely read the managed runtime path {relative}") from error
+    return files
+
+
+def _runtime_tree(root, directory, *, exclude=()):
+    with ExitStack() as stack:
+        try:
+            parent = _open_directory(root, Path(directory), stack)
+        except FileNotFoundError:
+            return {}
+        except OSError as error:
+            raise ValueError(f"Could not safely open the managed runtime directory {directory}") from error
+        return _walk_runtime_tree(parent, Path(), exclude=exclude)
+
+
+def _directory_exists(root, directory):
+    with ExitStack() as stack:
+        try:
+            _open_directory(root, directory, stack)
+        except FileNotFoundError:
+            return False
+        except OSError as error:
+            raise ValueError(f"Could not safely open the managed runtime directory {directory}") from error
+        return True
+
+
 def _sources(configured_workprompts):
-    for folder, filenames in (("workflow", WORKFLOW_FILES), ("scripts", PROJECT_FILES)):
-        for name in filenames:
-            yield f"{folder}/{name}", (f"kanban-workflow/{name}",)
-    for profile in PROFILES:
+    for profile in ROLES:
         yield f"workflow/{profile}.md", (f"kanban-workflow/profiles/{profile}/SOUL.md", f"profiles/{profile}/SOUL.md")
-        yield f"workflow/skills/{profile}/SKILL.md", (f"profiles/{profile}/skills/hermes-kanban-{profile}/SKILL.md",)
-    plugin_dirs = [f"profiles/{role}/plugins/hermes-kanban-role" for role in PROFILES
+    plugin_dirs = [f"profiles/{role}/plugins/hermes-kanban-role" for role in ROLES
                    if role in SCHEDULED or configured_workprompts]
     yield "workflow/role-plugin.yaml", tuple(f"{directory}/plugin.yaml" for directory in plugin_dirs)
     yield "workflow/role_plugin.py", tuple(f"{directory}/__init__.py" for directory in plugin_dirs)
 
 
+def _distribution_yaml(profile):
+    return (f"name: {profile}\nversion: 1.0.0\ndescription: {ROLES[profile]}\n"
+            "distribution_owned:\n  - SOUL.md\n").encode()
+
+
 def _check_generated(root, home):
-    for profile, description in PROFILES.items():
+    for profile in ROLES:
         name = f"kanban-workflow/profiles/{profile}/distribution.yaml"
-        wanted = (f"name: {profile}\nversion: 1.0.0\ndescription: {description}\n"
-                  "distribution_owned:\n  - SOUL.md\n")
-        if _runtime_file(root, name) != wanted.encode():
+        if _runtime_file(root, name) != _distribution_yaml(profile):
             raise ValueError(f"Generated runtime file {name} has changed or is missing. "
                              "Save any local edits separately and restore the installed version before updating.")
     for profile in SCHEDULED:
@@ -106,19 +151,101 @@ def _source_entries(template, revision):
     return entries
 
 
-def _source_bytes(template, name, entry):
+def _source_bytes(template, name, entry, *, text=True):
     mode, kind, oid = entry
     if kind != "blob" or mode not in {"100644", "100755"}:
         raise ValueError(f"Expected a regular template source at {name}")
     original = _git(template, "cat-file", "blob", oid)
-    if name not in {"scripts/project.py", "scripts/project_policy.py"}:
+    if text:
         original = original.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     return original
 
 
+def _runtime_alias(root, path, target):
+    with ExitStack() as stack:
+        try:
+            parent = _open_directory(root, path.parent, stack)
+            info = os.stat(path.name, follow_symlinks=False, dir_fd=parent)
+            if stat.S_ISLNK(info.st_mode):
+                if os.readlink(path.name, dir_fd=parent) != target:
+                    raise ValueError(f"Compatibility alias {path} must point to {target}")
+                return True, None
+            _, data = _read_file(parent, path.name, path)
+            return False, data
+        except FileNotFoundError:
+            return False, None
+        except OSError as error:
+            raise ValueError(f"Could not safely read the compatibility alias {path}") from error
+
+
+def _record_copy_edits(changes, name, mode, edited):
+    if len(edited) > 1:
+        copies = ", ".join(path for paths in edited.values() for path in paths)
+        raise ValueError(f"Installed copies of {name} differ: {copies}. Reconcile them before updating.")
+    if edited:
+        changes[name] = (mode, next(iter(edited)))
+
+
+def _capture_builtins(changes, template, root, entries, other_entries, state):
+    for name, source in BUILTINS.items():
+        last, attempted = entries.get(source), (other_entries or {}).get(source)
+        if last is None and attempted is None:
+            continue
+        code = CODE_ROOT / name
+        flat = CODE_ROOT.parent / name
+        canonical = _runtime_entry(root, code)
+        linked, legacy = _runtime_alias(root, flat, f"code/{name}")
+        if legacy is not None and state is not None and name not in state["legacy_aliases"]:
+            raise ValueError(f"Compatibility alias {flat} was replaced by a file. Reconcile it before updating.")
+        if linked and canonical is None:
+            raise ValueError(f"Managed runtime file {code} is missing. Restore or reconcile it before updating.")
+        if last and not linked and legacy is None:
+            raise ValueError(f"Managed runtime file {flat} is missing. Restore or reconcile it before updating.")
+        expected = {(entry[0], _source_bytes(template, source, entry, text=False)) for entry in (last, attempted) if entry}
+        legacy_expected = {data for _, data in expected}
+        if source not in {"scripts/project.py", "scripts/project_policy.py"}:
+            legacy_expected |= {data.replace(b"\r\n", b"\n").replace(b"\r", b"\n") for data in legacy_expected}
+        edited = {}
+        if canonical is not None and canonical not in expected:
+            edited.setdefault(canonical[1], []).append(code.as_posix())
+        if legacy is not None and legacy not in legacy_expected:
+            edited.setdefault(legacy, []).append(flat.as_posix())
+        mode = canonical[0] if canonical is not None else (last or attempted)[0]
+        _record_copy_edits(changes, source, mode, edited)
+
+
+def _capture_tree(changes, template, root, source, destination, entries, other_entries, owned, *, required=(), exclude=()):
+    present = _runtime_tree(root, destination, exclude=exclude)
+    last = {key.removeprefix(source + "/"): entry for key, entry in entries.items() if key.startswith(source + "/")}
+    attempted = {key.removeprefix(source + "/"): entry for key, entry in (other_entries or {}).items()
+                 if key.startswith(source + "/")}
+    for relative in sorted(last.keys() | attempted.keys() | present.keys()):
+        if any(ignored(part) for part in Path(relative).parts):
+            continue
+        name = f"{source}/{relative}"
+        deployed = f"{destination}/{relative}"
+        if managed_source(deployed) != name:
+            raise ValueError(f"Managed runtime path {deployed} cannot be mapped to {name}")
+        content = present.get(relative)
+        if content is None:
+            if relative in required and relative in last:
+                raise ValueError(f"Managed runtime file {deployed} is missing. Restore or reconcile it before updating.")
+            if relative in last and owned.get(deployed) == name and (other_entries is None or relative in attempted):
+                changes[name] = None
+            continue
+        expected = {(entry[0], _source_bytes(template, name, entry, text=False))
+                    for entry in (last.get(relative), attempted.get(relative)) if entry}
+        if relative in required and deployed not in owned and expected:
+            # The old installer wrote SKILL.md as text with owner read/write permissions.
+            expected.update({("100644", data.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
+                             for _, data in expected})
+        if content not in expected:
+            changes[name] = content
+
+
 def _capture_changes(template, home, baseline, *, also_installed=None):
     entries = _source_entries(template, baseline)
-    other_entries = _source_entries(template, also_installed) if also_installed and also_installed != baseline else {}
+    other_entries = _source_entries(template, also_installed) if also_installed and also_installed != baseline else None
     launcher = shlex.join([str(home / "workflow-venv/bin/python"), str(home / "kanban-workflow/kanban.py")]).encode()
     changes = {}
     try:
@@ -128,12 +255,26 @@ def _capture_changes(template, home, baseline, *, also_installed=None):
     try:
         if "workflow/kanban.py" in entries:
             _check_generated(root, home)
+        state = read_state(home)
+        if state is None and _directory_exists(root, CODE_ROOT):
+            raise ValueError(f"The managed code directory {CODE_ROOT} is occupied without installer ownership.")
+        owned = {} if state is None else state["files"]
+        _capture_builtins(changes, template, root, entries, other_entries, state)
+        _capture_tree(changes, template, root, "workflow/code", CODE_ROOT, entries, other_entries, owned, exclude=BUILTINS)
+        for role, destination in SKILL_ROOTS.items():
+            if state is None and _directory_exists(root, destination):
+                staging = f"kanban-workflow/profiles/{role}"
+                if (_runtime_file(root, f"{staging}/distribution.yaml") != _distribution_yaml(role)
+                        or not _runtime_file(root, f"{staging}/SOUL.md")):
+                    raise ValueError(f"The managed skill directory {destination} is occupied without installer ownership.")
+            _capture_tree(changes, template, root, f"workflow/skills/{role}", destination,
+                          entries, other_entries, owned, required=("SKILL.md",))
         configured = _runtime_file(root, "kanban-workflow/workprompts-root") is not None
         for name, installed in _sources(configured):
             if name not in entries:
                 continue
             expected = {_source_bytes(template, name, entries[name])}
-            if name in other_entries and other_entries[name] != entries[name]:
+            if other_entries and name in other_entries and other_entries[name] != entries[name]:
                 expected.add(_source_bytes(template, name, other_entries[name]))
             edited = {}
             for deployed in installed:
@@ -144,11 +285,7 @@ def _capture_changes(template, home, baseline, *, also_installed=None):
                     content = content.replace(launcher, b"@LAUNCHER@")
                 if content not in expected:
                     edited.setdefault(content, []).append(deployed)
-            if len(edited) > 1:
-                copies = ", ".join(path for paths in edited.values() for path in paths)
-                raise ValueError(f"Installed copies of {name} differ: {copies}. Reconcile them before updating.")
-            if edited:
-                changes[name] = (entries[name][0], next(iter(edited)))
+            _record_copy_edits(changes, name, entries[name][0], edited)
     finally:
         os.close(root)
     return changes
@@ -164,7 +301,13 @@ def capture_runtime(template, home, baseline, *, also_installed=None):
     with tempfile.TemporaryDirectory(prefix="hermes-runtime-capture-") as temporary:
         index = Path(temporary) / "index"
         _git(template, "read-tree", baseline, index=index)
-        for name, (mode, content) in changes.items():
+        for name, change in changes.items():
+            if change is None:
+                _git(template, "update-index", "--force-remove", "--", name, index=index)
+        for name, change in changes.items():
+            if change is None:
+                continue
+            mode, content = change
             oid = _git(template, "hash-object", "-w", "--stdin", data=content).strip().decode("ascii")
             _git(template, "update-index", "--add", "--cacheinfo", f"{mode},{oid},{name}", index=index)
         tree = _git(template, "write-tree", index=index).strip().decode("ascii")

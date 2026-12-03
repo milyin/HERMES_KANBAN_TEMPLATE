@@ -156,7 +156,13 @@ From the installation root, run:
 ./update.sh
 ```
 
-The updater copies edits to installed workflow helpers, managed profile instructions, skills and role plugins back to their source paths on a `hermes-local/<installation-name>` branch in `.hermes-kanban-workflow/`. It fetches the original upstream branch and merges it into the installation branch. The runtime refresh uses the resulting commit. The installation branch stays checked out so you can review and push its commits.
+The updater captures local changes to managed workflow code, profile instructions, skill packages and role plugins on a `hermes-local/<installation-name>` branch in `.hermes-kanban-workflow/`. It fetches the original upstream branch, merges it into the installation branch and installs the resulting commit. The installation branch stays checked out so you can review and push its commits.
+
+Each `workflow/skills/<role>/` directory is installed as a complete Hermes skill under `.hermes-local/profiles/<role>/skills/hermes-kanban-<role>/`. Add scripts, references or assets inside the skill directory to carry them through the next update. The updater captures additions, edits and deletions within these packages.
+
+Shared workflow code is installed under `.hermes-local/kanban-workflow/code/`. A new shared helper there maps to `workflow/code/` in the template. Existing modules keep their source paths, and previously issued commands can still use the corresponding paths under `.hermes-local/kanban-workflow/`. Keep credentials, job state and project memory in their runtime locations outside the managed packages. Generated Python bytecode stays local.
+
+If the first upgrade reports uncaptured package files, rerun `./update.sh`. The updated template captures those files before refreshing the runtime.
 
 If Git reports conflicts, the updater stops before refreshing the runtime. In `.hermes-kanban-workflow/`, use `git status` to identify the conflicting files, resolve them, stage the resolutions and commit the merge. Then run `./update.sh` again from the installation directory.
 

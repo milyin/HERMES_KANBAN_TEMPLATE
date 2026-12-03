@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from runtime_packages import CODE_ROOT, SKILL_ROOTS, managed_source, save_state
 from runtime_sources import capture_runtime
 
 
@@ -54,6 +55,8 @@ class RuntimeSourcesTest(unittest.TestCase):
             write(self.home, f"kanban-workflow/{name}", sources[f"{source}/{name}"])
         for name in (self.staged_soul, self.live_soul):
             write(self.home, name, sources["workflow/developer.md"].replace("@LAUNCHER@", self.launcher))
+        write(self.home, "kanban-workflow/profiles/developer/distribution.yaml", "name: developer\nversion: 1.0.0\n"
+              "description: Runs Codex for Kanban development tasks.\ndistribution_owned:\n  - SOUL.md\n")
         write(self.home, "profiles/developer/skills/hermes-kanban-developer/SKILL.md",
               sources["workflow/skills/developer/SKILL.md"])
         for profile in ("coordinator", "architect"):
@@ -61,6 +64,27 @@ class RuntimeSourcesTest(unittest.TestCase):
 
     def capture(self):
         return capture_runtime(self.template, self.home, self.baseline)
+
+    def commit_baseline(self, files):
+        for name, content in files.items():
+            write(self.template, name, content)
+        git(self.template, "add", ".")
+        git(self.template, "commit", "-m", "Add managed sources")
+        self.baseline = git(self.template, "rev-parse", "HEAD")
+
+    def managed_layout(self, extra=()):
+        files = {}
+        for name in ("roles.py", "project.py", "project_policy.py", "workprompts.py"):
+            flat = self.home / "kanban-workflow" / name
+            canonical = CODE_ROOT / name
+            (self.home / CODE_ROOT).mkdir(exist_ok=True)
+            flat.rename(self.home / canonical)
+            flat.symlink_to(Path("code") / name)
+            files[canonical.as_posix()] = managed_source(canonical.as_posix())
+        for relative in (SKILL_ROOTS["developer"] / "SKILL.md", *extra):
+            files[relative.as_posix()] = managed_source(relative.as_posix())
+        save_state(self.home, files, ())
+        return files
 
     def test_unchanged_sources_and_host_state_return_baseline(self):
         for name in ("kanban-workflow/credentials/github-app.pem", "profiles/developer/memory.md",
@@ -108,7 +132,7 @@ class RuntimeSourcesTest(unittest.TestCase):
             self.capture()
         target = write(self.root, "elsewhere", "unrelated private data\n")
         path.symlink_to(target)
-        with self.assertRaisesRegex(ValueError, "Could not safely read.*roles.py"):
+        with self.assertRaisesRegex(ValueError, "Compatibility alias .*roles.py must point to code/roles.py"):
             self.capture()
         path.unlink()
         os.link(target, path)
@@ -128,6 +152,100 @@ class RuntimeSourcesTest(unittest.TestCase):
         revision = capture_runtime(self.template, self.home, self.baseline, also_installed=attempted)
         self.assertEqual(self.baseline, git(self.template, "rev-parse", f"{revision}^"))
         self.assertEqual("workflow/developer.md", git(self.template, "diff-tree", "--no-commit-id", "--name-only", "-r", revision))
+
+    def test_legacy_migration_captures_skill_additions_without_deleting_uninstalled_auxiliaries(self):
+        self.commit_baseline({"workflow/skills/developer/bin/upstream.sh": "upstream helper\n"})
+        write(self.home, self.runtime_roles, "legacy edit\n")
+        write(self.home, "kanban-workflow/local.py", "unmanaged source\n")
+        path = write(self.home, SKILL_ROOTS["developer"] / "nested/run.sh", "new helper\n")
+        path.chmod(0o700)
+        revision = self.capture()
+        names = git(self.template, "diff-tree", "--name-status", "--no-commit-id", "-r", revision).splitlines()
+        self.assertEqual(["M\tworkflow/roles.py", "A\tworkflow/skills/developer/nested/run.sh"], names)
+        self.assertIn("100755 blob", git(self.template, "ls-tree", revision, "workflow/skills/developer/nested/run.sh"))
+
+    def test_complete_managed_trees_capture_edits_additions_modes_and_owned_deletions(self):
+        self.commit_baseline({"workflow/code/obsolete.py": "old\n", "workflow/code/mode.sh": "helper\n",
+                              "workflow/skills/developer/old.txt": "old skill reference\n"})
+        obsolete = CODE_ROOT / "obsolete.py"
+        reference = SKILL_ROOTS["developer"] / "old.txt"
+        mode = CODE_ROOT / "mode.sh"
+        for relative, content in ((obsolete, "old\n"), (reference, "old skill reference\n"), (mode, "helper\n")):
+            write(self.home, relative, content)
+        self.managed_layout((obsolete, reference, mode))
+        (self.home / obsolete).unlink()
+        (self.home / reference).unlink()
+        (self.home / mode).chmod(0o700)
+        binary = write(self.home, CODE_ROOT / "nested/data", "")
+        binary.write_bytes(b"old\r\n\x00\xff")
+        write(self.home, CODE_ROOT / "roles.py", "shared built-in edit\n").chmod(0o700)
+        write(self.home, CODE_ROOT / "__pycache__/data.py", "generated\n")
+        write(self.home, SKILL_ROOTS["developer"] / "generated.pyc", "generated\n")
+        revision = self.capture()
+        names = git(self.template, "diff-tree", "--name-status", "--no-commit-id", "-r", revision).splitlines()
+        self.assertEqual(["M\tworkflow/code/mode.sh", "A\tworkflow/code/nested/data", "D\tworkflow/code/obsolete.py",
+                          "M\tworkflow/roles.py", "D\tworkflow/skills/developer/old.txt"], names)
+        self.assertIn("100755 blob", git(self.template, "ls-tree", revision, "workflow/code/mode.sh"))
+        self.assertIn("100755 blob", git(self.template, "ls-tree", revision, "workflow/roles.py"))
+        self.assertEqual(binary.read_bytes(), subprocess.check_output(
+            ["git", "-C", str(self.template), "show", f"{revision}:workflow/code/nested/data"],
+        ))
+
+    def test_compatibility_alias_and_required_skill_cannot_be_replaced_silently(self):
+        self.managed_layout()
+        alias = self.home / self.runtime_roles
+        alias.unlink()
+        alias.symlink_to("elsewhere")
+        with self.assertRaisesRegex(ValueError, "Compatibility alias .* must point to code/roles.py"):
+            self.capture()
+        alias.unlink()
+        alias.write_text("unknown flat edit")
+        with self.assertRaisesRegex(ValueError, "Compatibility alias .* was replaced by a file"):
+            self.capture()
+        alias.unlink()
+        alias.symlink_to("code/roles.py")
+        (self.home / SKILL_ROOTS["developer"] / "SKILL.md").unlink()
+        with self.assertRaisesRegex(ValueError, "SKILL.md is missing"):
+            self.capture()
+
+    def test_partial_tree_refresh_ignores_attempted_additions_and_deletions(self):
+        self.commit_baseline({"workflow/code/old.py": "previous\n", "workflow/code/other.py": "other\n"})
+        old, other = (CODE_ROOT / name for name in ("old.py", "other.py"))
+        write(self.home, old, "previous\n")
+        write(self.home, other, "other\n")
+        files = self.managed_layout((old, other))
+        (self.template / "workflow/code/old.py").unlink()
+        write(self.template, "workflow/code/new.py", "from upstream\n")
+        git(self.template, "add", "-A")
+        git(self.template, "commit", "-m", "Attempted refresh")
+        attempted = git(self.template, "rev-parse", "HEAD")
+        added = CODE_ROOT / "new.py"
+        save_state(self.home, files, (), pending_files={**files, added.as_posix(): managed_source(added.as_posix())})
+        self.assertEqual(self.baseline, capture_runtime(self.template, self.home, self.baseline, also_installed=attempted))
+        (self.home / old).unlink()
+        write(self.home, added, "from upstream\n")
+        self.assertEqual(self.baseline, capture_runtime(self.template, self.home, self.baseline, also_installed=attempted))
+        (self.home / other).unlink()
+        revision = capture_runtime(self.template, self.home, self.baseline, also_installed=attempted)
+        self.assertEqual("D\tworkflow/code/other.py", git(self.template, "diff-tree", "--name-status", "--no-commit-id", "-r", revision))
+
+    def test_managed_nesting_rejects_directory_symlinks(self):
+        self.managed_layout()
+        outside = self.root / "unrelated"
+        outside.mkdir()
+        (self.home / CODE_ROOT / "nested").symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "Could not safely read the managed runtime path nested"):
+            self.capture()
+
+    def test_unowned_directories_are_not_captured(self):
+        write(self.home, CODE_ROOT / "unowned.py", "unrelated\n")
+        with self.assertRaisesRegex(ValueError, "managed code directory .* occupied without installer ownership"):
+            self.capture()
+        (self.home / CODE_ROOT / "unowned.py").unlink()
+        (self.home / CODE_ROOT).rmdir()
+        (self.home / self.staged_soul).unlink()
+        with self.assertRaisesRegex(ValueError, "managed skill directory .* occupied without installer ownership"):
+            self.capture()
 
     def test_generated_drift_does_not_become_a_source_edit(self):
         write(self.template, "workflow/kanban.py", "installer\n")

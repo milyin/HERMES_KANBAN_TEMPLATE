@@ -180,6 +180,10 @@ def save_settings(settings_file, settings):
 
 def refresh_workflow(workspace, env, models=None, codex_model=None):
     home = deployment_home(workspace)
+    if models is None and env.get("HERMES_TEMPLATE_UPDATE_COMMIT"):
+        from template_update import verify_runtime_capture
+
+        verify_runtime_capture(TEMPLATE, home)
     venv_python = home / "workflow-venv" / "bin" / "python"
     if not venv_python.is_file():
         raise ValueError(f"Workflow Python is missing at {venv_python}. Run ./install.sh init.")
@@ -192,18 +196,7 @@ def refresh_workflow(workspace, env, models=None, codex_model=None):
         command.extend(("--provider", HERMES_PROVIDER, "--codex-model", codex_model))
         for role, model in models.items():
             command.extend((f"--{role}-model", model))
-    destination = home / "kanban-workflow"
-    destination.mkdir(mode=0o700, exist_ok=True)
     subprocess.run(command, cwd=workspace, env=env, check=True)
-    for filename in ("project.py", "project_policy.py"):
-        with tempfile.NamedTemporaryFile(dir=destination, delete=False) as output:
-            staged = Path(output.name)
-            try:
-                output.write((TEMPLATE / "scripts" / filename).read_bytes())
-                output.close()
-                staged.replace(destination / filename)
-            finally:
-                staged.unlink(missing_ok=True)
 
 
 def initialize_workflow(workspace, env):
