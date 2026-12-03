@@ -842,7 +842,17 @@ def fresh_role_chat(role, context, instructions, env, *, toolsets, skill=None, t
     if skill:
         argv.extend(["--skills", skill])
     argv.extend(["--oneshot", "--format", "stream-json", "-q", instructions])
-    output = command(argv, cwd=context, env={**env, "TERMINAL_CWD": str(context)}, timeout=timeout)
+    try:
+        output = command(argv, cwd=context, env={**env, "TERMINAL_CWD": str(context)}, timeout=timeout)
+    except WorkflowError as error:
+        if str(error).partition("\n")[0] == "hermes: Error: invalid_params":
+            raise WorkflowError(
+                f"Hermes rejected the {role} session parameters for managed toolsets {toolsets}. "
+                "Check the deployment gateway log for the rejected field. If it reports an unknown "
+                "workflow toolset after an update, restart the deployment gateway after active turns settle, "
+                "then retry the job. The runner did not retry with a different toolset."
+            ) from error
+        raise
     final = None
     for line in output.splitlines():
         if line.startswith("{"):
