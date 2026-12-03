@@ -40,39 +40,6 @@ deployed_workspace() {
     printf '%s\n' "$workspace"
 }
 
-update_template() {
-    local head branch remote source tracking revision
-    head=$(template_git symbolic-ref --quiet HEAD) ||
-        fail "The template has a detached HEAD. Switch to its tracking branch before updating."
-    branch=${head#refs/heads/}
-    remote=$(template_git config --get "branch.$branch.remote") ||
-        fail "Template branch $branch has no tracking remote."
-    source=$(template_git config --get "branch.$branch.merge") ||
-        fail "Template branch $branch has no tracking branch."
-    tracking=$(template_git for-each-ref --format='%(upstream)' -- "$head")
-    [[ $source == refs/heads/* && $tracking == "refs/remotes/$remote/"* ]] &&
-        template_git config --get "remote.$remote.url" >/dev/null ||
-        fail "Template branch $branch must track a branch on a configured Git remote."
-    require_clean_template
-    printf 'Updating template branch %s from %s/%s.\n' "$branch" "$remote" "${source#refs/heads/}"
-    template_git fetch --no-tags --no-recurse-submodules -- "$remote" "+$source:$tracking"
-    revision=$(template_git rev-parse --verify "$tracking^{commit}")
-    [[ $(template_git symbolic-ref --quiet HEAD) == "$head" ]] ||
-        fail "The template branch changed during the fetch."
-    require_clean_template
-    template_git merge-base --is-ancestor HEAD "$revision" ||
-        fail "Template branch $branch has local commits absent from its upstream. Reconcile them before updating."
-    if [[ -f $template/scripts/template_guard.py ]]; then
-        python3 -B "$template/scripts/template_guard.py" "$template" "$revision"
-    else
-        git -C "$template" -c core.hooksPath=/dev/null merge --ff-only --no-overwrite-ignore "$revision"
-    fi
-    [[ $(template_git symbolic-ref --quiet HEAD) == "$head" &&
-        $(template_git rev-parse --verify HEAD) == "$revision" ]] ||
-        fail "The template changed during the update."
-    require_clean_template
-}
-
 main() {
     local root= template workspace
     while (( $# )); do
@@ -83,7 +50,7 @@ main() {
                 shift 2 ;;
             -h|--help)
                 printf 'Usage: update.sh [--deployment-root DIRECTORY]\n'
-                printf 'Fast-forward the current template branch and refresh the installed Hermes workflow.\n'
+                printf 'Merge upstream template changes and refresh the installed Hermes workflow.\n'
                 return ;;
             *) fail "Unknown option: $1" ;;
         esac
@@ -93,14 +60,12 @@ main() {
     template=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
     [[ $(template_git rev-parse --show-toplevel) == "$template" ]] ||
         fail "The template directory must be a Git checkout root: $template"
+    if [[ -f $(template_git rev-parse --path-format=absolute --git-path MERGE_HEAD) ]]; then
+        fail "A template merge is unresolved. Resolve and commit it, or run git merge --abort in $template. Then rerun the update."
+    fi
     require_clean_template
     workspace=$(deployed_workspace "$root")
-    update_template
-    [[ -f $template/install.sh && ! -L $template/install.sh ]] ||
-        fail "The updated template has no install.sh file."
-    [[ $(deployed_workspace "$root") == "$workspace" ]] ||
-        fail "The deployment binding changed during the update."
-    exec bash "$template/install.sh" update "$workspace"
+    exec python3 -B "$template/scripts/template_update.py" "$template" "$workspace"
 }
 
 main "$@"

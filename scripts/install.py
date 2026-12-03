@@ -34,8 +34,9 @@ from template_guard import protect_if_deployed
 from workprompts import prompt_commit, read_prompt, register as register_workprompts
 from workprompts import registered_repository
 from workspace_setup import (
-    DEPLOYMENT_NAMES, ORIGIN_REFS, WORKPROMPTS_NAME, branch_name, clone_workspace, clone_workprompts, create_workspace,
-    destination_key, github_clone_url, github_repository_name, publish_workprompts, workprompts_destination,
+    DEPLOYMENT_NAMES, ORIGIN_REFS, TEMPLATE_NAME, WORKPROMPTS_NAME, branch_name, clone_workspace, clone_workprompts,
+    create_workspace, destination_key, github_clone_url, github_repository_name, publish_workprompts,
+    workprompts_destination,
 )
 
 
@@ -670,6 +671,21 @@ def ensure_project_ref(workspace, ref):
     )
 
 
+def delegate_template_update(workspace, home):
+    if TEMPLATE.name != TEMPLATE_NAME or workspace == TEMPLATE or home != TEMPLATE.parent / HOME_NAME:
+        return None
+    commit = os.environ.get("HERMES_TEMPLATE_UPDATE_COMMIT")
+    if commit:
+        current = run_git(TEMPLATE, "rev-parse", "--verify", "HEAD^{commit}")
+        if current.returncode == 0 and current.stdout.strip() == commit:
+            return None
+
+    # Older installed wrappers fast-forwarded the template before reaching this installer.
+    from template_update import update
+
+    return update(TEMPLATE, workspace, legacy_entry=True)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("init", "update", "check", "migrate"), nargs="?")
@@ -737,6 +753,10 @@ def main(argv=None):
         manifest_mode = not plain and (args.project_ref is not None or pin.exists() or pin.is_symlink())
         if args.project_ref is not None and (plain or args.mode in ("check", "update")):
             parser.error("Use migrate --project-ref for an existing plain deployment, or init --project-ref for a new one")
+        if args.mode == "update":
+            delegated = delegate_template_update(workspace, home)
+            if delegated is not None:
+                return delegated
         legacy = not manifest_mode and not plain and (
             workspace == TEMPLATE or args.mode == "update" and home.parent == workspace
         )

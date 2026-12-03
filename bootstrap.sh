@@ -47,8 +47,47 @@ owned_workflow_origin() {
     esac
 }
 
+completed_deployment() {
+    local settings=$1/.hermes-local/kanban-workflow
+    [[ -f $settings/workspace-root &&
+        ( -f $settings/project-ref || -f $settings/plain-repository.json ) &&
+        ! -e $settings/fresh-install-pending && ! -L $settings/fresh-install-pending ]]
+}
+
+require_update_upstream() {
+    local template=$1 branch=$2 ref=$3 record values remote source tracking local_branch url
+    if record=$(git -C "$template" config --local --get hermes.templateUpstream); then
+        values=$(python3 -c '
+import json, sys
+
+try:
+    record = json.loads(sys.argv[1])
+    fields = [record[key] for key in ("remote", "source", "tracking", "branch")]
+    if any(not isinstance(value, str) or not value or any(ord(char) < 33 for char in value)
+           for value in fields):
+        raise ValueError()
+    print("\t".join(fields))
+except (TypeError, ValueError, KeyError):
+    sys.exit(1)
+' "$record") || fail "The existing template has invalid managed upstream settings: $template"
+        IFS=$'\t' read -r remote source tracking local_branch <<< "$values"
+        [[ $local_branch == "$branch" ]] || fail "The existing template is not on its managed branch: $local_branch"
+    else
+        remote=$(git -C "$template" config --local --get "branch.$branch.remote") ||
+            fail "The existing template branch $branch has no tracking remote."
+        source=$(git -C "$template" config --local --get "branch.$branch.merge") ||
+            fail "The existing template branch $branch has no tracking branch."
+        tracking=$(git -C "$template" for-each-ref --format='%(upstream)' -- "refs/heads/$branch")
+    fi
+    [[ $source == "refs/heads/$ref" && $tracking == "refs/remotes/$remote/$ref" ]] ||
+        fail "The existing template follows ${source#refs/heads/}. Choose the matching --ref or another installation parent."
+    url=$(git -C "$template" config --local --get "remote.$remote.url") ||
+        fail "The existing template has no URL for tracking remote $remote."
+    owned_workflow_origin "$url" || fail "The template tracking remote has a different origin: $remote"
+}
+
 update_template() {
-    local template=$1 ref=$2 root origin branch changes revision
+    local template=$1 ref=$2 parent=$3 root origin branch changes revision
     local GIT_TERMINAL_PROMPT=0
     export GIT_TERMINAL_PROMPT
     [[ -d $template && ! -L $template ]] || fail "The template path is not a regular directory: $template"
@@ -60,6 +99,13 @@ update_template() {
     owned_workflow_origin "$origin" || fail "The existing workflow checkout has a different origin: $template"
     branch=$(git -C "$template" symbolic-ref --quiet --short HEAD) ||
         fail "The existing template has a detached HEAD: $template"
+    if completed_deployment "$parent"; then
+        require_update_upstream "$template" "$branch" "$ref"
+        [[ -f $template/update.sh && ! -L $template/update.sh ]] ||
+            fail "The existing template has no updater: $template"
+        bash "$template/update.sh" --deployment-root "$parent" </dev/null
+        return
+    fi
     [[ $branch == "$ref" ]] ||
         fail "The existing template uses branch $branch. Switch it to $ref or choose another installation parent."
     changes=$(git -C "$template" -c core.fsmonitor=false status --porcelain=v1 \
@@ -172,7 +218,7 @@ main() {
     fi
     trap cleanup EXIT
     if [[ -e $template || -L $template ]]; then
-        update_template "$template" "$ref"
+        update_template "$template" "$ref" "$parent"
     else
         clone_template "$parent" "$template" "$ref"
     fi

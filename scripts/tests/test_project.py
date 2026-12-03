@@ -9,8 +9,9 @@ import shlex
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -241,6 +242,28 @@ class InstallerWizardTest(unittest.TestCase):
                 for operation in (prompt, clone_source, clone_workflow):
                     operation.assert_not_called()
                 installer.assert_called_once_with(self.workspace, None, mode, False, False, None, workprompts=None)
+
+    def test_managed_template_update_only_refreshes_runtime_at_selected_head(self):
+        self.bind_existing()
+        template = self.root / install.TEMPLATE_NAME
+        checkout(template, "example/template")
+        head = git(template, "rev-parse", "HEAD")
+        for expected, status in ((None, 0), ("f" * 40, 1), (head, 0)):
+            with self.subTest(expected=expected), patch.object(install, "TEMPLATE", template), patch.dict(os.environ):
+                if expected is None:
+                    os.environ.pop("HERMES_TEMPLATE_UPDATE_COMMIT", None)
+                else:
+                    os.environ["HERMES_TEMPLATE_UPDATE_COMMIT"] = expected
+                engine = Mock(return_value=status)
+                with patch.dict(sys.modules, {"template_update": SimpleNamespace(update=engine)}):
+                    _, installer, *_ = self.run_installer(["update", str(self.workspace)], status=status)
+                if expected == head:
+                    engine.assert_not_called()
+                    installer.assert_called_once_with(self.workspace, None, "update", False, False, None,
+                                                      workprompts=None)
+                else:
+                    engine.assert_called_once_with(template, self.workspace, legacy_entry=True)
+                    installer.assert_not_called()
 
     def test_fresh_trusted_project_ref_is_validated_before_workflow_publication(self):
         checkout(self.workspace, "example/workspace")
