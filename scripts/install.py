@@ -487,8 +487,8 @@ def check_deployment(workspace, manifest):
 
 
 def configure_cron_jobs(workspace):
-    for role, status in ensure_default_jobs(workspace).items():
-        print(f"{status.capitalize()} the {role.capitalize()} cron job.")
+    for job, status in ensure_default_jobs(workspace).items():
+        print(f"{status.capitalize()} the {job.replace('-', ' ').capitalize()} cron job.")
     print("View the schedules and next run times in the project shell with `hermes -p default cron list`.")
 
 

@@ -206,6 +206,7 @@ def cmd_install(args):
     deploy(packages)
     needs_lock = []
     configured_workprompts = (destination / "workprompts-root").exists()
+    runners = {role: ("run", role) for role in ("architect", "coordinator")}
     for profile, (model, provider) in profiles.items():
         profile_home = home / "profiles" / profile
         existed = profile in existing_profiles
@@ -220,7 +221,7 @@ def cmd_install(args):
                     command([*profile_config, key, value], env=env)
         if profile == "reviewer" and not existed:
             command([*profile_cli, "skills", "install", "sdlc-review", "--yes"], env=env)
-        scoped_role = profile in ("coordinator", "architect")
+        scoped_role = profile in runners
         if scoped_role or configured_workprompts:
             plugin = profile_home / "plugins" / "hermes-kanban-role"
             bootstrap_plugin = not (plugin / "plugin.yaml").is_file()
@@ -231,13 +232,16 @@ def cmd_install(args):
         if configured_workprompts:
             for key in ("memory.memory_enabled", "memory.user_profile_enabled"):
                 command([*profile_config, key, "false"], env=env)
-        if scoped_role:
-            if bootstrap_plugin or not existed:
-                for platform in ("cli", "local", "cron"):
-                    command([*profile_config, f"platform_toolsets.{platform}", '["hermes_kanban_role"]'], env=env)
-            runner = home / "scripts" / f"hermes-kanban-{profile}.sh"
-            invocation = shlex.join([sys.executable, str(destination / "roles.py"), "run", profile])
-            write_file(runner, f"#!/usr/bin/env bash\nset -euo pipefail\nexec {invocation}\n", mode=0o700)
+        if scoped_role and (bootstrap_plugin or not existed):
+            toolsets = json.dumps(["hermes_kanban_role", "hermes_kanban_memory"])
+            for platform in ("cli", "local", "cron"):
+                command([*profile_config, f"platform_toolsets.{platform}", toolsets], env=env)
+    if configured_workprompts:
+        runners["memory-refresh"] = ("refresh-memory",)
+    for name, arguments in runners.items():
+        runner = home / "scripts" / f"hermes-kanban-{name}.sh"
+        invocation = shlex.join([sys.executable, str(destination / "roles.py"), *arguments])
+        write_file(runner, f"#!/usr/bin/env bash\nset -euo pipefail\nexec {invocation}\n", mode=0o700)
     lock_managed_skills(needs_lock, env)
     if not args.refresh:
         command(["hermes", "config", "set", "kanban.auto_decompose", "false"], env=env)

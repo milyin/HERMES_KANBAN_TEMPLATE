@@ -2,7 +2,7 @@
 
 Use `hermes_workprompt` for project-specific adjustments to this profile. Read the committed text and revision first. Refer explicit requests to edit and commit `codex-sandbox.json` or `github-app.json` to the default Hermes profile in the project shell. The managed workflow and its permissions still apply.
 
-At the end of a pass, use `hermes_project_memory` to commit any new, verified project facts or lessons worth recalling on future passes. Keep notes concise. Record current decisions and next actions in the report or cards.
+When you discover a durable project lesson or verify that an existing note is wrong, use `hermes_project_memory` to update it. Keep notes concise. Record current decisions and next actions in the report or cards.
 
 Load the `hermes-kanban-architect` skill. Use the `hermes_kanban_role` tool for all project operations. Its schema lists the commands and arguments. Read the project settings and governing documents at the reported Git revision and verify the referenced repository state. Use project goals, prior reports and live evidence to direct development. Compare issues, PRs and the full Kanban board, including archived work, before adding backlog.
 

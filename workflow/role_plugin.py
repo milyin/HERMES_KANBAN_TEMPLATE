@@ -7,6 +7,7 @@ import subprocess
 
 
 NAME = "hermes_kanban_role"
+MEMORY_TOOLSET = "hermes_kanban_memory"
 WORKPROMPT = "hermes_workprompt"
 MEMORY = "hermes_project_memory"
 PROFILES = {"architect", "coordinator", "developer", "reviewer"}
@@ -81,7 +82,7 @@ def register(context):
             return {"status": "blocked", "reason": "The workflow did not return a project document receipt"}
         return value
 
-    def register_document(name, document, description):
+    def register_document(name, document, description, *, toolset=NAME):
         def edit(args, **_):
             action = args.get("action")
             if action == "read" and set(args) == {"action"}:
@@ -101,7 +102,7 @@ def register(context):
             "type": "object", "additionalProperties": False, "required": ["action"],
             "properties": {"action": {"type": "string", "enum": ["read", "commit"]},
                            "content": {"type": "string"}, "expected_revision": {"type": "string"}}}}
-        context.register_tool(name=name, toolset=NAME, schema=schema, handler=edit)
+        context.register_tool(name=name, toolset=toolset, schema=schema, handler=edit)
 
     def load_workprompt(**_):
         result = read_document("workprompt")
@@ -115,7 +116,7 @@ def register(context):
     register_document(MEMORY, "memory", (
         "Read or update this profile's durable project facts and lessons. Keep notes concise and grounded in evidence. "
         "Keep secrets, personal details, and card status out of the notes."
-    ))
+    ), toolset=MEMORY_TOOLSET)
     context.register_hook("pre_llm_call", load_workprompt)
 
     if not actions:

@@ -27,7 +27,8 @@ from repository import PR_PATTERN, command, git, github_repo
 from role_evidence import archive_done, preserve_artifacts, referenced_attachments
 
 
-TOOLSET = "hermes_kanban_role"
+MEMORY_TOOLSET = "hermes_kanban_memory"
+ROLE_TOOLSETS = f"hermes_kanban_role,{MEMORY_TOOLSET}"
 PROJECT_DOCUMENT_ACTIONS = {"workprompt-read", "workprompt-commit", "memory-read", "memory-commit"}
 ROLE_PROFILES = {"architect", "coordinator", "developer", "reviewer"}
 ARCHITECT = {"project", "document", "list", "show", "github", "previous-report",
@@ -811,25 +812,21 @@ def scheduled_revision(home, role):
     return value
 
 
-def scheduled_chat(home, root, role, revision, instructions, env):
+def private_role_directory(home, root):
     temporary_root = (home / "cache" / "scratch").resolve()
     if (not temporary_root.is_relative_to(home) or temporary_root.is_relative_to(root)
             or any((path / ".git").exists() for path in (temporary_root, *temporary_root.parents))):
         raise WorkflowError("The scheduled role requires an isolated working directory outside Git checkouts")
     temporary_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return tempfile.TemporaryDirectory(prefix="hermes-role-context-", dir=temporary_root)
 
-    pin_path = scheduled_revision_path(home, role)
-    pending = scheduled_revision(home, role)
-    if pending and pending != revision:
-        raise WorkflowError(f"The previous {role} pass did not confirm completion at {pending}. "
-                            f"Verify that it stopped before clearing {pin_path}")
-    save(pin_path, revision)
-    with tempfile.TemporaryDirectory(prefix="hermes-role-context-", dir=temporary_root) as directory:
-        context = Path(directory)
-        output = command(["hermes", "-p", role, "chat", "--in", str(context),
-                          "--toolsets", TOOLSET, "--skills", f"hermes-kanban-{role}",
-                          "--oneshot", "--format", "stream-json", "-q", instructions],
-                         cwd=context, env={**env, "TERMINAL_CWD": str(context)}, timeout=900)
+
+def fresh_role_chat(role, context, instructions, env, *, toolsets, skill=None, timeout=900):
+    argv = ["hermes", "-p", role, "chat", "--in", str(context), "--toolsets", toolsets]
+    if skill:
+        argv.extend(["--skills", skill])
+    argv.extend(["--oneshot", "--format", "stream-json", "-q", instructions])
+    output = command(argv, cwd=context, env={**env, "TERMINAL_CWD": str(context)}, timeout=timeout)
     final = None
     for line in output.splitlines():
         if line.startswith("{"):
@@ -838,8 +835,54 @@ def scheduled_chat(home, root, role, revision, instructions, env):
                 final = event
     if not final or final.get("exit_code") != 0 or not str(final.get("text") or "").strip():
         raise WorkflowError(f"The {role} session returned no completed result")
-    pin_path.unlink()
     return final["text"].strip() + "\n"
+
+
+def scheduled_chat(home, root, role, revision, instructions, env):
+    pin_path = scheduled_revision_path(home, role)
+    pending = scheduled_revision(home, role)
+    if pending and pending != revision:
+        raise WorkflowError(f"The previous {role} pass did not confirm completion at {pending}. "
+                            f"Verify that it stopped before clearing {pin_path}")
+    with private_role_directory(home, root) as directory:
+        save(pin_path, revision)
+        content = fresh_role_chat(role, Path(directory), instructions, env, toolsets=ROLE_TOOLSETS,
+                                  skill=f"hermes-kanban-{role}")
+    pin_path.unlink()
+    return content
+
+
+def refresh_memory():
+    from project import environment
+
+    home = hermes_home()
+    root = workspace()
+    if workprompt_repository() is None:
+        raise WorkflowError("No project workflow repository is registered for memory review")
+    env = {**environment(root, home=home), "HERMES_ENABLE_PROJECT_PLUGINS": "0"}
+    for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME", "HERMES_KANBAN_APPROVED_SHA"):
+        env.pop(name, None)
+    instructions = (
+        "Review your project's saved memory using hermes_project_memory. Read the current notes and revision. "
+        "Remove temporary entries and facts clearly superseded by the current project instructions. "
+        "Consolidate duplicates, preserve useful facts that still apply, and retain uncertain facts when there is no evidence to revise them. "
+        "If the text needs changes, commit the revised notes with the revision from read. After a concurrent edit, read the new text "
+        "and reconsider your changes. Leave empty or already current notes as they are. "
+        "Briefly report what changed, whether the notes were already current, or what blocked the review."
+    )
+    results = {}
+    with lock(home / "kanban-workflow" / "memory-refresh.lock", blocking=False) as lease:
+        if lease is None:
+            raise WorkflowError("A project memory review is already active")
+        for role in sorted(ROLE_PROFILES):
+            try:
+                with private_role_directory(home, root) as directory:
+                    summary = fresh_role_chat(role, Path(directory), instructions, env,
+                                              toolsets=MEMORY_TOOLSET, timeout=300)
+                results[role] = {"status": "completed", "summary": summary.strip()}
+            except (WorkflowError, OSError, ValueError) as error:
+                results[role] = {"status": "blocked", "summary": str(error)}
+    return results
 
 
 def scheduled_run(role):
@@ -1003,7 +1046,7 @@ def parser():
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     cli.add_argument("--role", choices=sorted(ROLE_PROFILES | {"operator"}), default="operator")
     sub = cli.add_subparsers(dest="action", required=True)
-    for action in sorted(ARCHITECT | COORDINATOR | PROJECT_DOCUMENT_ACTIONS | {"run", "retry-report"}):
+    for action in sorted(ARCHITECT | COORDINATOR | PROJECT_DOCUMENT_ACTIONS | {"run", "retry-report", "refresh-memory"}):
         p = sub.add_parser(action, allow_abbrev=False)
         if action in {"show", "attachments", "comment", "assign", "edit", "link", "specify", "promote",
                       "schedule", "unblock", "reopen-review", "escalate", "clear-escalation", "publish", "ready", "draft", "retarget", "merge", "archive"}:
@@ -1096,6 +1139,8 @@ def perform(args):
         return scheduled_run(args.profile)
     if action == "retry-report":
         return retry_report(args.name)
+    if action == "refresh-memory":
+        return refresh_memory()
     return board_action(args)
 
 
@@ -1117,6 +1162,10 @@ def main():
                 print(result["report"].rstrip())
             else:
                 print(result["summary"].rstrip())
+        elif args.action == "refresh-memory":
+            for role, review in result.items():
+                print(f"{role} ({review['status']}) | {review['summary']}")
+            return int(any(review["status"] == "blocked" for review in result.values()))
         else:
             emit(result)
     except (WorkflowError, ValueError, OSError, KeyError, RuntimeError, WebSocketException, sqlite3.Error) as exc:

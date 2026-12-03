@@ -403,7 +403,7 @@ class RolesTest(unittest.TestCase):
                 self.assertFalse((cwd / "AGENTS.md").exists())
                 self.assertEqual(argv[argv.index("--in") + 1], str(cwd))
                 self.assertNotIn("--no-restore-cwd", argv)
-                self.assertEqual(argv[argv.index("--toolsets") + 1], roles.TOOLSET)
+                self.assertEqual(argv[argv.index("--toolsets") + 1], roles.ROLE_TOOLSETS)
                 self.assertEqual(argv[argv.index("--skills") + 1], "hermes-kanban-coordinator")
                 self.assertNotIn(cwd, launches)
                 self.assertTrue({"--resume", "--continue", "--create-if-missing"}.isdisjoint(argv))
@@ -429,6 +429,43 @@ class RolesTest(unittest.TestCase):
             self.assertEqual("old-gateway-session", roles.load(state)["session_id"])
             self.assertIsNone(roles.scheduled_revision(home, "coordinator"))
             self.assertTrue(all(call.args[0] == workspace for call in git.call_args_list))
+
+    def test_nightly_memory_review_uses_four_fresh_memory_only_chats_and_reports_failures(self):
+        with TemporaryDirectory() as temporary, patch.dict(os.environ):
+            parent = Path(temporary).resolve()
+            workspace = parent / "workspace"
+            workspace.mkdir()
+            with project.installation_lock(workspace, external=True) as home:
+                project.bind_workspace(workspace, home)
+            workprompts.register(home, workprompts.initialize(parent / "project-workflow"))
+            os.environ["HERMES_KANBAN_APPROVED_SHA"] = HEAD
+            launches = {}
+
+            def launch(argv, *, cwd, env, timeout):
+                self.assertEqual(["hermes", "-p"], argv[:2])
+                profile = argv[2]
+                self.assertFalse(cwd.is_relative_to(workspace))
+                self.assertEqual(str(cwd), env["TERMINAL_CWD"])
+                self.assertEqual("0", env["HERMES_ENABLE_PROJECT_PLUGINS"])
+                self.assertNotIn("HERMES_KANBAN_APPROVED_SHA", env)
+                self.assertEqual(roles.MEMORY_TOOLSET, argv[argv.index("--toolsets") + 1])
+                self.assertIn("--oneshot", argv)
+                self.assertTrue({"--resume", "--continue", "--skills"}.isdisjoint(argv))
+                self.assertIn("Consolidate duplicates", argv[-1])
+                launches[profile] = cwd
+                if profile == "developer":
+                    raise WorkflowError("Model unavailable")
+                return '{"type":"result","exit_code":0,"text":"Memory reviewed"}'
+
+            with patch.object(roles, "hermes_home", return_value=home), \
+                    patch.object(roles, "command", side_effect=launch), \
+                    patch.object(sys, "argv", ["roles.py", "refresh-memory"]), redirect_stdout(StringIO()) as output:
+                self.assertEqual(1, roles.main())
+            self.assertEqual(["architect", "coordinator", "developer", "reviewer"], list(launches))
+            self.assertEqual(4, len(set(launches.values())))
+            self.assertTrue(all(not path.exists() for path in launches.values()))
+            self.assertIn("developer (blocked) | Model unavailable", output.getvalue())
+            self.assertIn("reviewer (completed) | Memory reviewed", output.getvalue())
 
     def test_gateway_role_tools_receive_pin_and_unknown_result_preserves_it(self):
         with TemporaryDirectory() as temporary, patch.dict(os.environ):

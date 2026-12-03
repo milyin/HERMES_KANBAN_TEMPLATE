@@ -183,7 +183,7 @@ On Hermes versions with `curator lock`, the installer locks only the four templa
 
 To refresh an older standalone deployment, point the new template at its original checkout, for example `./install.sh update ../old-kanban-checkout`. This preserves the existing home, board, and saved session paths and installs missing role definitions. Project-bound planning and orchestration require a workspace manifest and project initialization. A new workspace installed alongside an older deployment starts with its own board and sessions. Keep using the original installation for its in-flight cards until their handoffs are complete.
 
-## Run the Architect and Coordinator
+## Run scheduled workflow jobs
 
 Project initialization turns off the gateway's automatic Kanban dispatch so the Coordinator controls quota-aware dispatch. If you adopted a deployment with a running gateway, restart that workspace gateway to load its new setting.
 
@@ -194,15 +194,15 @@ bash "$HERMES_HOME"/scripts/hermes-kanban-architect.sh
 bash "$HERMES_HOME"/scripts/hermes-kanban-coordinator.sh
 ```
 
-Project setup installs two recurring Hermes cron jobs in this installation’s default profile. The Coordinator runs every 15 minutes to check quota, blockers and eligible cards. The Architect runs daily at 09:00 to review project direction and produce its report. The schedules use the default profile’s configured timezone, or the host timezone when none is configured.
+Project setup installs three recurring Hermes cron jobs in this installation’s default profile. The Coordinator runs every 15 minutes to check quota, blockers and eligible cards. The Architect runs daily at 09:00 to review project direction and produce its report. The **Kanban Memory Refresh** job runs nightly at 03:00. It asks the Architect, Coordinator, Developer and Reviewer in sequence to review their own memory, remove temporary or superseded notes, and consolidate duplicates. Each review starts a fresh chat with only the project memory tool. Changes create local commits in the project workflow repository. The schedules use the default profile’s configured timezone, or the host timezone when none is configured.
 
-After authenticating, run `hermes gateway run` in the project shell and leave it running for unattended processing. To see the next run and job ID for each role, use:
+After authenticating, run `hermes gateway run` in the project shell and leave it running for unattended processing. To see the next run and job ID for each schedule, use:
 
 ```sh
 hermes -p default cron list
 ```
 
-Project updates add missing default schedules. To suspend a role across updates, use `hermes -p default cron pause JOB_ID`. You can change its cadence with `hermes -p default cron edit JOB_ID --schedule '0 10 * * *'`. The installer preserves existing recurring schedules for the role scripts, including paused and customized jobs. A one-off run does not replace a recurring schedule.
+Project updates add missing default schedules. To suspend a job across updates, use `hermes -p default cron pause JOB_ID`. You can change its cadence with `hermes -p default cron edit JOB_ID --schedule '0 10 * * *'`. The installer preserves existing recurring schedules, including paused and customized jobs. A one-off run does not replace a recurring schedule.
 
 ## Verify template changes
 

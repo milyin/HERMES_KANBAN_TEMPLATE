@@ -61,6 +61,8 @@ class WorkpromptRuntimeTest(unittest.TestCase):
                 plugin = self.plugin(role)
                 tool = plugin.tools[role_plugin.WORKPROMPT]
                 self.assertEqual(role_plugin.NAME, tool["toolset"])
+                self.assertEqual({role_plugin.MEMORY}, {name for name, tool in plugin.tools.items()
+                                                      if tool["toolset"] == role_plugin.MEMORY_TOOLSET})
                 self.assertIn(self.initial[role].strip(), plugin.hooks["pre_llm_call"]()["context"])
                 self.assertIn("managed workflow instructions and existing permissions",
                               plugin.hooks["pre_llm_call"]()["context"])
@@ -159,6 +161,9 @@ class WorkpromptRuntimeTest(unittest.TestCase):
             )
         for config, original in safeguards.items():
             self.assertEqual(original, config.read_bytes())
+        runner = self.runtime / "scripts" / "hermes-kanban-memory-refresh.sh"
+        self.assertEqual(["exec", sys.executable, str(self.runtime / "kanban-workflow" / "roles.py"), "refresh-memory"],
+                         shlex.split(runner.read_text().splitlines()[-1]))
 
     def test_existing_role_actions_keep_list_results(self):
         with patch.object(role_plugin.subprocess, "run", return_value=SimpleNamespace(stdout='[{"id":"t_a"}]')):

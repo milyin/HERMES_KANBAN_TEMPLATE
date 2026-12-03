@@ -28,7 +28,7 @@ Use a dedicated parent directory for each installation. The parent can be an ord
 
 Interactive setup can guide you through registering a GitHub App, configuring an existing App, or skipping App setup. Use an App for bot-authored PRs and reports. Basic Kanban work can run without one. [GitHub App setup](doc/GITHUB_APP.md)
 
-Project setup schedules the Coordinator every 15 minutes and the Architect daily at 09:00 in the deployment’s timezone. After authentication, run `hermes gateway run` from the project shell to process the schedules. Use `hermes -p default cron list` to see the jobs and their IDs.
+Project setup schedules the Coordinator every 15 minutes, the Architect daily at 09:00, and memory review for all four profiles nightly at 03:00 in the deployment’s timezone. After authentication, run `hermes gateway run` from the project shell to process the schedules. Use `hermes -p default cron list` to see the jobs and their IDs.
 
 Run `./update.sh` from the installation directory. The updater commits local edits to managed workflow files on an installation branch in `.hermes-kanban-workflow/`, merges the upstream branch, and installs the result. If Git reports a conflict, resolve it before running the updater again. Use `./update.sh --create-pr` to push the installation branch and open a pull request for its changes. From the same directory, run `./session.sh CARD_ID` to open a live or saved Codex session. Pass `--board BOARD` to override the bound board.
 
