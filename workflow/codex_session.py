@@ -147,8 +147,10 @@ class CodexClient:
                     raise RpcError(method, message["error"])
                 return message["result"]
 
-    def open_thread(self, workspace, model, previous_id):
+    def open_thread(self, workspace, model, previous_id, *, permissions=None):
         params = {"cwd": str(workspace), "model": model, "approvalPolicy": "never"}
+        if permissions:
+            params["permissions"] = permissions
         if previous_id:
             params.update(threadId=previous_id, excludeTurns=True)
             try:
@@ -161,6 +163,7 @@ class CodexClient:
             response = self.request("thread/start", params)
         thread = response["thread"]
         self.thread_id = thread["id"]
+        self.permission_profile = (response.get("activePermissionProfile") or {}).get("id")
         if thread.get("status", {}).get("type") == "active":
             raise WorkflowError("The saved Codex thread already has an active turn")
         return self.thread_id
@@ -229,8 +232,10 @@ def signal_group(group, signum):
     return True
 
 
-def server_command(endpoint, network_proxy):
+def server_command(endpoint, network_proxy, config_overrides=()):
     args = ["codex", "app-server", "--listen", f"unix://{endpoint}"]
+    for override in config_overrides:
+        args.extend(("-c", override))
     if network_proxy == "inherit":
         return args
     if network_proxy not in ("on", "off"):
@@ -238,7 +243,7 @@ def server_command(endpoint, network_proxy):
     return args + ["--enable" if network_proxy == "on" else "--disable", "network_proxy"]
 
 
-def supervise_server(control_fd, endpoint, network_proxy="inherit"):
+def supervise_server(control_fd, endpoint, network_proxy="inherit", *config_overrides):
     """Own the Codex process group until the launcher closes its lifetime pipe."""
     if (endpoint.name != "app.sock" or endpoint.parent.parent != daemon_socket_root()
             or not endpoint.parent.name.startswith("hermes-kanban-")):
@@ -246,7 +251,7 @@ def supervise_server(control_fd, endpoint, network_proxy="inherit"):
     with os.fdopen(control_fd, "rb", buffering=0) as control:
         try:
             server = subprocess.Popen(
-                server_command(endpoint, network_proxy),
+                server_command(endpoint, network_proxy, config_overrides),
                 start_new_session=True,
             )
             while server.poll() is None:
@@ -284,13 +289,14 @@ def stop_server(supervisor, control, client, cancel):
 
 
 @contextmanager
-def supervised_server(endpoint, workspace, environment, log, lease_fd, network_proxy="inherit"):
+def supervised_server(endpoint, workspace, environment, log, lease_fd, network_proxy="inherit", config_overrides=()):
     control_fd, launcher_fd = os.pipe()
     with os.fdopen(launcher_fd, "wb") as control:
         try:
             # The inherited run lease prevents a retry from starting during cleanup.
             supervisor = subprocess.Popen(
-                [sys.executable, str(Path(__file__).resolve()), str(control_fd), str(endpoint), network_proxy],
+                [sys.executable, str(Path(__file__).resolve()), str(control_fd), str(endpoint), network_proxy,
+                 *config_overrides],
                 cwd=workspace, env=environment, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                 start_new_session=True, pass_fds=(control_fd, lease_fd),
             )
@@ -300,7 +306,7 @@ def supervised_server(endpoint, workspace, environment, log, lease_fd, network_p
 
 
 @contextmanager
-def app_server(workspace, environment, log_path, *, lease_fd, network_proxy="inherit"):
+def app_server(workspace, environment, log_path, *, lease_fd, network_proxy="inherit", config_overrides=()):
     # Codex masks this reserved host directory from its own sandboxed commands.
     socket_root = daemon_socket_root()
     socket_root.mkdir(mode=0o700, exist_ok=True)
@@ -310,7 +316,7 @@ def app_server(workspace, environment, log_path, *, lease_fd, network_proxy="inh
     with tempfile.TemporaryDirectory(prefix="hermes-kanban-", dir=socket_root) as directory:
         endpoint = Path(directory) / "app.sock"
         with log_path.open("ab") as log, supervised_server(
-            endpoint, workspace, environment, log, lease_fd, network_proxy,
+            endpoint, workspace, environment, log, lease_fd, network_proxy, config_overrides,
         ) as (supervisor, control):
             client = None
             completed = False

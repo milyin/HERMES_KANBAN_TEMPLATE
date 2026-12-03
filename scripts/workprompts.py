@@ -3,6 +3,7 @@
 
 from contextlib import contextmanager
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
@@ -83,7 +84,7 @@ def _entry(path, revision, name):
         return None
     mode, kind, oid = tree.split(b"\t", 1)[0].decode("ascii").split()
     if kind != "blob" or mode not in {"100644", "100755"}:
-        raise ValueError(f"{name} must be a regular Markdown file in the project workflow prompts repository")
+        raise ValueError(f"{name} must be a regular file in the project workflow prompts repository")
     return mode, oid
 
 
@@ -192,10 +193,12 @@ def _commit_prompts(path, head, changes, message):
     return revision
 
 
-def initialize(path, *, templates=None):
+def initialize(path, *, templates=None, sandbox_policy=None):
     path = Path(path).expanduser().resolve()
     supplied = {} if templates is None else templates
     defaults = {filename(profile): _content_bytes(text) for profile, text in {**DEFAULT_PROMPTS, **supplied}.items()}
+    if sandbox_policy is not None:
+        defaults["codex-sandbox.json"] = _content_bytes(json.dumps(sandbox_policy, indent=2) + "\n")
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not (path / ".git").exists() and not any(path.iterdir()):
         _git(path, "init", "--template=", "--initial-branch=main")

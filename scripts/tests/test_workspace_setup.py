@@ -263,6 +263,19 @@ class WorkspaceSetupTest(unittest.TestCase):
         self.assertEqual("operator's unfinished text", (declined / "AGENTS.md").read_text())
         self.assertEqual(self.parent / "Project_Workspace-2", install_call.call_args.args[0])
 
+    def test_missing_trusted_ref_is_fetched_without_switching_workspace_checkout(self):
+        self.push_origin(feature=True)
+        workspace = self.parent / "workspace"
+        ref = "refs/remotes/origin/project/definition"
+        with patch.dict(os.environ, self.env):
+            git(self.parent, "clone", "--single-branch", "--branch", "main", "--", URL, str(workspace))
+            original = git(workspace, "rev-parse", "HEAD")
+            self.assertEqual("", git(workspace, "for-each-ref", ref))
+            install.ensure_project_ref(workspace, ref)
+        self.assertEqual("main", git(workspace, "branch", "--show-current"))
+        self.assertEqual(original, git(workspace, "rev-parse", "HEAD"))
+        self.assertTrue(git(workspace, "for-each-ref", ref))
+
     def test_interactive_prompts_lookup_accepts_owner_repo_and_preserves_relative_paths(self):
         self.assertEqual(URL, workspace_setup.workprompts_request(REPO, github_shorthand=True))
         for value in ("./prompts", "../prompts"):
@@ -271,26 +284,25 @@ class WorkspaceSetupTest(unittest.TestCase):
         self.assertEqual(Path("Prompts"), workspace_setup.workprompts_request("Prompts", github_shorthand=True))
         self.assertEqual(Path(REPO), workspace_setup.workprompts_request(REPO))
 
-    def test_downloads_workflow_prompts_to_a_chosen_path_and_branch(self):
+    def test_downloads_workflow_prompts_to_the_fixed_path_and_selected_branch(self):
         source = self.push_origin(feature=True)
         workprompts.initialize(source)
         git(source, "push", str(self.bare), "project/definition")
         workspace = self.parent / "Source Project"
         checkout(workspace, "https://github.com/example/workspace.git")
         home = self.parent / project.HOME_NAME
-        default = self.parent / "Source Project_prompts"
-        chosen = self.parent / "Custom Prompts"
+        destination = self.parent / install.WORKPROMPTS_NAME
         with ExitStack() as stack:
             stack.enter_context(patch.dict(os.environ, self.env))
             stack.enter_context(patch.object(install, "TEMPLATE", self.template))
-            prompt = stack.enter_context(patch("builtins.input", side_effect=(URL, chosen.name, "project/definition")))
+            prompt = stack.enter_context(patch("builtins.input", side_effect=(URL, "project/definition")))
             stack.enter_context(redirect_stdout(StringIO()))
-            self.assertEqual(chosen, install.configure_workprompts(workspace, home, None, interactive=True))
-        self.assertIn(f"Project workflow prompts destination [{default}]", prompt.call_args_list[1].args[0])
-        self.assertIn("Git branch for the project workflow prompts [main]", prompt.call_args_list[2].args[0])
-        self.assertEqual(chosen, workprompts.registered_repository(home))
-        self.assertEqual("project/definition", git(chosen, "branch", "--show-current"))
-        self.assertEqual(git(source, "rev-parse", "HEAD"), git(chosen, "rev-parse", "HEAD"))
+            self.assertEqual(destination, install.configure_workprompts(workspace, home, None, interactive=True))
+        self.assertIn(f"Project workflow prompts source (optional) [{destination}]", prompt.call_args_list[0].args[0])
+        self.assertIn("Git branch for the project workflow prompts [main]", prompt.call_args_list[1].args[0])
+        self.assertEqual(destination, workprompts.registered_repository(home))
+        self.assertEqual("project/definition", git(destination, "branch", "--show-current"))
+        self.assertEqual(git(source, "rev-parse", "HEAD"), git(destination, "rev-parse", "HEAD"))
 
     def test_noninteractive_prompts_ssh_clone_uses_remote_head(self):
         source = self.push_origin(feature=True)
@@ -301,7 +313,7 @@ class WorkspaceSetupTest(unittest.TestCase):
         checkout(workspace, "https://github.com/example/workspace.git")
         home = self.parent / project.HOME_NAME
         url = f"git@github.com:{REPO}.git"
-        destination = self.parent / "Example_prompts"
+        destination = self.parent / install.WORKPROMPTS_NAME
         with ExitStack() as stack:
             stack.enter_context(patch.dict(os.environ, {**self.env, "GIT_CONFIG_VALUE_0": url}))
             stack.enter_context(patch.object(install, "TEMPLATE", self.template))
@@ -319,7 +331,7 @@ class WorkspaceSetupTest(unittest.TestCase):
         workspace = self.parent / "Example"
         checkout(workspace, "https://github.com/example/workspace.git")
         home = self.parent / project.HOME_NAME
-        destination = self.parent / "Example_prompts"
+        destination = self.parent / install.WORKPROMPTS_NAME
         with patch.dict(os.environ, self.env):
             git(self.parent, "clone", "--branch", "project/definition", URL, str(destination))
         (destination / "architect.md").write_text("In-progress prompt edits\n")
@@ -329,7 +341,7 @@ class WorkspaceSetupTest(unittest.TestCase):
         with patch.object(install, "TEMPLATE", self.template), patch("builtins.input", return_value="") as prompt:
             with redirect_stdout(StringIO()):
                 self.assertEqual(destination, install.configure_workprompts(workspace, home, URL, interactive=True))
-        prompt.assert_called_once_with(f"Project workflow prompts destination [{destination}]: ")
+        prompt.assert_not_called()
         self.assertFalse((destination / ".git" / "FETCH_HEAD").exists())
         self.assertEqual("project/definition", git(destination, "branch", "--show-current"))
         self.assertEqual(before_status, git(destination, "status", "--porcelain"))

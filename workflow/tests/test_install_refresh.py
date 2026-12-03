@@ -91,12 +91,14 @@ class InstallRefreshTest(unittest.TestCase):
             context.enter_context(patch.object(install, "check_hermes_features"))
             context.enter_context(patch.object(install, "configure_workprompts"))
             context.enter_context(patch.object(install, "ensure_default_jobs"))
+            offer_policy = context.enter_context(patch.object(install, "offer_project_policy"))
             runner = context.enter_context(patch.object(install.subprocess, "run", side_effect=run_workflow))
             context.enter_context(patch.object(kanban.shutil, "which", return_value="/test/bin/tool"))
             command = context.enter_context(patch.object(kanban, "command", side_effect=hermes_command))
             context.enter_context(redirect_stdout(StringIO()))
             install.install(workspace, project, "update", True, False, "refs/remotes/origin/main")
         runner.assert_called_once()
+        offer_policy.assert_called_once_with(home, environment(workspace))
         self.assertEqual(4, command.call_count)
         for relative, content in saved.items():
             with self.subTest(path=relative):
@@ -109,8 +111,11 @@ class InstallRefreshTest(unittest.TestCase):
         self.assertEqual((kanban.SOURCE / "kanban.py").read_bytes(), (home / "kanban-workflow" / "kanban.py").read_bytes())
         self.assertEqual((kanban.SOURCE / "wiki_reports.py").read_bytes(),
                          (home / "kanban-workflow" / "wiki_reports.py").read_bytes())
-        self.assertEqual((install.TEMPLATE / "scripts" / "project.py").read_bytes(),
-                         (home / "kanban-workflow" / "project.py").read_bytes())
+        for filename in ("project.py", "project_policy.py"):
+            self.assertEqual((install.TEMPLATE / "scripts" / filename).read_bytes(),
+                             (home / "kanban-workflow" / filename).read_bytes())
+        self.assertEqual((kanban.SOURCE / "worker_sandbox.py").read_bytes(),
+                         (home / "kanban-workflow" / "worker_sandbox.py").read_bytes())
         for role in ("architect", "coordinator"):
             runner = home / "scripts" / f"hermes-kanban-{role}.sh"
             self.assertEqual(0o700, stat.S_IMODE(runner.stat().st_mode))

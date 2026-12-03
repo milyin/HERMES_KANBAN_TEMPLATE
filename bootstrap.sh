@@ -4,8 +4,7 @@
 set -euo pipefail
 
 repository=https://github.com/milyin/hermes-kanban-workflow.git
-checkout_name=hermes-kanban-workflow
-previous_checkout_name=HERMES_KANBAN_TEMPLATE
+checkout_name=.hermes-kanban-workflow
 # Set this to main when the bootstrap is released on that branch.
 default_ref=project-aware-kanban
 staging=
@@ -46,15 +45,6 @@ owned_workflow_origin() {
         git@github.com:milyin/hermes_kanban_template|ssh://git@github.com/milyin/hermes_kanban_template) return 0 ;;
         *) return 1 ;;
     esac
-}
-
-existing_workflow_checkout() {
-    local template=$1 root origin
-    [[ -d $template && ! -L $template ]] || return 1
-    root=$(git -C "$template" rev-parse --show-toplevel 2>/dev/null) || return 1
-    [[ $root == "$template" ]] || return 1
-    origin=$(git -C "$template" config --local --get remote.origin.url) || return 1
-    owned_workflow_origin "$origin"
 }
 
 update_template() {
@@ -114,15 +104,22 @@ except (OSError, RuntimeError) as error:
 }
 
 main() {
-    local parent= ref=$default_ref template previous input status
+    local parent= ref=$default_ref template input status
+    local installer_args=()
     while (( $# )); do
         case $1 in
+            --project-ref)
+                [[ $# -ge 2 && -n $2 ]] || fail "$1 requires a value"
+                [[ $2 == refs/remotes/origin/* && $2 != refs/remotes/origin/HEAD ]] && git check-ref-format "$2" ||
+                    fail "Use --project-ref refs/remotes/origin/BRANCH for the trusted project definition."
+                installer_args=(--project-ref "$2")
+                shift 2 ;;
             --parent|--ref)
                 [[ $# -ge 2 && -n $2 ]] || fail "$1 requires a value"
                 if [[ $1 == --parent ]]; then parent=$2; else ref=$2; fi
                 shift 2 ;;
             -h|--help)
-                printf 'Usage: bootstrap.sh [--parent DIRECTORY] [--ref BRANCH]\n'
+                printf 'Usage: bootstrap.sh [--parent DIRECTORY] [--ref BRANCH] [--project-ref refs/remotes/origin/BRANCH]\n'
                 return ;;
             *) fail "Unknown option: $1" ;;
         esac
@@ -141,8 +138,8 @@ main() {
         'Hermes Kanban Workflow setup' \
         'The directory you choose will be the root of this local Hermes instance.' \
         '  The .hermes-local/ directory stores the runtime and state.' \
-        '  hermes-kanban-workflow/ holds the workflow, profiles, and skills shared across projects.' \
-        '  Project workflow prompts hold editable role instructions. The suggested directory is <project>_prompts.' \
+        '  .hermes-kanban-workflow/ holds the workflow managed by the installer.' \
+        '  .hermes-kanban-project-workflow/ holds this project’s editable role prompts.' \
         '  The project workspace is the Git checkout that supplies card worktrees.' >&2
     while [[ -z $parent ]]; do
         printf 'Choose a dedicated installation directory, for example ~/HERMES_DEV/HERMES_KANBAN_PREBINDGEN.\n' >&2
@@ -161,10 +158,10 @@ main() {
     parent=$(resolve_parent "$parent") || exit "$?"
     printf 'Using %s as the local Hermes instance root.\n' "$parent" >&2
     template=$parent/$checkout_name
-    previous=$parent/$previous_checkout_name
-    if [[ ! -e $template && ! -L $template ]] && existing_workflow_checkout "$previous"; then
-        template=$previous
-        printf 'Reusing the existing workflow checkout at %s.\n' "$template" >&2
+    if [[ ! -e $template && ! -L $template &&
+          ( -e $parent/.hermes-local/kanban-workflow/workspace-root ||
+            -L $parent/.hermes-local/kanban-workflow/workspace-root ) ]]; then
+        fail "An existing Hermes deployment is bound here. Update it from its existing workflow checkout or choose a separate installation directory."
     fi
     trap cleanup EXIT
     if [[ -e $template || -L $template ]]; then
@@ -177,7 +174,7 @@ main() {
     cleanup
     trap - EXIT
     cd -- "$parent"
-    HERMES_INSTALL_PARENT=$parent exec bash "$template/install.sh" <&3 3<&-
+    HERMES_INSTALL_PARENT=$parent exec bash "$template/install.sh" ${installer_args[@]+"${installer_args[@]}"} <&3 3<&-
 }
 
 main "$@"

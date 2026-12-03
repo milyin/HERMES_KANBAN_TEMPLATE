@@ -5,16 +5,25 @@ The Coordinator publishes verified work through a GitHub App installation. The s
 ## Set up the installation
 
 1. Create a GitHub App and install it on the selected publication repositories in your project manifest. Grant repository **Contents** and **Pull requests** read/write. Grant **Workflows** write if the project publishes changes under `.github/workflows/`.
-2. Save the private key in a host-only directory with mode `0700`. Set the key to mode `0600`. Verify that the developer and reviewer sandboxes cannot read the key and do not receive it through their environment. File ownership protects the key from other OS accounts. Use a sandbox or OS identity to isolate processes that run under the same account.
-3. Save the local configuration as `$HERMES_HOME/kanban-workflow/github-app.json` using the project shell with mode `0600`. The workspace installer and updates preserve this file. List the repositories where the project App may publish.
+2. Keep the PEM private key on the host. The installed helper reads `$HERMES_KANBAN_HOME/kanban-workflow/credentials/github-app.pem` inside the project shell. Use a private directory (mode `0700`) and key (mode `0600`).
+3. Commit `github-app.json` in the root of `.hermes-kanban-project-workflow/`. It holds the App’s numeric ID, bot slug, and the repository allowlist. Add `wiki_repository` when the Architect should publish to an initialized GitHub wiki on one of those repositories.
 
 ```json
 {
   "app_id": "123456",
   "slug": "example-project-app",
-  "private_key": "/absolute/host-only/path/example-project-app.pem",
-  "repositories": ["example/workspace", "example/component"]
+  "repositories": ["example/workspace", "example/component"],
+  "wiki_repository": "example/workspace"
 }
+```
+
+Preview and apply the committed settings using the [project policy procedure](PROJECT.md#apply-project-policy). The App’s GitHub installation grants, repository allowlist and project delivery rules all apply.
+
+In the new installation’s project shell, provision the key using its local source path.
+
+```sh
+install -d -m 0700 "$HERMES_KANBAN_HOME/kanban-workflow/credentials"
+install -m 0600 /path/to/app.pem "$HERMES_KANBAN_HOME/kanban-workflow/credentials/github-app.pem"
 ```
 
 Open the project's shell and check the installation on each publication target:
@@ -34,4 +43,4 @@ If a push succeeds but the draft is missing, the Coordinator can retry the same 
 
 ## Architect reports
 
-The Architect runner saves reports locally before attempting publication. The App creates the report in the workspace repository at the configured `report_path` on its approved `base_branch` and verifies the exact bytes on GitHub. Retrying identical bytes at the same path returns a verified, commit-specific GitHub link. A different file at that path is preserved. [GitHub repository contents API](https://docs.github.com/en/rest/repos/contents#create-or-update-file-contents)
+The Architect runner saves reports locally before attempting publication. With a wiki destination the App publishes the page and updates the Architect-Reports index. With a manifest report destination the App creates the report in the workspace repository at the configured `report_path` on its approved `base_branch` and verifies the exact bytes on GitHub. Retrying identical bytes at the same path returns a verified, commit-specific GitHub link. A different file at that path is preserved. [GitHub repository contents API](https://docs.github.com/en/rest/repos/contents#create-or-update-file-contents)

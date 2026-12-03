@@ -16,7 +16,7 @@ BOOTSTRAP = Path(__file__).resolve().parents[2] / "bootstrap.sh"
 ORIGIN = "https://github.com/milyin/hermes-kanban-workflow.git"
 OLD_ORIGIN = "git@github.com:milyin/HERMES_KANBAN_TEMPLATE.git"
 CURRENT = "project-aware-kanban"
-TEMPLATE = "hermes-kanban-workflow"
+TEMPLATE = ".hermes-kanban-workflow"
 OLD_TEMPLATE = "HERMES_KANBAN_TEMPLATE"
 
 
@@ -42,7 +42,7 @@ class BootstrapTest(unittest.TestCase):
         self.git(self.remote, "init", "-b", CURRENT)
         (self.remote / "install.sh").write_text(
             "#!/usr/bin/env bash\nset -eu\n[[ -t 0 ]]\n"
-            "printf '%s\\n' \"$PWD\" \"$HERMES_INSTALL_PARENT\" \"$GIT_TERMINAL_PROMPT\" > \"$BOOTSTRAP_RECEIPT\"\n"
+            "printf '%s\\n' \"$PWD\" \"$HERMES_INSTALL_PARENT\" \"$GIT_TERMINAL_PROMPT\" \"$@\" > \"$BOOTSTRAP_RECEIPT\"\n"
         )
         (self.remote / ".gitignore").write_text("/.hermes-local/\n")
         (self.remote / "version").write_text("first\n")
@@ -111,8 +111,8 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertIn("The directory you choose will be the root of this local Hermes instance.", output)
         self.assertIn(".hermes-local/ directory stores the runtime and state", output)
-        self.assertIn("hermes-kanban-workflow/ holds the workflow, profiles, and skills shared across projects.", output)
-        self.assertIn("The suggested directory is <project>_prompts", output)
+        self.assertIn(".hermes-kanban-workflow/ holds the workflow managed by the installer.", output)
+        self.assertIn(".hermes-kanban-project-workflow/ holds this project’s editable role prompts.", output)
         self.assertIn("The project workspace is the Git checkout that supplies card worktrees.", output)
         self.assertIn(f"absolute path or a path relative to {self.area}", output)
         self.assertIn(f"Using {parent} as the local Hermes instance root.", output)
@@ -182,7 +182,7 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual((checkout / "version").read_text(), "local change\n")
         self.assertFalse(self.receipt.exists())
 
-    def test_previous_installation_reuses_old_checkout_and_fetches_new_repository(self):
+    def test_fresh_bootstrap_leaves_the_previous_checkout_in_place(self):
         parent = self.area / "previous installation"
         previous = parent / OLD_TEMPLATE
         parent.mkdir()
@@ -197,12 +197,24 @@ class BootstrapTest(unittest.TestCase):
         code, output = self.run_bootstrap("--parent", parent)
 
         self.assertEqual(code, 0, output)
-        self.assertIn(f"Reusing the existing workflow checkout at {previous}.", output)
-        self.assertFalse((parent / TEMPLATE).exists())
-        self.assertEqual("renamed release\n", (previous / "version").read_text())
+        self.assertEqual("renamed release\n", (parent / TEMPLATE / "version").read_text())
+        self.assertEqual("first\n", (previous / "version").read_text())
         self.assertEqual(b"existing state", (runtime / "memory").read_bytes())
         self.assertEqual(OLD_ORIGIN, self.git(previous, "config", "--local", "--get", "remote.origin.url"))
         self.assertEqual([str(parent), str(parent), "1"], self.receipt.read_text().splitlines())
+
+    def test_bound_old_installation_does_not_mix_with_the_hidden_layout(self):
+        parent = self.area / "bound old installation"
+        binding = parent / ".hermes-local" / "kanban-workflow" / "workspace-root"
+        binding.parent.mkdir(parents=True)
+        binding.write_text(f"{parent / 'existing source'}\n")
+        original = binding.read_bytes()
+        code, output = self.run_bootstrap("--parent", parent)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("An existing Hermes deployment is bound here", output)
+        self.assertEqual(original, binding.read_bytes())
+        self.assertFalse((parent / TEMPLATE).exists())
+        self.assertFalse(self.receipt.exists())
 
     def test_unrelated_old_name_does_not_prevent_a_fresh_canonical_checkout(self):
         parent = self.area / "with old name"
@@ -258,6 +270,13 @@ class BootstrapTest(unittest.TestCase):
         self.assertNotEqual(code, 0, output)
         self.assertFalse((missing / TEMPLATE).exists())
         self.assertEqual(list(missing.iterdir()), [])
+
+    def test_explicit_governing_project_ref_is_forwarded_to_the_wizard(self):
+        parent = self.area / "with governing project"
+        ref = "refs/remotes/origin/project-definition"
+        code, output = self.run_bootstrap("--parent", parent, "--project-ref", ref)
+        self.assertEqual(code, 0, output)
+        self.assertEqual([str(parent), str(parent), "1", "--project-ref", ref], self.receipt.read_text().splitlines())
 
     def test_explicit_main_and_no_terminal_behavior(self):
         parent = self.area / "future"

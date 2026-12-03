@@ -25,6 +25,7 @@ from components import (COMMIT, check_component_stack, check_components, compone
 from references import add_references, reference_url, write_references
 from repository import (PR_PATTERN, command, git_evidence, github_repo, head_repository, prepare_native_workspace,
                         prepare_workspace, read_pr, verify_native_worktree, verify_pr_checkout)
+from worker_sandbox import DEFAULT_POLICY, POLICY_PATH, launch_configuration
 
 
 SOURCE = Path(__file__).resolve().parent
@@ -36,6 +37,10 @@ CARD_PATTERN = re.compile(r"t_[0-9a-f]+")
 BOARD_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]*")
 NETWORK_DENIAL = re.compile(
     r'''Network access to \\?["']([a-z0-9][a-z0-9.-]*)\\?["'] was blocked: domain is not on the allowlist''',
+    re.IGNORECASE,
+)
+PROXY_DENIAL = re.compile(
+    r'"status"\s*:\s*"blocked"\s*,\s*"host"\s*:\s*"([a-z0-9.-]+)"\s*,\s*"reason"\s*:\s*"not_allowed"',
     re.IGNORECASE,
 )
 
@@ -91,9 +96,9 @@ def cli(*args):
     return shlex.join([sys.executable, str(SOURCE / "kanban.py"), *map(str, args)])
 
 
-def codex_env(workspace=None):
+def codex_env(workspace=None, *, managed=False):
     env = {**os.environ, "CODEX_HOME": str(hermes_home() / "codex"), "GIT_TERMINAL_PROMPT": "0"}
-    if project_pin().is_file() or plain_repository_marker().is_file():
+    if managed or project_pin().is_file() or plain_repository_marker().is_file():
         for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
                     "HERMES_GITHUB_APP_CONFIG", "HERMES_GITHUB_APP_KEY"):
             env.pop(key, None)
@@ -101,6 +106,20 @@ def codex_env(workspace=None):
         # A Hermes scratch directory can sit inside the configuration repository.
         env["GIT_CEILING_DIRECTORIES"] = str(workspace.parent)
     return env
+
+
+def approved_worker_sandbox():
+    from project_policy import approved_sandbox
+    from workprompts import recorded_repository
+
+    home = hermes_home()
+    if approved := approved_sandbox(home):
+        return approved
+    repo = recorded_repository(home)
+    key = home / "kanban-workflow" / "credentials" / "github-app.pem"
+    if (repo and repo.name == ".hermes-kanban-project-workflow") or key.exists() or key.is_symlink():
+        return {"revision": None, "policy": DEFAULT_POLICY}
+    return None
 
 
 def managed_skill_locked(profile_home, skill):
@@ -153,7 +172,8 @@ def cmd_install(args):
         if not (destination / CODEX_MODEL_FILE).exists():
             write_file(destination / CODEX_MODEL_FILE, args.codex_model.strip() + "\n")
     for name in ("codex_session.py", "repository.py", "kanban.py", "github_app.py",
-                 "roles.py", "role_evidence.py", "publication.py", "wiki_reports.py", "references.py", "components.py"):
+                 "roles.py", "role_evidence.py", "publication.py", "wiki_reports.py", "references.py", "components.py",
+                 "worker_sandbox.py"):
         write_file(destination / name, (SOURCE / name).read_text())
     write_file(destination / "workprompts.py", (SOURCE.parent / "scripts" / "workprompts.py").read_text())
 
@@ -499,6 +519,8 @@ def take_network_proxy_override(path):
 def cmd_network_proxy(args):
     if os.environ.get("HERMES_KANBAN_TASK"):
         raise WorkflowError("Only the coordinator or operator may set the next developer launch policy")
+    if args.mode != "inherit" and approved_worker_sandbox() is not None:
+        raise WorkflowError("Change and approve the project Codex sandbox policy before relaunching the developer")
     directory = card_dir(args)
     with lock(directory / "run.lock", blocking=False) as lease:
         if lease is None:
@@ -767,49 +789,68 @@ def cancel_run(_number, _frame):
     raise Cancelled("The Kanban run was stopped. Resume the saved Codex thread to continue")
 
 
-def resume_or_start(client, cwd, model, previous):
+def resume_or_start(client, cwd, model, previous, *, permissions=None):
     try:
-        return client.open_thread(cwd, model, previous.get("thread_id"))
+        return client.open_thread(cwd, model, previous.get("thread_id"), permissions=permissions)
     except RpcError as exc:
         missing = "not found" in exc.message or "no rollout" in exc.message
         if exc.model_rejected or not previous or previous.get("started", True) or not missing:
             raise
-        return client.open_thread(cwd, model, None)
+        return client.open_thread(cwd, model, None, permissions=permissions)
 
 
-def allowlist_block(log_path, error=""):
-    denied = set(NETWORK_DENIAL.findall(error))
+def allowlist_block(log_path, error="", *, approved=None):
+    denied = set(NETWORK_DENIAL.findall(error) + PROXY_DENIAL.findall(error))
     try:
         with log_path.open(errors="replace") as log:
             for line in log:
-                denied.update(NETWORK_DENIAL.findall(line))
+                denied.update(NETWORK_DENIAL.findall(line) + PROXY_DENIAL.findall(line))
     except FileNotFoundError:
         pass
     hosts = sorted({host.lower() for host in denied})
     if not hosts:
         return None
-    config = hermes_home() / "codex" / "config.toml"
+    if approved:
+        repository = workprompt_repository()
+        config = repository / POLICY_PATH if repository else POLICY_PATH
+        reason = (f"Please add {', '.join(hosts)} to the Codex network domains in {config}, commit and approve "
+                  "the project policy, then unblock the card.")
+    else:
+        config = hermes_home() / "codex" / "config.toml"
+        reason = f"Please add {', '.join(hosts)} to the active Codex network allowlist in {config}, then unblock the card."
     return {
         "status": "blocked",
-        "reason": f"Please add {', '.join(hosts)} to the active Codex network allowlist in {config}, then unblock the card.",
+        "reason": reason,
         "allowlist_hosts": hosts,
     }
 
 
-def run_codex(directory, run_id, work, instruction, model, log_path, lease, *, network_proxy="inherit"):
+def run_codex(directory, run_id, work, instruction, model, log_path, lease, *, network_proxy="inherit", sandbox=None):
     cwd = Path(work["cwd"])
     previous = load(directory / "thread.json", {})
     if previous and previous["cwd"] != str(cwd):
         raise WorkflowError("The saved Codex thread uses a different workspace")
-    with app_server(cwd, codex_env(cwd), log_path, lease_fd=lease.fileno(), network_proxy=network_proxy) as (client, endpoint):
-        thread_id = resume_or_start(client, cwd, model, previous)
+    options = {"network_proxy": network_proxy}
+    profile = None
+    if sandbox:
+        if network_proxy != "inherit":
+            raise WorkflowError("Clear the pending card proxy override and use the approved project sandbox policy")
+        profile, options["config_overrides"] = launch_configuration(sandbox["policy"], hermes_home(), cwd)
+    with app_server(cwd, codex_env(cwd, managed=bool(sandbox)), log_path, lease_fd=lease.fileno(), **options) as (client, endpoint):
+        thread_id = resume_or_start(client, cwd, model, previous, permissions=profile)
+        if profile and client.permission_profile != profile:
+            raise WorkflowError("Codex did not report the approved sandbox profile for this thread")
         thread = {"thread_id": thread_id, "cwd": str(cwd),
                   "started": thread_id == previous.get("thread_id") and previous.get("started", True)}
+        if profile:
+            thread["sandbox_profile"] = profile
         save(directory / "thread.json", thread)
         initial = client.start_turn(cwd, model, instruction)
         save(directory / "thread.json", {**thread, "started": True})
         live = {"run_id": run_id, "thread_id": thread_id, "socket": str(endpoint),
                 "accepting": True, "managed_network_proxy": network_proxy}
+        if sandbox and sandbox["revision"]:
+            live["sandbox_policy_revision"] = sandbox["revision"]
         save(directory / "live.json", live)
         operator_attached = wait_for_handoff(client, initial, directory, live)
         initial_turn = client.completed[initial]
@@ -842,9 +883,11 @@ def cmd_run(args):
         signal.signal(signal.SIGINT, cancel_run)
         fallback_from = None
         network_proxy = "inherit"
+        sandbox = None
         try:
             card, comments = read_card(args)
             verify_run(args, card)
+            sandbox = approved_worker_sandbox()
             default_model = (hermes_home() / "kanban-workflow" / CODEX_MODEL_FILE).read_text().strip()
             model = codex_model(card, comments, default_model)
             kind = card["workspace_kind"]
@@ -879,15 +922,18 @@ def cmd_run(args):
             instruction = codex_instruction(card, intake, work, workprompt_context(workprompt_snapshot("developer")))
             network_proxy = take_network_proxy_override(directory / NEXT_NETWORK_PROXY)
             try:
-                result = run_codex(directory, args.run_id, work, instruction, model, log_path, lease, network_proxy=network_proxy)
+                result = run_codex(directory, args.run_id, work, instruction, model, log_path, lease,
+                                   network_proxy=network_proxy, sandbox=sandbox)
             except RpcError as exc:
                 if model == default_model or not exc.model_rejected:
                     raise
                 fallback_from = model
-                result = run_codex(directory, args.run_id, work, instruction, default_model, log_path, lease, network_proxy=network_proxy)
+                result = run_codex(directory, args.run_id, work, instruction, default_model, log_path, lease,
+                                   network_proxy=network_proxy, sandbox=sandbox)
         except (WorkflowError, OSError, ValueError, KeyError, WebSocketException) as exc:
             reason = str(exc)
-            denial = allowlist_block(log_path, reason) if NETWORK_DENIAL.search(reason) else None
+            denial = (allowlist_block(log_path, reason, approved=sandbox)
+                      if NETWORK_DENIAL.search(reason) or PROXY_DENIAL.search(reason) else None)
             result = denial or {"status": "blocked", "reason": reason}
         finally:
             with lock(directory / "join.lock"):
@@ -896,6 +942,8 @@ def cmd_run(args):
         if fallback_from is not None:
             result["model_fallback"] = {"requested": fallback_from, "used": default_model}
         result["managed_network_proxy"] = network_proxy
+        if sandbox and sandbox["revision"]:
+            result["sandbox_policy_revision"] = sandbox["revision"]
         result_path = run_dir / "result.json"
         if urls := verified_reference_urls(result):
             result["references_writeback"] = {
@@ -952,13 +1000,22 @@ def resume_saved(directory, lease):
         raise WorkflowError("This card has no saved Codex thread")
     workspace = Path(thread["cwd"])
     options = ["--no-daemon"]
-    if not workspace.is_dir():
+    sandbox = approved_worker_sandbox()
+    inspect_only = not workspace.is_dir()
+    if inspect_only:
         print(f"Original workspace cleaned up: {workspace}. Opening the saved conversation read-only.", file=sys.stderr)
         workspace = directory / "inspection"
         workspace.mkdir(exist_ok=True, mode=0o700)
-        options.extend(["--sandbox", "read-only", "--ask-for-approval", "never"])
+        if not sandbox:
+            options.extend(["--sandbox", "read-only", "--ask-for-approval", "never"])
+    if sandbox:
+        _, overrides = launch_configuration(sandbox["policy"], hermes_home(), workspace, inspect_only=inspect_only,
+                                            previous_profile=thread.get("sandbox_profile"))
+        for override in overrides:
+            options.extend(("-c", override))
     os.set_inheritable(lease.fileno(), True)
-    os.execvpe("codex", ["codex", "resume", *options, "-C", str(workspace), thread["thread_id"]], codex_env(workspace))
+    os.execvpe("codex", ["codex", "resume", *options, "-C", str(workspace), thread["thread_id"]],
+               codex_env(workspace, managed=bool(sandbox)))
 
 
 def cmd_connect(args):

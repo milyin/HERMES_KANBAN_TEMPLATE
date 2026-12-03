@@ -74,16 +74,18 @@ update_template() {
 }
 
 main() {
-    local root= template workspace
+    local root= template workspace runtime project_policy=false
     while (( $# )); do
         case $1 in
             --deployment-root)
                 [[ $# -ge 2 && -n $2 ]] || fail "--deployment-root requires a directory."
                 root=$2
                 shift 2 ;;
+            --project-policy) project_policy=true; shift ;;
             -h|--help)
-                printf 'Usage: update.sh [--deployment-root DIRECTORY]\n'
+                printf 'Usage: update.sh [--deployment-root DIRECTORY] [--project-policy]\n'
                 printf 'Fast-forward the current template branch and refresh the installed Hermes workflow.\n'
+                printf 'Use --project-policy to review and apply the committed project permissions.\n'
                 return ;;
             *) fail "Unknown option: $1" ;;
         esac
@@ -95,6 +97,10 @@ main() {
         fail "The template directory must be a Git checkout root: $template"
     require_clean_template
     workspace=$(deployed_workspace "$root")
+    if [[ $project_policy == true ]]; then
+        runtime=$(python3 -B "$template/scripts/project.py" --home "$workspace")
+        exec python3 -B "$runtime/kanban-workflow/project_policy.py" --home "$runtime" review
+    fi
     update_template
     [[ -f $template/install.sh && ! -L $template/install.sh ]] ||
         fail "The updated template has no install.sh file."

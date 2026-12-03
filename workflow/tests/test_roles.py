@@ -313,6 +313,42 @@ class RolesTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "operator with mode 0600"):
                 roles.architect_wiki_repository(home)
 
+    def test_approved_project_app_supersedes_legacy_wiki_setting(self):
+        with TemporaryDirectory() as temporary:
+            home = Path(temporary).resolve()
+            wiki_settings(home, "legacy/wiki")
+            with patch("project_policy.approved_policy", return_value={"github_app": {
+                "wiki_repository": "approved/wiki",
+            }}) as approved:
+                self.assertEqual("approved/wiki", roles.architect_wiki_repository(home))
+            approved.assert_called_once_with(home)
+            with patch("project_policy.approved_policy", return_value={"github_app": None}):
+                self.assertIsNone(roles.architect_wiki_repository(home))
+            with patch("project_policy.approved_policy", return_value=None):
+                self.assertEqual("legacy/wiki", roles.architect_wiki_repository(home))
+
+    def test_app_only_project_policy_keeps_the_default_worker_sandbox(self):
+        import kanban
+        import project_policy
+        import worker_sandbox
+        import workprompts
+
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            home = root / ".hermes-local"
+            repository = workprompts.initialize(root / ".hermes-kanban-project-workflow")
+            workprompts.register(home, repository)
+            roles.save(home / project_policy.RECEIPT, {
+                "version": 1,
+                "repository": str(repository),
+                "revision": workprompts.prompt_commit(repository),
+                "github_app": {"app_id": "123", "slug": "workflow-app", "repositories": ["example/project"]},
+                "sandbox": None,
+            })
+            with patch.object(kanban, "hermes_home", return_value=home):
+                self.assertEqual({"revision": None, "policy": worker_sandbox.DEFAULT_POLICY},
+                                 kanban.approved_worker_sandbox())
+
     def test_scheduled_role_uses_a_clean_context_outside_the_dirty_workspace(self):
         manifest = {**MANIFEST, "slug": "example"}
         with TemporaryDirectory() as temporary:

@@ -1,6 +1,6 @@
 # Hermes Kanban Workflow setup
 
-Select an ordinary Git repository as the **project workspace**. Hermes uses that checkout for native card worktrees. For **project workflow prompts**, the installer suggests a sibling directory named after the workspace with `_prompts` appended. Accept it, enter a different name, or reuse an existing prompts repository. The deployed template holds the shared workflow and stays read-only during card work. Follow the [project deployment guide](doc/PROJECT.md) for initialization, registration and upgrades. Configure the [host GitHub App](doc/GITHUB_APP.md) for PR and report publication.
+Select an ordinary Git repository as the **project workspace**. Hermes uses that checkout for native card worktrees. Choose a Git repository as the source for **project workflow prompts**, or initialize one locally. Its installed path is always `.hermes-kanban-project-workflow/`. The shared template is cloned into `.hermes-kanban-workflow/`. The deployed template holds the shared workflow and stays read-only during card work. Follow the [project deployment guide](doc/PROJECT.md) for initialization, registration and upgrades. Configure the [host GitHub App](doc/GITHUB_APP.md) for PR and report publication.
 
 For the guided GitHub project setup, start the harness installer in an interactive terminal:
 
@@ -67,40 +67,11 @@ The installer installs Hermes’s bundled `sdlc-review` skill for the reviewer a
 
 ## 4. Optional GitHub setup
 
-For local GitHub PR work, install `gh` with `sudo apt install gh`, sign in with `gh auth login`, and configure Git credentials with `gh auth setup-git`. The account needs access to the target GitHub repository and a writable head branch. Configure `.hermes-local/codex/config.toml` for the workspace, network destinations, and Git metadata writes that the jobs require. The usual `:workspace` profile protects `.git`, so publishing with shell Git needs an explicit write grant to the appropriate Git metadata. Linked worktrees may use metadata outside the checkout. [Codex permission profiles](https://learn.chatgpt.com/docs/permissions)
+For local GitHub PR work, install `gh` with `sudo apt install gh`, sign in with `gh auth login`, and configure Git credentials with `gh auth setup-git`. The account needs access to the target GitHub repository and a writable head branch.
 
-For scratch clones using GitHub over HTTPS, this example covers GitHub source and releases, common Actions downloads, and Rust dependencies and toolchains. Merge the settings into the existing `.hermes-local/codex/config.toml`. The scoped glob covers the changing Azure Blob hostnames used by Actions. Add exact hostnames for other destinations requested on blocked cards when the task needs them. [GitHub runner endpoints](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#communication-requirements-for-github-hosted-runners) · [Cargo registry](https://doc.rust-lang.org/cargo/reference/registry-index.html) · [Rustup downloads](https://rust-lang.github.io/rustup/environment-variables.html)
+Configure the worker sandbox in `.hermes-kanban-project-workflow/codex-sandbox.json`. To allow a required package registry, add its hostname with the value `"allow"` under `network.domains`, enable the network, and commit. Preview and apply that revision from the project shell before resuming the blocked card. The worker launcher translates the approved rules into a native Codex permission profile. [Project policy procedure](doc/PROJECT.md#apply-project-policy) · [Codex permission profiles](https://learn.chatgpt.com/docs/permissions)
 
-```toml
-default_permissions = "kanban-github"
-
-[features]
-network_proxy = true
-
-[permissions.kanban-github]
-extends = ":workspace"
-
-[permissions.kanban-github.filesystem.":workspace_roots"]
-".git" = "write"
-
-[permissions.kanban-github.network]
-enabled = true
-
-[permissions.kanban-github.network.domains]
-"github.com" = "allow"
-"api.github.com" = "allow"
-"codeload.github.com" = "allow"
-"raw.githubusercontent.com" = "allow"
-"objects.githubusercontent.com" = "allow"
-"github-releases.githubusercontent.com" = "allow"
-"release-assets.githubusercontent.com" = "allow"
-"results-receiver.actions.githubusercontent.com" = "allow"
-"productionresultssa*.blob.core.windows.net" = "allow"
-"crates.io" = "allow"
-"index.crates.io" = "allow"
-"static.crates.io" = "allow"
-"static.rust-lang.org" = "allow"
-```
+For App-authored publication, commit the App identity and its allowed repositories to `.hermes-kanban-project-workflow/github-app.json`. The installation host supplies the PEM key. [GitHub App setup](doc/GITHUB_APP.md)
 
 ## 5. Run a card
 

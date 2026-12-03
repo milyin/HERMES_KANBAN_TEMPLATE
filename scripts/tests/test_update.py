@@ -83,6 +83,18 @@ class TemplateUpdateTest(unittest.TestCase):
         self.assertEqual(self.old, self.git(self.template, "rev-parse", "@{upstream}"))
         self.assertFalse(self.receipt.exists())
 
+    def test_project_policy_reviews_installed_settings_without_updating_template(self):
+        runtime = self.runtime(self.template)
+        directory = runtime / "kanban-workflow"
+        directory.mkdir()
+        (directory / "project_policy.py").write_text("import sys\nprint(' '.join(sys.argv[1:]))\n")
+        self.next_release()
+        result = self.run_update("--project-policy")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(f"--home {runtime} review", result.stdout.strip())
+        self.assertEqual(self.old, self.git(self.template, "rev-parse", "@{upstream}"))
+        self.assertFalse(self.receipt.exists())
+
     def test_standalone_update_follows_current_tracking_branch_and_runs_new_installer(self):
         runtime = self.runtime(self.template)
         self.git(self.template, "switch", "-c", "my-template", "--track", "origin/release")

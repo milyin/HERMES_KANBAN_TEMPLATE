@@ -115,7 +115,7 @@ class InstallerWizardTest(unittest.TestCase):
     def test_default_and_registered_workprompts_are_excluded_from_source_discovery(self):
         parent = self.workspace.parent
         checkout(parent / "workprompts", "https://github.com/example/workprompts.git")
-        checkout(parent / "workspace_prompts", "https://github.com/example/workspace_prompts.git")
+        checkout(parent / install.WORKPROMPTS_NAME, "https://github.com/example/workspace_prompts.git")
         separate = parent / "my-prompts"
         checkout(separate, "https://github.com/example/my-prompts.git")
         with project.installation_lock(self.workspace, external=True) as home:
@@ -168,6 +168,13 @@ class InstallerWizardTest(unittest.TestCase):
         self.assertIn(str(self.workspace), prompt.call_args.args[0])
         install_call.assert_called_once_with(self.workspace, None, "init", False, False, None, workprompts=path)
 
+    def test_explicit_project_ref_keeps_bootstrap_in_interactive_wizard(self):
+        with patch.object(install, "ensure_project_ref") as fetch:
+            prompt, install_call, _ = self.run_installer(["--project-ref", self.ref], ("yes",), managed=True)
+        self.assertIn(str(self.workspace), prompt.call_args.args[0])
+        fetch.assert_called_once_with(self.workspace, self.ref)
+        install_call.assert_called_once_with(self.workspace, MANIFEST, "init", False, False, self.ref, workprompts=None)
+
     def test_existing_manifest_deployment_keeps_its_pinned_ref_without_prompting(self):
         git(self.workspace, "update-ref", "refs/remotes/origin/main", self.ref)
         pin = self.workspace / project.HOME_NAME / project.PROJECT_REF_FILE
@@ -196,7 +203,7 @@ class InstallerWizardTest(unittest.TestCase):
         def clone(parent, url, select_ref, *, ask, excluded):
             self.assertEqual(self.workspace.parent, parent)
             self.assertEqual("https://github.com/Other/Project.git", url)
-            self.assertEqual({self.template, self.workspace, parent / "workprompts", parent / "workspace_prompts"}, excluded)
+            self.assertEqual({self.template, self.workspace, parent / "workprompts", parent / install.WORKPROMPTS_NAME}, excluded)
             git(parent, "clone", "--branch", "project/definition", str(self.workspace), str(downloaded))
             git(downloaded, "remote", "set-url", "origin", url)
             return downloaded
@@ -324,7 +331,7 @@ class InstallRootLauncherTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve() / "Install Root"
-        self.template = self.root / "Hermes' Template"
+        self.template = self.root / ".hermes-kanban-workflow"
         self.workspace = self.root / "Project Workspace"
         self.home = self.root / project.HOME_NAME
         self.launcher = self.root / "env.sh"
@@ -344,6 +351,7 @@ class InstallRootLauncherTest(unittest.TestCase):
     def test_launcher_dispatches_root_mode_and_is_idempotent(self):
         self.assertEqual(self.launcher, install.install_root_launcher(self.workspace, self.home))
         before = self.launcher.stat()
+        self.assertIn(b'"$root"/.hermes-kanban-workflow/env.sh', self.launcher.read_bytes())
         self.assertEqual(self.launcher, install.install_root_launcher(self.workspace, self.home))
         self.assertEqual(before.st_ino, self.launcher.stat().st_ino)
         result = subprocess.run([str(self.launcher)], cwd=self.workspace, capture_output=True, text=True, check=True)
@@ -352,6 +360,7 @@ class InstallRootLauncherTest(unittest.TestCase):
     def test_update_launcher_dispatches_to_template_and_forwards_arguments(self):
         self.assertEqual(self.update_launcher, install.install_root_launcher(self.workspace, self.home, script="update.sh"))
         before = self.update_launcher.stat()
+        self.assertIn(b'"$root"/.hermes-kanban-workflow/update.sh', self.update_launcher.read_bytes())
         self.assertEqual(self.update_launcher, install.install_root_launcher(self.workspace, self.home, script="update.sh"))
         self.assertEqual(before.st_ino, self.update_launcher.stat().st_ino)
         result = subprocess.run(
@@ -410,6 +419,7 @@ class InstallRootLauncherTest(unittest.TestCase):
             for name in ("check_prerequisites", "check_hermes_features", "initialize_workflow", "hermes"):
                 stack.enter_context(patch.object(install, name))
             refresh = stack.enter_context(patch.object(install, "refresh_workflow"))
+            offer = stack.enter_context(patch.object(install, "offer_project_policy"))
             registration = stack.enter_context(patch.object(install, "register_workspace", side_effect=register_workspace))
             manifest_repos = stack.enter_context(patch.object(install, "prepare_repositories"))
 
@@ -431,7 +441,10 @@ class InstallRootLauncherTest(unittest.TestCase):
         for path in (".gitignore", project.MANIFEST_FILE):
             self.assertFalse((self.workspace / path).exists())
         self.assertFalse((self.home / project.PROJECT_REF_FILE).exists())
-        self.assertEqual(self.root / f"{self.workspace.name}_prompts", workprompts.registered_repository(self.home))
+        prompts = workprompts.registered_repository(self.home)
+        self.assertEqual(self.root / install.WORKPROMPTS_NAME, prompts)
+        self.assertEqual(install.default_sandbox_policy(), json.loads(git(prompts, "show", "HEAD:codex-sandbox.json")))
+        offer.assert_called_once()
         self.assertTrue(self.launcher.is_file())
         self.assertTrue(self.update_launcher.is_file())
 
@@ -443,7 +456,7 @@ class InstallRootLauncherTest(unittest.TestCase):
             binding.write_text(json.dumps({"slug": "workspace", "name": "Workspace", "board": "default"}))
         before = binding.read_bytes()
         with ExitStack() as stack:
-            for name in ("check_prerequisites", "check_hermes_features", "check_managed_runtime", "refresh_workflow"):
+            for name in ("check_prerequisites", "check_hermes_features", "check_managed_runtime", "refresh_workflow", "offer_project_policy"):
                 stack.enter_context(patch.object(install, name))
             register = stack.enter_context(patch.object(install, "register_workspace"))
             protect = stack.enter_context(patch.object(install, "protect_if_deployed"))
@@ -460,7 +473,7 @@ class InstallRootLauncherTest(unittest.TestCase):
         protect.assert_called_once_with(self.template, self.workspace, self.home)
         self.assertEqual(before, binding.read_bytes())
         prompts = workprompts.registered_repository(self.home)
-        self.assertEqual(self.root / f"{self.workspace.name}_prompts", prompts)
+        self.assertEqual(self.root / install.WORKPROMPTS_NAME, prompts)
         self.assertEqual(sorted(f"{role}.md" for role in install.ROLES), git(prompts, "ls-tree", "--name-only", "HEAD").splitlines())
         self.assertEqual("", git(self.workspace, "status", "--porcelain"))
 
@@ -477,25 +490,40 @@ class InstallRootLauncherTest(unittest.TestCase):
             self.assertEqual("project", install.check_deployment(self.workspace, None, None))
             verify.assert_called_once_with(self.workspace)
 
-    def test_workprompts_path_reuses_checkout_and_supports_explicit_rebind(self):
-        existing = self.root / "existing prompts"
-        checkout(existing, "https://github.com/example/prompts.git")
-        (existing / "architect.md").write_text("My architect prompt\n")
-        git(existing, "add", "architect.md")
-        git(existing, "commit", "-m", "Add existing work prompt")
+    def test_local_workprompts_source_is_copied_into_the_fixed_checkout_without_changes(self):
+        source = self.root / "existing prompts"
+        checkout(source, "https://github.com/example/prompts.git")
+        custom = {**install.default_sandbox_policy(), "filesystem": "read-only"}
+        workprompts.initialize(source, sandbox_policy=custom)
+        workprompts.edit_prompt(source, "architect", "My architect prompt\n")
+        (source / "architect.md").write_text("My uncommitted draft\n")
+        original = git(source, "rev-parse", "HEAD")
+        before = git(source, "status", "--porcelain")
         with redirect_stdout(StringIO()):
-            with patch("builtins.input", return_value="") as prompt:
-                original = install.configure_workprompts(self.workspace, self.home, None, interactive=True)
-            with patch.object(install, "clone_workprompts") as download:
-                selected = install.configure_workprompts(self.workspace, self.home, existing, interactive=False)
-                download.assert_not_called()
-            inferred = install.configure_workprompts(self.workspace, self.home, None, interactive=False)
-        self.assertEqual(self.root / f"{self.workspace.name}_prompts", original)
-        prompt.assert_called_once_with(f"Project workflow prompts checkout [{original}]: ")
-        self.assertTrue(original.is_dir())
-        self.assertEqual(existing, selected)
-        self.assertEqual(existing, inferred)
-        self.assertEqual("My architect prompt", git(existing, "show", "HEAD:architect.md"))
+            args = install.workprompts_request(source.as_uri())
+            destination = install.configure_workprompts(self.workspace, self.home, args, interactive=False,
+                                                        seed_sandbox=True)
+            self.assertEqual(destination, install.configure_workprompts(self.workspace, self.home, source, interactive=False))
+        self.assertEqual(self.root / install.WORKPROMPTS_NAME, destination)
+        self.assertEqual(destination, workprompts.registered_repository(self.home))
+        self.assertEqual(source.as_uri(), git(destination, "config", "remote.origin.url"))
+        self.assertEqual(original, git(destination, "rev-parse", "HEAD"))
+        self.assertEqual("My architect prompt", git(destination, "show", "HEAD:architect.md"))
+        self.assertEqual(custom, json.loads(git(destination, "show", "HEAD:codex-sandbox.json")))
+        self.assertEqual("My uncommitted draft\n", (source / "architect.md").read_text())
+        self.assertEqual(before, git(source, "status", "--porcelain"))
+        self.assertEqual(original, git(source, "rev-parse", "HEAD"))
+
+    def test_occupied_fixed_workprompts_path_is_preserved(self):
+        destination = self.root / install.WORKPROMPTS_NAME
+        destination.mkdir()
+        unrelated = destination / "local.txt"
+        unrelated.write_text("Keep my file\n")
+        with self.assertRaisesRegex(ValueError, "Git checkout root"):
+            install.configure_workprompts(self.workspace, self.home, None, interactive=False)
+        self.assertEqual("Keep my file\n", unrelated.read_text())
+        self.assertIsNone(workprompts.recorded_repository(self.home))
+        self.assertEqual([destination], list(self.root.glob(f"{install.WORKPROMPTS_NAME}*")))
 
     def test_existing_legacy_binding_does_not_move_to_the_new_default(self):
         legacy = workprompts.initialize(self.root / "workprompts")
@@ -503,22 +531,19 @@ class InstallRootLauncherTest(unittest.TestCase):
         with patch("builtins.input") as prompt:
             self.assertEqual(legacy, install.configure_workprompts(self.workspace, self.home, None, interactive=True))
         prompt.assert_not_called()
-        self.assertFalse((self.root / f"{self.workspace.name}_prompts").exists())
+        self.assertFalse((self.root / install.WORKPROMPTS_NAME).exists())
 
-    def test_workprompts_reject_inside_source_and_linked_source_or_template_worktrees(self):
+    def test_fixed_workprompts_cannot_be_a_linked_source_or_template_worktree(self):
         checkout(self.workspace, "https://github.com/example/source.git")
         checkout(self.template, "https://github.com/example/template.git")
-        nested = self.workspace / "workprompts"
-        with self.assertRaisesRegex(ValueError, "directly under"):
-            install.configure_workprompts(self.workspace, self.home, nested, interactive=False)
-        self.assertFalse(nested.exists())
+        destination = self.root / install.WORKPROMPTS_NAME
         for source in (self.workspace, self.template):
             with self.subTest(source=source):
-                clone = self.root / f"{source.name} linked"
-                git(source, "worktree", "add", "--detach", str(clone), "HEAD")
+                git(source, "worktree", "add", "--detach", str(destination), "HEAD")
                 with self.assertRaisesRegex(ValueError, "separate Git repository"):
-                    install.configure_workprompts(self.workspace, self.home, clone, interactive=False)
-                self.assertEqual("", git(clone, "ls-tree", "--name-only", "HEAD"))
+                    install.configure_workprompts(self.workspace, self.home, None, interactive=False)
+                self.assertEqual("", git(destination, "ls-tree", "--name-only", "HEAD"))
+                git(source, "worktree", "remove", str(destination))
 
     def test_standalone_install_leaves_cron_unconfigured(self):
         with ExitStack() as stack:
@@ -535,7 +560,7 @@ class InstallRootLauncherTest(unittest.TestCase):
                 self.launcher.unlink(missing_ok=True)
                 self.update_launcher.unlink(missing_ok=True)
                 for name in ("check_prerequisites", "check_hermes_features", "validate_workspace", "initialize_workflow",
-                             "prepare_repositories", "refresh_workflow", "check_managed_runtime", "hermes", "register"):
+                             "prepare_repositories", "refresh_workflow", "check_managed_runtime", "hermes", "register", "offer_project_policy"):
                     stack.enter_context(patch.object(install, name))
                 output = StringIO()
                 stack.enter_context(redirect_stdout(output))

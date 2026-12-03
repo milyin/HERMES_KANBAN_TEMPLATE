@@ -776,7 +776,11 @@ def report_destination(manifest):
 
 def architect_wiki_repository(home):
     from github_app import private_file, valid_repo
+    from project_policy import approved_policy
 
+    approval = approved_policy(home)
+    if approval is not None:
+        return (approval["github_app"] or {}).get("wiki_repository")
     path = home / "kanban-workflow" / "architect-wiki.json"
     if not path.exists() and not path.is_symlink():
         return None

@@ -9,6 +9,7 @@ import stat
 import subprocess
 import tempfile
 import unicodedata
+from urllib.parse import unquote, urlsplit
 
 from project import (
     HOME_NAME, deployment_home, github_repo, run_git, require_dedicated_install_parent, validate_git_workspace,
@@ -16,6 +17,9 @@ from project import (
 
 
 ORIGIN_REFS = "refs/remotes/origin/"
+TEMPLATE_NAME = ".hermes-kanban-workflow"
+WORKPROMPTS_NAME = ".hermes-kanban-project-workflow"
+DEPLOYMENT_NAMES = frozenset((HOME_NAME, TEMPLATE_NAME, WORKPROMPTS_NAME))
 
 
 def without_git_suffix(value):
@@ -40,7 +44,7 @@ def github_repository_name(value):
 def destination_for(parent, remote):
     github_repo(remote)
     destination = parent / without_git_suffix(remote).rsplit("/", 1)[1]
-    if destination.name.casefold() == HOME_NAME or destination.exists() or destination.is_symlink():
+    if destination_key(destination.name) in DEPLOYMENT_NAMES or destination.exists() or destination.is_symlink():
         raise ValueError(f"The destination {destination} is taken. Select the existing checkout or choose another repository.")
     require_dedicated_install_parent(deployment_home(destination, external=True))
     return destination
@@ -56,7 +60,7 @@ def workprompts_destination(workspace, template, value):
     if path.parent.resolve() != parent:
         raise ValueError(f"Choose a project workflow prompts checkout directly under {parent}.")
     path = parent / path.name
-    reserved = {destination_key(workspace.name), destination_key(HOME_NAME)}
+    reserved = {destination_key(workspace.name), HOME_NAME, TEMPLATE_NAME}
     if template.parent == parent:
         reserved.add(destination_key(template.name))
     if (destination_key(path.name) in reserved or path.is_relative_to(template) or template.is_relative_to(path)):
@@ -78,32 +82,51 @@ def git_common_directory(path):
     return None if result.returncode else Path(result.stdout.rstrip("\n"))
 
 
-def default_workprompts_destination(workspace, template):
-    parent = workspace.parent
-    names = {destination_key(workspace.name)}
-    if template != parent and template.is_relative_to(parent):
-        names.add(destination_key(template.relative_to(parent).parts[0]))
-    basename = f"{workspace.name}_prompts"
-    name = basename
-    suffix = 2
-    while destination_key(name) in names:
-        name = f"{basename}-{suffix}"
-        suffix += 1
-    return parent / name
-
-
 def workprompts_request(value, *, github_shorthand=False):
     value = os.fspath(value)
+    if value.startswith("file://"):
+        url = urlsplit(value)
+        if url.netloc not in ("", "localhost") or not url.path.startswith("/") or url.query or url.fragment:
+            raise ValueError("Use a file:///absolute/path URL for a local project workflow repository.")
+        return Path(unquote(url.path))
     if "://" in value or value.startswith("git@"):
         return github_clone_url(value)
+    path = Path(value).expanduser()
     if value.startswith(("./", "../")):
-        return Path(value).absolute()
-    if github_shorthand and value.count("/") == 1 and not value.startswith(("/", "~/")):
+        return path.absolute()
+    if (github_shorthand and not path.exists() and value.count("/") == 1
+            and not value.startswith(("/", "~/"))):
         try:
             return github_clone_url(value)
         except ValueError:
             pass
-    return Path(value).expanduser()
+    return path
+
+
+def workprompts_source(destination, source):
+    if not isinstance(source, Path):
+        return source
+    source = source.expanduser().resolve()
+    if source == destination:
+        return None
+    if source.is_relative_to(destination) or destination.is_relative_to(source):
+        raise ValueError("Choose a local project workflow source separate from the installed prompts checkout.")
+    if not source.is_dir():
+        raise ValueError(f"The local project workflow source is unavailable: {source}")
+    bare = run_git(source, "rev-parse", "--is-bare-repository")
+    if bare.returncode or bare.stdout.strip() != "true":
+        validate_git_workspace(source)
+    return source.as_uri()
+
+
+def validate_workprompts_checkout(checkout, source):
+    if not source.startswith("file://"):
+        validate_download_checkout(checkout, source)
+        return
+    validate_git_workspace(checkout)
+    origin = run_git(checkout, "config", "--local", "--get", "remote.origin.url")
+    if origin.returncode or origin.stdout.rstrip("\n") != source:
+        raise ValueError(f"{checkout} must have origin {source}")
 
 
 def download_destination(parent, value, excluded):
@@ -254,7 +277,8 @@ def clone_workspace(parent, url, select_ref, *, ask=None, excluded=()):
     parent = Path(parent).resolve(strict=True)
     require_dedicated_install_parent(parent / HOME_NAME)
     default = parent / without_git_suffix(url).rsplit("/", 1)[1]
-    destination, state = choose_download_destination(parent, url, ask, excluded, default=default,
+    reserved = (*excluded, *DEPLOYMENT_NAMES)
+    destination, state = choose_download_destination(parent, url, ask, reserved, default=default,
                                                      label="Project workspace destination")
     deployment_home(destination, external=True)
     if state == "checkout":
@@ -283,31 +307,16 @@ def clone_workspace(parent, url, select_ref, *, ask=None, excluded=()):
     return destination
 
 
-def clone_workprompts(workspace, template, url, select_ref, *, ask=None, current=None):
-    parent = workspace.parent
-    default = default_workprompts_destination(workspace, template)
-    if current is not None and current.parent == parent:
-        try:
-            workprompts_destination(workspace, template, current)
-            validate_download_checkout(current, url)
-        except ValueError:
-            pass
-        else:
-            default = current
-
-    def validate(path):
-        workprompts_destination(workspace, template, path)
-
-    destination, state = choose_download_destination(parent, url, ask, (workspace,), default=default,
-                                                     label="Project workflow prompts destination", validate=validate)
-    if state == "checkout":
+def clone_workprompts(destination, source, select_ref):
+    if destination.exists() and any(destination.iterdir()):
+        validate_workprompts_checkout(destination, source)
         return destination
-    empty = destination.lstat() if state == "empty" else None
+    empty = destination.lstat() if destination.exists() else None
     print(f"Cloning project workflow prompts into {destination}.")
-    with tempfile.TemporaryDirectory(dir=parent, prefix=".workprompts-") as temporary:
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".workprompts-") as temporary:
         checkout = Path(temporary) / "repository"
-        subprocess.run(["git", "clone", "--no-checkout", "--", url, str(checkout)], check=True)
-        validate_download_checkout(checkout, url)
+        subprocess.run(["git", "clone", "--no-local", "--no-checkout", "--", source, str(checkout)], check=True)
+        validate_workprompts_checkout(checkout, source)
         checkout_download_branch(checkout, destination, select_ref, fresh=True)
         publish_download(checkout, destination, empty)
     return destination

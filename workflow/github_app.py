@@ -21,6 +21,8 @@ REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 TASK_BRANCH = re.compile(r"kanban/t_[0-9a-f]+")
 APP_SLUG = re.compile(r"[a-z0-9][a-z0-9-]*")
+APP_ID = re.compile(r"[1-9][0-9]*|Iv[0-9A-Za-z.]+")
+PROJECT_KEY = Path("kanban-workflow/credentials/github-app.pem")
 GH_OPERATIONS = {
     "pr": {"create", "edit", "ready", "merge", "comment", "close", "reopen"},
     "issue": {"create", "edit", "comment", "close"},
@@ -57,11 +59,72 @@ def private_file(path):
     return path
 
 
+def validate_project_config(config):
+    required = {"app_id", "slug", "repositories"}
+    if not isinstance(config, dict) or set(config) not in (required, required | {"wiki_repository"}):
+        raise ValueError("Project github-app.json accepts app_id, slug, repositories, and an optional wiki_repository")
+    app_id = config["app_id"]
+    slug = config["slug"]
+    allowed = config["repositories"]
+    if type(app_id) not in (str, int) or not APP_ID.fullmatch(str(app_id)):
+        raise ValueError("Provide the public GitHub App ID or client ID")
+    if not isinstance(slug, str) or not APP_SLUG.fullmatch(slug):
+        raise ValueError("Provide the GitHub App slug for its bot identity")
+    if not isinstance(allowed, list) or not allowed or any(not valid_repo(repo) for repo in allowed):
+        raise ValueError("List the approved GitHub App repositories as owner/repo entries")
+    repositories = sorted({repo.casefold() for repo in allowed})
+    if len(repositories) != len(allowed):
+        raise ValueError("List each GitHub App repository once")
+    result = {"app_id": str(app_id), "slug": slug, "repositories": repositories}
+    if "wiki_repository" in config:
+        wiki = config["wiki_repository"]
+        if not valid_repo(wiki) or wiki.casefold() not in repositories:
+            raise ValueError("The Architect Wiki repository must be in the approved GitHub App repository list")
+        result["wiki_repository"] = wiki.casefold()
+    return result
+
+
+def _project_key(home):
+    path = Path(home).resolve() / PROJECT_KEY
+    directory = path.parent
+    try:
+        info = directory.lstat()
+        if (directory.resolve() != directory or not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != os.getuid() or info.st_mode & 0o077):
+            raise ValueError("Use an owner-only host credentials directory with mode 0700")
+        key = private_file(path)
+        if key.stat().st_nlink != 1:
+            raise ValueError("Store the GitHub App key in a separate host-only file without hard links")
+    except FileNotFoundError:
+        raise ValueError(f"Store the GitHub App private key in the host-only file {path} (mode 0600)") from None
+    try:
+        repository = subprocess.run(
+            ["git", "-C", str(directory), "rev-parse", "--git-dir"], env={**git_env(), "LC_ALL": "C"},
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError("Could not verify that the host key is outside Git") from None
+    if repository.returncode == 0:
+        raise ValueError("Store the GitHub App private key outside Git repositories")
+    if repository.returncode != 128 or b"not a git repository" not in repository.stderr:
+        raise ValueError("Could not verify that the host key is outside Git")
+    return key
+
+
 def load_config(path=None):
     host_only()
-    path = default_config() if path is None else Path(path)
+    path = default_config() if path is None else Path(path).expanduser()
+    if path.name == "github-app.json" and path.parent.name == "kanban-workflow":
+        from project_policy import approved_policy
+
+        approved = approved_policy(path.parent.parent)
+        if approved is not None:
+            config = approved["github_app"]
+            if config is None:
+                raise ValueError("The approved project workflow policy has no GitHub App settings")
+            return {**config, "private_key": str(_project_key(path.parent.parent))}
     if not path.is_file():
-        raise ValueError(f"GitHub App publication is not configured at {path}")
+        raise ValueError("GitHub App publication requires an approved project workflow policy. See doc/GITHUB_APP.md.")
     try:
         config = json.loads(private_file(path).read_text(encoding="utf-8"))
     except json.JSONDecodeError:
@@ -92,7 +155,7 @@ def command_env():
 
 def sign(config):
     app_id = str(config.get("app_id", ""))
-    if not re.fullmatch(r"[1-9][0-9]*|Iv[0-9A-Za-z.]+", app_id):
+    if not APP_ID.fullmatch(app_id):
         raise ValueError("Configure the GitHub App ID or client ID")
     key = private_file(config["private_key"])
     now = int(time.time())

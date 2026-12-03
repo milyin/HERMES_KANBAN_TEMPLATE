@@ -8,21 +8,47 @@ Use the conventional `AGENTS.md` for repository guidance if you have it. The ins
 
 ## Adapt the roles for this project
 
-For the project workflow prompts, the installer proposes `<project workspace directory name>_prompts` under the installation root. Accept the suggested name, enter a different directory name, or enter the path of an existing local Git checkout. To use an existing GitHub repository, enter `owner/repo` or its HTTPS or SSH clone URL and choose the local directory and branch for a fresh clone. For an unattended installation, you can pass the local path explicitly.
-
-```sh
-./install.sh init ../prebindgen --workprompts ../prebindgen_prompts
-```
+The installer creates or clones the **project workflow prompts** repository at `.hermes-kanban-project-workflow/` in the installation directory. The shared template lives beside it at `.hermes-kanban-workflow/`. The board’s source repository has its own directory.
 
 Setup creates a commit containing `developer.md`, `reviewer.md`, `coordinator.md`, and `architect.md`. For example, put the project's review criteria in `reviewer.md` and the Architect's project priorities in `architect.md`. Keep repository build instructions that apply to everyone in the source checkout's usual `AGENTS.md`.
 
-Hermes reads each role's committed prompt. For example, ask the Reviewer to remember a project-specific regression check. The Reviewer uses the `hermes_workprompt` tool to read its current instructions and commit the edit. You can also edit a file and commit it yourself. A saved but uncommitted edit stays out of role instructions. Inspect the history with `git -C ../prebindgen_prompts log -p -- reviewer.md`. A Git remote is optional. Configure and push one yourself if you want to share that history. Template updates preserve the project workflow prompts repository.
+Hermes reads each role's committed prompt. For example, ask the Reviewer to remember a project-specific regression check. The Reviewer uses the `hermes_workprompt` tool to read its current instructions and commit the edit. You can also edit a file and commit it yourself. A saved but uncommitted edit stays out of role instructions. Inspect the history with `git -C ../.hermes-kanban-project-workflow log -p -- reviewer.md`. A Git remote is optional. Configure and push one yourself if you want to share that history. Template updates preserve the project workflow prompts repository.
 
 The base profiles, managed skills and card workflow belong to the template. The deployment makes its tracked source files and their directories read-only during normal use. The operator's updater temporarily opens the directories for a fast-forward. Git metadata remains available to the updater. File modes protect against ordinary writes. The operating-system owner can change them. To promote a project adaptation into the shared workflow, review it in a separate development checkout of the template and distribute it through the usual update.
 
+### Apply project policy
+
+`codex-sandbox.json` and `github-app.json` live at the root of the project workflow repository. Commit the changes you want to use. Run `./update.sh --project-policy` from the installation directory to review and confirm the exact revision. For scripting, the project shell also supports separate preview and apply commands.
+
+```sh
+python3 "$HERMES_KANBAN_HOME/kanban-workflow/project_policy.py" preview
+python3 "$HERMES_KANBAN_HOME/kanban-workflow/project_policy.py" apply --revision FULL_COMMIT_SHA
+```
+
+The preview reads the installed project workflow checkout’s committed HEAD. If you edited a separate source repository, first bring its commit into the installed checkout. For a branch that can fast-forward, run `git -C .hermes-kanban-project-workflow pull --ff-only` from the installation directory. If the branch also contains local role edits, reconcile those commits in Git before reviewing the combined revision.
+
+The operator’s apply command activates both settings together for this installation. A role prompt edit has its usual effect when committed. A commit containing a sandbox or App change needs a separate apply before it changes worker or publisher permissions.
+
+The default Codex worker sandbox allows workspace edits with outbound network disabled. The project file supports a read-only or writable workspace, network enablement, limited or full network mode, local socket binding, and hostname allow/deny rules. For example, a project that needs to download a package can use the following committed settings.
+
+```json
+{
+  "version": 1,
+  "filesystem": "workspace",
+  "network": {
+    "enabled": true,
+    "mode": "limited",
+    "allow_local_binding": false,
+    "domains": {"registry.npmjs.org": "allow"}
+  }
+}
+```
+
+The developer launcher applies the approved settings when it opens a Codex session for a worker run. An active run keeps its current permissions. For a blocked card, apply the edit before asking the Coordinator to unblock it. [Codex permission profiles](https://learn.chatgpt.com/docs/permissions)
+
 ### Publish Architect reports to a GitHub wiki
 
-Ordinary workspace deployments save reports locally in `$HERMES_HOME/project-state/<slug>/architect-reports/`. For a repository or manifest-based deployment, the operator can opt into wiki delivery by creating `$HERMES_HOME/kanban-workflow/architect-wiki.json` with `{"repository": "owner/repo"}`, mode 0600, and configuring the host GitHub App for contents writes to that repository. The wiki must already be initialized. Keep the App configuration and key outside the editable project prompts. Related repositories listed for evidence do not receive publication permissions.
+Set `wiki_repository` in the project workflow repository’s `github-app.json`, include that repository in `repositories`, and apply the revision. The App needs Contents write and the wiki must already be initialized. Keep the App private key on the host. See the [App setup guide](GITHUB_APP.md).
 
 The Architect returns the report as Markdown. The host runner saves it locally before publishing the page and its index. If publication fails, preserve the saved file and retry the same report through the operator’s `retry-report` command after resolving the reported failure.
 
