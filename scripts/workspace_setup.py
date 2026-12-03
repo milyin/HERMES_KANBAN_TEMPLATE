@@ -84,6 +84,13 @@ def git_common_directory(path):
     return None if result.returncode else Path(result.stdout.rstrip("\n"))
 
 
+def verify_independent_workspace(path):
+    own = run_git(path, "rev-parse", "--absolute-git-dir")
+    shared = git_common_directory(path)
+    if own.returncode or shared is None or Path(own.stdout.rstrip("\n")).resolve() != shared.resolve():
+        raise ValueError(f"The workspace destination {path} must be an independent Git checkout.")
+
+
 def workprompts_request(value, *, github_shorthand=False):
     value = os.fspath(value)
     if value.startswith("file://"):
@@ -241,6 +248,7 @@ def clone_workspace(parent, url, select_ref):
     state = destination_state(destination, url)
     parent = destination.parent
     if state == "checkout":
+        verify_independent_workspace(destination)
         print(f"Fetching origin branches in the existing checkout at {destination}. Local work is preserved.")
         validate_download_checkout(destination, url)
         subprocess.run(
@@ -271,12 +279,14 @@ def import_workspace(parent, source):
     source = Path(source).resolve(strict=True)
     validate_git_workspace(source)
     if source == destination:
+        verify_independent_workspace(destination)
         return destination
     if source.is_relative_to(destination) or destination.is_relative_to(source):
         raise ValueError("Choose a local Git workspace separate from the installation checkout.")
     uri = source.as_uri()
     if destination.exists() and any(destination.iterdir()):
         validate_git_workspace(destination)
+        verify_independent_workspace(destination)
         recorded = run_git(destination, "config", "--local", "--get", "hermes.workspaceSource")
         if recorded.returncode or recorded.stdout.rstrip("\n") != uri:
             raise ValueError(f"The workspace destination {destination} already contains a different checkout.")

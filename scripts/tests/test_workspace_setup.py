@@ -280,6 +280,16 @@ class WorkspaceSetupTest(unittest.TestCase):
         self.assertEqual(str(source / ".git"),
                          git(linked, "rev-parse", "--path-format=absolute", "--git-common-dir"))
 
+    def test_fixed_destination_cannot_reuse_an_attached_worktree(self):
+        source = self.push_origin()
+        destination = self.parent / project.WORKSPACE_NAME
+        git(source, "worktree", "add", "--detach", str(destination), "HEAD")
+        original = (destination / ".git").read_bytes()
+        _, install_call, _, error = self.run_wizard(("yes",), status=1)
+        self.assertIn("independent Git checkout", error)
+        install_call.assert_not_called()
+        self.assertEqual(original, (destination / ".git").read_bytes())
+
     def test_declined_fixed_workspace_is_not_refetched_or_replaced(self):
         self.push_origin()
         workspace = self.parent / project.WORKSPACE_NAME
