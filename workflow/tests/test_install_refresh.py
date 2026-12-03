@@ -7,16 +7,19 @@ import os
 from pathlib import Path
 import shlex
 import stat
+import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
 import install
 import kanban
 from project import environment
+from runtime_packages import PROJECT_FILES, ROLES, WORKFLOW_FILES
 
 
 class InstallRefreshTest(unittest.TestCase):
@@ -60,6 +63,15 @@ class InstallRefreshTest(unittest.TestCase):
             (plugin / "plugin.yaml").write_text("stale managed plugin")
         for role in roles:
             (home / "profiles" / role / "SOUL.md").write_text("stale managed prompt")
+            distribution = home / "kanban-workflow" / "profiles" / role
+            distribution.mkdir(parents=True)
+            (distribution / "distribution.yaml").write_text(
+                f"name: {role}\nversion: 1.0.0\ndescription: {ROLES[role]}\ndistribution_owned:\n  - SOUL.md\n"
+            )
+            (distribution / "SOUL.md").write_text("stale managed prompt")
+            skill = home / "profiles" / role / "skills" / f"hermes-kanban-{role}"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text("stale managed skill")
         (home / "kanban-workflow" / "kanban.py").write_text("stale managed launcher")
         python = home / "workflow-venv" / "bin" / "python"
         python.parent.mkdir(parents=True)
@@ -81,13 +93,17 @@ class InstallRefreshTest(unittest.TestCase):
             self.assertTrue(check)
             self.assertEqual(str(python), argv[0])
             self.assertEqual(["install", "--refresh"], argv[2:4])
+            preflight.assert_called_once_with(install.TEMPLATE, home)
             with patch.dict("os.environ", env, clear=True), patch.object(sys, "argv", argv[1:]), \
                     patch.object(kanban.os, "umask"):
                 self.assertEqual(0, kanban.main())
 
         project = {"board": "example", "repositories": [{"path": "missing-component"}]}
+        env = {**environment(workspace), "HERMES_TEMPLATE_UPDATE_COMMIT": "a" * 40}
+        preflight = Mock()
         with ExitStack() as context:
-            context.enter_context(patch.object(install, "check_prerequisites", return_value=environment(workspace)))
+            context.enter_context(patch.object(install, "check_prerequisites", return_value=env))
+            context.enter_context(patch.dict(sys.modules, {"template_update": SimpleNamespace(verify_runtime_capture=preflight)}))
             context.enter_context(patch.object(install, "check_hermes_features"))
             context.enter_context(patch.object(install, "configure_workprompts"))
             context.enter_context(patch.object(install, "ensure_default_jobs"))
@@ -106,19 +122,42 @@ class InstallRefreshTest(unittest.TestCase):
             installed = home / "profiles" / role / "skills" / f"hermes-kanban-{role}" / "SKILL.md"
             self.assertEqual((kanban.SOURCE / "skills" / role / "SKILL.md").read_bytes(), installed.read_bytes())
         self.assertEqual((kanban.SOURCE / "architect.md").read_bytes(), (home / "profiles" / "architect" / "SOUL.md").read_bytes())
-        self.assertEqual((kanban.SOURCE / "kanban.py").read_bytes(), (home / "kanban-workflow" / "kanban.py").read_bytes())
-        self.assertEqual((kanban.SOURCE / "wiki_reports.py").read_bytes(),
-                         (home / "kanban-workflow" / "wiki_reports.py").read_bytes())
-        for filename in ("project.py", "project_policy.py"):
-            self.assertEqual((install.TEMPLATE / "scripts" / filename).read_bytes(),
-                             (home / "kanban-workflow" / filename).read_bytes())
-        self.assertEqual((kanban.SOURCE / "worker_sandbox.py").read_bytes(),
-                         (home / "kanban-workflow" / "worker_sandbox.py").read_bytes())
+        runtime = home / "kanban-workflow"
+        for source, filenames in ((kanban.SOURCE, WORKFLOW_FILES), (install.TEMPLATE / "scripts", PROJECT_FILES)):
+            for filename in filenames:
+                deployed = runtime / "code" / filename
+                self.assertEqual((source / filename).read_bytes(), deployed.read_bytes())
+                self.assertEqual(Path("code") / filename, (runtime / filename).readlink())
         for role in ("architect", "coordinator"):
             runner = home / "scripts" / f"hermes-kanban-{role}.sh"
             self.assertEqual(0o700, stat.S_IMODE(runner.stat().st_mode))
             self.assertEqual(["exec", sys.executable, str(home / "kanban-workflow" / "roles.py"), "run", role],
                              shlex.split(runner.read_text().splitlines()[-1]))
+
+        env = {**os.environ, "HERMES_KANBAN_HOME": str(workspace / "wrong-home"), "PYTHONDONTWRITEBYTECODE": "1"}
+        session = runtime / "cards" / "fixture" / "t_a"
+        result = session / "runs" / "1" / "result.json"
+        result.parent.mkdir(parents=True)
+        result.write_text("{}\n")
+        invocation = subprocess.run([sys.executable, str(runtime / "kanban.py"), "session", "t_a", "1",
+                                     "--board", "fixture"], check=True, capture_output=True, text=True, env=env)
+        self.assertEqual({"status": "finished", "operator_command": None}, json.loads(invocation.stdout))
+        self.assertFalse((workspace / "wrong-home").exists())
+
+    def test_existing_unowned_skill_is_rejected_before_profile_staging(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp).resolve()
+            skill = home / "profiles" / "developer" / "skills" / "hermes-kanban-developer"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text("operator skill\n")
+            with patch.object(kanban, "hermes_home", return_value=home), \
+                    patch.object(kanban.shutil, "which", return_value="/test/bin/tool"), \
+                    patch.object(kanban, "command") as command:
+                with self.assertRaises((ValueError, kanban.WorkflowError)):
+                    kanban.cmd_install(SimpleNamespace(refresh=True))
+            command.assert_not_called()
+            self.assertFalse((home / "kanban-workflow" / "profiles").exists())
+            self.assertEqual("operator skill\n", (skill / "SKILL.md").read_text())
 
 
 class ManagedSkillLockTest(unittest.TestCase):

@@ -108,6 +108,18 @@ def merge(template, target):
         raise ValueError(f"Git could not merge the template while preserving local files. {detail}")
 
 
+def verify_runtime_capture(template, home):
+    # The installer may be running under an updater from before package capture.
+    baseline = revision(template, SOURCE_REF)
+    pending = revision(template, PENDING_REF)
+    if baseline and pending:
+        from runtime_sources import capture_runtime
+
+        if capture_runtime(template, home, baseline, also_installed=pending) != baseline:
+            raise ValueError("Managed runtime files still have uncaptured changes. Rerun ./update.sh with the "
+                             "updated template before refreshing Hermes.")
+
+
 def run_update(template, workspace, home, *, legacy_entry):
     from runtime_sources import capture_runtime
 

@@ -3,7 +3,6 @@
 import json
 from pathlib import Path
 import shlex
-import shutil
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -17,6 +16,7 @@ sys.path.insert(0, str(WORKFLOW))
 
 import role_plugin
 import kanban
+from runtime_packages import deploy, prepare
 import workprompts
 
 
@@ -42,9 +42,7 @@ class WorkpromptRuntimeTest(unittest.TestCase):
         self.initial = {role: f"Committed guidance for {role}.\n" for role in workprompts.PROFILES}
         workprompts.initialize(self.repo, templates=self.initial)
         workprompts.register(self.runtime, self.repo)
-        for path in WORKFLOW.glob("*.py"):
-            shutil.copyfile(path, self.runtime / "kanban-workflow" / path.name)
-        shutil.copyfile(SCRIPTS / "workprompts.py", self.runtime / "kanban-workflow" / "workprompts.py")
+        deploy(prepare(WORKFLOW.parent, self.runtime))
         python = self.runtime / "workflow-venv" / "bin" / "python"
         python.parent.mkdir(parents=True)
         python.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + ' "$@"\n')
@@ -109,7 +107,7 @@ class WorkpromptRuntimeTest(unittest.TestCase):
         safeguards = {}
         for role in workprompts.PROFILES:
             profile = self.runtime / "profiles" / role
-            profile.mkdir(parents=True)
+            profile.mkdir(parents=True, exist_ok=True)
             settings = profile / "config.yaml"
             settings.write_text("model:\n  default: operator-selected\nplatform_toolsets:\n  cli: [terminal, file]\n")
             safeguards[settings] = settings.read_bytes()
