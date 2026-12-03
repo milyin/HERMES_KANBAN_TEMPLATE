@@ -12,7 +12,6 @@ import subprocess
 import sys
 import tempfile
 import sqlite3
-from urllib.parse import urlsplit
 
 from cron_setup import ensure_default_jobs
 from hermes_dashboard import parse_port, read_dashboard_settings, ssh_defaults
@@ -21,23 +20,22 @@ from hermes_dashboard import parse_port, read_dashboard_settings, ssh_defaults
 from project import (
     HOME_NAME, PLAIN_REPOSITORY_FILE, WORKSPACE_NAME, PROJECT_REF_FILE, PROJECT_SOURCE_FILE, approved_file, approved_manifest,
     approved_ref,
-    bind_workspace, bound_workspace, default_workspace, deployment_home, environment, github_repo, hermes,
+    bind_workspace, default_workspace, deployment_home, environment, github_repo, hermes,
     installation_lock, migrate_workspace, plain_workspace, prepare_repositories, register, register_workspace,
     require_dedicated_install_parent, run_git, validate_git_workspace, validate_workspace, verify_registration,
-    verify_workspace_registration,
+    verify_workspace_registration, write_runtime_text,
 )
 from template_guard import protect_if_deployed
-from workprompts import initialize as initialize_workprompts, prompt_commit, read_prompt, register as register_workprompts
+from workprompts import prompt_commit, read_prompt, register as register_workprompts
 from workprompts import recorded_repository, registered_repository
 from workspace_setup import (
-    DEPLOYMENT_NAMES, ORIGIN_REFS, TEMPLATE_NAME, WORKPROMPTS_NAME, clone_workspace, clone_workprompts, create_workspace,
-    destination_key, github_clone_url, github_repository_name, import_workspace, validate_workprompts_checkout,
-    workprompts_destination,
-    workprompts_request, workprompts_source,
+    DEPLOYMENT_NAMES, ORIGIN_REFS, WORKPROMPTS_NAME, branch_name, clone_workspace, clone_workprompts, create_workspace,
+    destination_key, github_clone_url, github_repository_name, publish_workprompts, workprompts_destination,
 )
 
 
 TEMPLATE = Path(__file__).resolve().parents[1]
+FRESH_INSTALL_PENDING = Path("kanban-workflow/fresh-install-pending")
 ROLES = {
     "developer": "gpt-6.1-terra",
     "reviewer": "gpt-6.2-sol",
@@ -136,54 +134,6 @@ def codex_model_id(value):
     if len(value.split()) != 1 or value.startswith("-"):
         raise ValueError("Enter a single Codex model ID.")
     return value
-
-
-def worktree_repository(value):
-    if not value:
-        return None
-    if re.fullmatch(r"[\w.-]+/[\w.-]+", value, re.ASCII):
-        value = f"https://github.com/{value}"
-    parseable = "ssh://" + value.replace(":", "/", 1) if value.startswith("git@") and ":" in value else value
-    remote = urlsplit(parseable)
-    host = remote.hostname or ""
-    parts = remote.path.strip("/").split("/")
-    parts[-1] = parts[-1].removesuffix(".git")
-    allowed_user = (None, "git") if remote.scheme == "ssh" else (None,)
-    if (
-        remote.scheme not in ("https", "ssh") or remote.username not in allowed_user
-        or remote.password is not None or remote.query or remote.fragment
-        or any(char.isspace() for char in value)
-        or any(part in (".", "..") or not re.fullmatch(r"[\w.-]+", part, re.ASCII) for part in (host, *parts))
-    ):
-        raise ValueError("Enter a GitHub owner/repo or an HTTPS or SSH Git clone URL.")
-    location = f"{host}-{remote.port}" if remote.port is not None else host
-    return value, Path(location, *parts)
-
-
-def clone_worktree_repository(home, repository):
-    url, relative_path = repository
-    checkout = home / "repos" / relative_path
-    if checkout.exists():
-        origin = subprocess.run(
-            ["git", "-C", str(checkout), "config", "--local", "--get", "remote.origin.url"],
-            capture_output=True, text=True,
-        )
-        if not (checkout / ".git").is_dir() or origin.returncode or origin.stdout.rstrip("\n") != url:
-            raise ValueError(f"{checkout} already exists and does not match the requested clone URL.")
-        return checkout
-
-    checkout.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=checkout.parent, prefix=".clone-") as staging:
-        staged_checkout = Path(staging) / "repository"
-        subprocess.run(["git", "clone", "--", url, str(staged_checkout)], check=True)
-        head = subprocess.run(
-            ["git", "-C", str(staged_checkout), "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-            capture_output=True,
-        )
-        if head.returncode:
-            raise ValueError("The repository needs a default branch with at least one commit.")
-        staged_checkout.rename(checkout)
-    return checkout
 
 
 def select_dashboard(settings):
@@ -397,46 +347,29 @@ def default_sandbox_policy():
     return module.DEFAULT_POLICY
 
 
-def configure_workprompts(workspace, home, requested, *, interactive, seed_sandbox=False):
+def configure_workprompts(workspace, home, new_checkout=None):
     current = registered_repository(home)
-    destination = workprompts_path(workspace, home)
-    source = workprompts_source(destination, requested)
     if current is not None:
-        if source is not None:
-            validate_workprompts_checkout(destination, source)
-        return destination
-
-    def select(value):
-        return workprompts_source(destination, workprompts_request(value, github_shorthand=True))
-
-    if requested is None and interactive:
-        print(f"Project workflow prompts live at {destination}, with one Markdown file per role.")
-        print("Press Enter to initialize or reuse that checkout. To clone prompts, enter a local Git repository path, "
-              "file URL, or GitHub repository.")
-        source = ask("Project workflow prompts source (optional)", destination, select)
-    if source is not None:
-        clone_workprompts(
-            destination, source,
-            lambda checkout, path: select_download_ref(
-                checkout, path, interactive=interactive, prompt="Git branch for the project workflow prompts",
-            ),
-        )
-    sandbox = default_sandbox_policy() if seed_sandbox else None
-    path = register_workprompts(home, initialize_workprompts(destination, sandbox_policy=sandbox))
+        if new_checkout is not None and current != new_checkout:
+            raise ValueError(f"This Hermes deployment already uses project workflow checkout {current}")
+        return workprompts_destination(workspace, TEMPLATE, current)
+    if new_checkout is None:
+        raise ValueError(f"No project workflow checkout is bound to the existing Hermes deployment at {home}")
+    destination = workprompts_path(workspace, home)
+    if destination != new_checkout:
+        raise ValueError(f"The project workflow checkout must be at {destination}")
+    validate_git_workspace(destination)
+    path = register_workprompts(home, destination)
     print(f"Project workflow prompts are stored at {path}.")
     return path
 
 
-def check_deployment(workspace, manifest, requested_workprompts):
+def check_deployment(workspace, manifest):
     check_managed_runtime(workspace, manifest=manifest)
     prompts = registered_repository(deployment_home(workspace))
     if prompts is None:
-        command = shlex.join([str(TEMPLATE / "install.sh"), "update", str(workspace)])
-        raise ValueError(f"No project workflow prompts checkout is configured. Run {command}.")
+        raise ValueError(f"No project workflow checkout is bound to the existing Hermes deployment at {workspace}")
     workprompts_destination(workspace, TEMPLATE, prompts)
-    source = workprompts_source(prompts, requested_workprompts)
-    if source is not None:
-        validate_workprompts_checkout(prompts, source)
     revision = prompt_commit(prompts)
     for role in ROLES:
         read_prompt(prompts, role, revision=revision)
@@ -457,9 +390,6 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, 
     home = deployment_home(workspace, external=external)
     if mode == "init":
         require_dedicated_install_parent(home)
-    if not legacy:
-        destination = workprompts_path(workspace, home)
-        workprompts_source(destination, workprompts)
     if not legacy and mode != "update":
         if manifest:
             validate_workspace(workspace, manifest, home=home)
@@ -468,7 +398,7 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, 
     if mode == "check":
         if legacy:
             raise ValueError(f"No installed project workspace at {workspace}")
-        project_id = check_deployment(workspace, manifest, workprompts)
+        project_id = check_deployment(workspace, manifest)
         board = manifest["board"] if manifest else plain_workspace(workspace)["board"]
         print(f"Architect project {project_id} is bound to board {board} at {workspace}")
         return
@@ -485,8 +415,7 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, 
                   or not {"developer", "reviewer"}.issubset(existing_profiles(home))):
                 raise ValueError(f"No installed standalone workflow at {home}")
             if not legacy:
-                interactive = workprompts is not None and not non_interactive and sys.stdin.isatty()
-                configure_workprompts(workspace, home, workprompts, interactive=interactive)
+                configure_workprompts(workspace, home)
             refresh_workflow(workspace, env)
             if not legacy:
                 offer_project_policy(home, env)
@@ -505,13 +434,16 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, 
     with installation_lock(workspace, external=external) as home:
         if not legacy:
             bind_workspace(workspace, home)
+        pending = home / FRESH_INSTALL_PENDING
+        if workprompts is not None:
+            write_runtime_text(pending, "pending\n")
         if manifest:
             # Serialize ref selection with init, and refuse a raced change to the trusted ref.
             approved_ref(workspace, project_ref)
         if external:
             env = check_prerequisites(workspace)
         if not legacy:
-            configure_workprompts(workspace, home, workprompts, interactive=not non_interactive, seed_sandbox=True)
+            configure_workprompts(workspace, home, workprompts)
         settings_file = home / "dashboard.env"
         settings = read_dashboard_settings(settings_file)
         settings_exist = settings_file.is_file()
@@ -523,9 +455,6 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, 
         env = environment(workspace)
         check_hermes_features(env, not legacy)
         models, codex_model = model_settings(home, env, non_interactive)
-        repository = None
-        if legacy and not non_interactive:
-            repository = ask("Default repository (GitHub owner/repo or Git clone URL)", "", worktree_repository)
         if manifest:
             prepare_repositories(workspace, manifest, clone=True)
         refresh_workflow(workspace, env, models, codex_model)
@@ -548,16 +477,6 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, 
                 hermes(workspace, "config", "set", "kanban.dispatch_in_gateway", "false")
             project_id = register_workspace(workspace)
             print(f"Architect project {project_id} is bound to board {plain_workspace(workspace)['board']}")
-        elif repository is not None:
-            checkout = clone_worktree_repository(home, repository)
-            subprocess.run(
-                ["hermes", "-p", "default", "kanban", "boards", "set-default-workdir", "default", str(checkout)],
-                cwd=workspace, env=env, check=True,
-            )
-            subprocess.run(
-                ["hermes", "-p", "default", "kanban", "boards", "rename", "default", "--", checkout.name],
-                cwd=workspace, env=env, check=True,
-            )
         if not settings_exist or legacy:
             save_settings(settings_file, settings)
         launcher = install_root_launcher(workspace, home)
@@ -565,181 +484,62 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, 
         protect_if_deployed(TEMPLATE, workspace, home)
         if not legacy:
             configure_cron_jobs(workspace)
+        if workprompts is not None:
+            pending.unlink()
     show_next_steps(workspace, settings_file, not legacy, launcher)
 
 
-def select_download_ref(checkout, destination, *, interactive=True, prompt="Git branch to check out"):
-    fetched = run_git(checkout, "for-each-ref", "--format=%(refname)%09%(symref)", ORIGIN_REFS)
-    if fetched.returncode:
-        raise ValueError(f"Could not list origin branches for {destination}")
-    refs = []
-    for line in fetched.stdout.splitlines():
-        ref, symbolic = line.split("\t", 1)
-        if not symbolic and ref != ORIGIN_REFS + "HEAD":
-            refs.append(ref)
-    if not refs:
-        print(f"The repository at {destination} has no branches yet.")
-        return None
-
-    origin_head = run_git(checkout, "symbolic-ref", "--quiet", ORIGIN_REFS + "HEAD").stdout.strip()
-    upstream = run_git(checkout, "rev-parse", "--symbolic-full-name", "@{upstream}").stdout.strip()
-    head = run_git(checkout, "symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip()
-    default = next((ref for ref in (origin_head, upstream, ORIGIN_REFS + head) if ref in refs), min(refs))
-    if not interactive:
-        return default
-    if len(refs) > 1:
-        print("Fetched Git branches:")
-        for ref in refs:
-            print(f"  {ref.removeprefix(ORIGIN_REFS)}")
-
-    def branch_ref(value):
-        ref = value if value.startswith(ORIGIN_REFS) else ORIGIN_REFS + value
-        if ref not in refs:
-            raise ValueError("Enter a fetched origin branch name.")
-        return ref
-
-    return ask(prompt, default.removeprefix(ORIGIN_REFS), branch_ref)
-
-
-def create_project(parent):
-    repo = ask("New GitHub repository for the project workspace (owner/repo)", "", github_repository_name)
-
-    def visibility_choice(value):
-        value = value.lower()
-        if value not in ("private", "public"):
-            raise ValueError("Enter private or public.")
-        return value
-
-    visibility = ask("GitHub repository visibility (private/public)", "private", visibility_choice)
-    print("The initial empty commit gives Git a starting point for card worktrees.")
-    confirmation = ask(f"Create {visibility} GitHub repository {repo} and push the initial main commit (yes/no)", "no")
-    if confirmation.lower() != "yes":
-        raise EOFError
-    return create_workspace(parent, repo, visibility)
-
-
-def conventional_prompts_checkout(path):
-    if not re.fullmatch(r".+_prompts(?:-[0-9]+)?", destination_key(path.name)):
-        return False
-    tracked = run_git(path, "--literal-pathspecs", "ls-files", "--error-unmatch", "--",
-                      *(f"{role}.md" for role in ROLES))
-    return tracked.returncode == 0
-
-
-def select_project(requested_workprompts=None):
+def select_project(args, *, interactive):
     parent = TEMPLATE.parent
-    destination = parent / WORKSPACE_NAME
     install_parent = os.environ.get("HERMES_INSTALL_PARENT")
     if install_parent and Path(install_parent).resolve(strict=True) != parent:
         raise ValueError(f"HERMES_INSTALL_PARENT must match the template's parent directory {parent}")
-    if not install_parent:
+    require_dedicated_install_parent(parent / HOME_NAME)
+    if interactive and not install_parent:
         print(
             "Hermes Kanban Workflow setup\n"
-            f"For a new project alongside this template, {parent} is the local Hermes instance root.\n"
-            "Its .hermes-local/ directory stores the runtime and state.\n"
-            f"  {TEMPLATE.name}/ holds the workflow, profiles, and skills shared across projects.\n"
-            f"  {WORKSPACE_NAME}/ supplies code and any AGENTS.md instructions for card worktrees.\n"
-            "The project workflow prompts checkout holds Git-tracked instructions for each role.\n",
+            f"{parent} will contain the Hermes runtime and the two project checkouts.\n"
+            f"  {WORKSPACE_NAME}/ supplies code and AGENTS.md to Kanban worktrees.\n"
+            f"  {WORKPROMPTS_NAME}/ supplies role prompts and project policy.\n"
+            "Setup commits and pushes missing role prompts and sandbox settings to the selected workflow branch.",
             flush=True,
         )
-    runtime = parent / HOME_NAME
-    installed_runtime = runtime.is_dir() and not runtime.is_symlink()
-    binding = bound_workspace(runtime) if installed_runtime else None
-    reserved_prompts = set()
-    if installed_runtime:
-        current = recorded_repository(runtime)
-        if current is not None:
-            reserved_prompts.add(current)
-    if isinstance(requested_workprompts, Path):
-        reserved_prompts.add(requested_workprompts.resolve())
-    template_project = binding == TEMPLATE or (TEMPLATE / HOME_NAME / PROJECT_REF_FILE).is_file()
-    candidates = [TEMPLATE] if template_project else []
-    for path in sorted(parent.iterdir()):
-        if (path == TEMPLATE or destination_key(path.name) in DEPLOYMENT_NAMES or path.is_symlink()
-                or not (path / ".git").exists()):
-            continue
-        try:
-            validate_git_workspace(path)
-        except ValueError:
-            continue
-        local = path / HOME_NAME
-        if not local.is_symlink() and ((local / PROJECT_REF_FILE).is_file() or (local / PLAIN_REPOSITORY_FILE).is_file()):
-            current = recorded_repository(local)
-            if current is not None:
-                reserved_prompts.add(current)
-        candidates.append(path)
-    reserved_discovery = reserved_prompts | {parent / "workprompts", parent / WORKPROMPTS_NAME}
-    reserved_discovery.update(path for path in candidates if conventional_prompts_checkout(path))
-    reserved_names = {destination_key(path.name) for path in reserved_discovery if path.parent == parent}
-    candidates = [path for path in candidates if path == binding or destination_key(path.name) not in reserved_names]
 
-    def yes_or_no(value):
-        value = value.lower()
-        if value in ("y", "yes"):
-            return True
-        if value in ("n", "no"):
-            return False
-        raise ValueError("Enter yes or no.")
+    def setting(key, label, validate, default=""):
+        value = getattr(args, key)
+        if value is None:
+            return ask(label, default, validate) if interactive else validate(default)
+        return validate(value)
 
-    for path in sorted(candidates, key=lambda path: (path != binding, path != destination)):
-        if ask(f"Use the detected project workspace at {path} (yes/no)", "yes", yes_or_no):
-            return path
+    def workspace_repository(value):
+        return "create" if value.casefold() == "create" else github_clone_url(value)
 
-    standalone = not template_project and not install_parent
+    workspace_repo = setting("workspace_repo", "Project workspace GitHub repository (source code, owner/repo or create)",
+                             workspace_repository if interactive and args.workspace_repo is None else github_clone_url)
+    workspace_branch = setting("workspace_branch", "Project workspace branch", branch_name, "main")
+    workflow_repo = setting("workflow_repo", "Project workflow prompts GitHub repository (role prompts and policy, owner/repo)",
+                            github_clone_url)
+    workflow_branch = setting("workflow_branch", "Project workflow prompts branch", branch_name, "main")
+    destination = parent / WORKSPACE_NAME
+    prompts = workprompts_destination(destination, TEMPLATE, parent / WORKPROMPTS_NAME)
+    if workspace_repo == "create":
+        workspace_url = ask("New project workspace GitHub repository (owner/repo)", "", github_repository_name)
 
-    def declined_checkout(path):
-        for candidate in candidates:
-            if path.is_relative_to(candidate):
-                return candidate
-            try:
-                if any(ancestor.samefile(candidate) for ancestor in (path, *path.parents)):
-                    return candidate
-            except FileNotFoundError:
-                continue
-        return None
-
-    def workspace_choice(value):
-        if value.lower() in ("clone", "create"):
+        def visibility_choice(value):
+            if value.lower() not in ("private", "public"):
+                raise ValueError("Enter private or public.")
             return value.lower()
-        if standalone and value.lower() == "standalone":
-            return TEMPLATE
-        if not value:
-            raise ValueError("Enter a workspace checkout path or GitHub repository, clone, or create.")
-        try:
-            path = Path(value).expanduser().resolve(strict=True)
-        except OSError as error:
-            try:
-                return github_clone_url(value)
-            except ValueError:
-                raise ValueError(f"Workspace path does not exist: {value}") from error
-        if destination_key(path.name) in DEPLOYMENT_NAMES:
-            raise ValueError(f"{path} is reserved for the Hermes installation. Choose a separate project workspace.")
-        if path != binding and any(path.parent == prompts.parent and destination_key(path.name) == destination_key(prompts.name)
-                                   for prompts in reserved_prompts):
-            raise ValueError(f"{path} holds the project workflow prompts. Choose a separate project workspace.")
-        declined = declined_checkout(path)
-        if declined is not None:
-            raise ValueError(f"You declined {declined}. Choose a different checkout or a GitHub repository.")
-        validate_git_workspace(path)
-        if path == TEMPLATE and not template_project:
-            raise ValueError("Choose a separate project workspace checkout.")
-        return path
 
-    default = "standalone" if standalone and not candidates else "clone"
-    choices = "path, GitHub owner/repo or URL, clone, create"
-    if standalone:
-        choices += ", or standalone"
-    workspace = ask(f"Project workspace ({choices})", default, workspace_choice)
-    if workspace == "create":
-        return create_project(parent)
-    if isinstance(workspace, str):
-        url = workspace
-        if workspace == "clone":
-            url = ask("GitHub repository for the project workspace (owner/repo or clone URL)", "", github_clone_url)
-        if destination in candidates:
-            raise ValueError(f"The workspace destination {destination} already contains a checkout.")
-        return clone_workspace(parent, url, select_download_ref)
-    return workspace
+        visibility = ask("GitHub repository visibility (private/public)", "private", visibility_choice)
+        confirmation = ask(f"Create {visibility} GitHub repository {workspace_url} and push {workspace_branch} (yes/no)",
+                           "no")
+        if confirmation.casefold() != "yes":
+            raise EOFError
+        workspace = create_workspace(parent, workspace_url, visibility, branch=workspace_branch)
+    else:
+        workspace = clone_workspace(parent, workspace_repo, workspace_branch)
+    clone_workprompts(prompts, workflow_repo, workflow_branch)
+    return workspace, prompts, workflow_branch
 
 
 def ensure_project_ref(workspace, ref):
@@ -763,38 +563,52 @@ def main(argv=None):
     parser.add_argument("workspace", type=Path, nargs="?", help="project Git checkout")
     parser.add_argument("--project-ref", help="trusted refs/remotes/origin/<branch> for manifest-based init or migration")
     parser.add_argument("--clone-components", action="store_true", help="clone missing component repositories during migration")
-    parser.add_argument("--workprompts", help="project prompts source repository (local path, file URL, or GitHub clone URL)")
+    parser.add_argument("--workspace-repo", help="GitHub repository containing the project source code")
+    parser.add_argument("--workspace-branch", help="branch of the project workspace repository (default: main)")
+    parser.add_argument("--workflow-repo", help="GitHub repository containing role prompts and project policy")
+    parser.add_argument("--workflow-branch", help="branch of the project workflow repository (default: main)")
     parser.add_argument("--non-interactive", action="store_true", help="use defaults for new settings")
     argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
-    if args.mode == "migrate" and (args.project_ref is None or args.workprompts is not None):
-        parser.error("migrate requires --project-ref and keeps the existing workflow prompts checkout")
+    repository_flags = ("workspace_repo", "workspace_branch", "workflow_repo", "workflow_branch")
+    requested_repositories = any(getattr(args, flag) is not None for flag in repository_flags)
+    if args.mode == "migrate" and args.project_ref is None:
+        parser.error("migrate requires --project-ref")
     if args.clone_components and args.mode != "migrate":
         parser.error("--clone-components requires migrate")
+    if args.mode in ("update", "check", "migrate") and requested_repositories:
+        parser.error("Repository and branch flags are for fresh init. Existing deployments keep their bindings.")
     try:
-        requested_workprompts = workprompts_request(args.workprompts, github_shorthand=True) if args.workprompts is not None else None
-        if isinstance(requested_workprompts, Path):
-            requested_workprompts = requested_workprompts.absolute()
-        wizard = (args.mode is None and args.workspace is None and not args.non_interactive and sys.stdin.isatty())
-        if wizard:
-            workspace = select_project(requested_workprompts)
-        elif args.workspace is not None:
-            workspace = args.workspace.resolve(strict=True)
-        elif args.mode in ("update", "check", "migrate"):
-            workspace = default_workspace(TEMPLATE)
-        else:
-            workspace = TEMPLATE
-        if workspace != TEMPLATE and destination_key(workspace.name) in DEPLOYMENT_NAMES:
-            raise ValueError(f"{workspace} is reserved for the Hermes installation. Choose a separate project workspace.")
+        interactive = not args.non_interactive and sys.stdin.isatty()
+        selected = args.workspace.resolve(strict=True) if args.workspace is not None else default_workspace(TEMPLATE)
+        if selected != TEMPLATE and destination_key(selected.name) in DEPLOYMENT_NAMES:
+            raise ValueError(f"{selected} is reserved for the Hermes installation. Choose a separate project workspace.")
+        workspace = selected
         home = deployment_home(workspace)
-        if args.mode in (None, "init") and workspace != TEMPLATE:
-            fixed_root = TEMPLATE.name == TEMPLATE_NAME or bool(os.environ.get("HERMES_INSTALL_PARENT"))
-            parent = TEMPLATE.parent if fixed_root or wizard else workspace.parent
-            registered = (bound_workspace(home) == workspace or (home / PLAIN_REPOSITORY_FILE).is_file()
-                          or (home / PROJECT_REF_FILE).is_file())
-            if not registered or fixed_root and home != parent / HOME_NAME:
-                workspace = import_workspace(parent, workspace)
-                home = deployment_home(workspace)
+        pending = home / FRESH_INSTALL_PENDING
+        if pending.is_symlink():
+            raise ValueError(f"The installation recovery marker must be a regular file inside {home}")
+        incomplete = pending.is_file()
+        if incomplete and args.mode in ("update", "check", "migrate"):
+            raise ValueError(f"Finish the interrupted setup with ./install.sh init at {home.parent} first")
+        legacy_installed = (home.parent == workspace and (home / "kanban-workflow/kanban.py").is_file()
+                            and {"developer", "reviewer"}.issubset(existing_profiles(home)))
+        registered = not incomplete and ((home / PLAIN_REPOSITORY_FILE).is_file()
+                                         or (home / PROJECT_REF_FILE).is_file() or legacy_installed)
+        prompts = None
+        workflow_branch = None
+        if args.mode in (None, "init") and not registered:
+            if args.workspace is not None:
+                raise ValueError("Fresh setup takes GitHub repositories and branches. Omit the workspace path.")
+            if not interactive:
+                missing = ["--" + flag.replace("_", "-") for flag in ("workspace_repo", "workflow_repo")
+                           if getattr(args, flag) is None]
+                if missing:
+                    raise ValueError("Unattended setup requires " + ", ".join(missing))
+            workspace, prompts, workflow_branch = select_project(args, interactive=interactive)
+            home = deployment_home(workspace)
+        elif requested_repositories:
+            raise ValueError("Existing deployments keep their repository bindings. Use ./install.sh update.")
         if args.mode == "migrate":
             check_managed_runtime(workspace, manifest=None)
             with installation_lock(workspace):
@@ -813,8 +627,6 @@ def main(argv=None):
         legacy = not manifest_mode and not plain and (
             workspace == TEMPLATE or args.mode == "update" and home.parent == workspace
         )
-        if legacy and requested_workprompts is not None:
-            parser.error("--workprompts requires a project Git checkout")
         manifest = None
         project_ref = None
         if manifest_mode:
@@ -824,10 +636,10 @@ def main(argv=None):
             manifest, revision = approved_manifest(workspace, ref=project_ref)
             for doc in manifest.get("authoritative_docs", []):
                 approved_file(workspace, revision, doc)
-        if wizard and not legacy and not manifest_mode:
+        if prompts is not None:
+            publish_workprompts(prompts, workflow_branch, sandbox_policy=default_sandbox_policy())
             print(f"Project workspace for card worktrees is {workspace}.")
-        install(workspace, manifest, args.mode or "init", args.non_interactive, legacy, project_ref,
-                workprompts=requested_workprompts)
+        install(workspace, manifest, args.mode or "init", not interactive, legacy, project_ref, workprompts=prompts)
     except (EOFError, KeyboardInterrupt):
         print("\nInstallation cancelled.", file=sys.stderr)
         return 1

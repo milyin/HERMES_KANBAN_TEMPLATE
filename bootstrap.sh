@@ -112,14 +112,18 @@ main() {
                 [[ $# -ge 2 && -n $2 ]] || fail "$1 requires a value"
                 [[ $2 == refs/remotes/origin/* && $2 != refs/remotes/origin/HEAD ]] && git check-ref-format "$2" ||
                     fail "Use --project-ref refs/remotes/origin/BRANCH for the trusted project definition."
-                installer_args=(--project-ref "$2")
+                installer_args+=(--project-ref "$2")
+                shift 2 ;;
+            --workspace-repo|--workspace-branch|--workflow-repo|--workflow-branch)
+                [[ $# -ge 2 && -n $2 ]] || fail "$1 requires a value"
+                installer_args+=("$1" "$2")
                 shift 2 ;;
             --parent|--ref)
                 [[ $# -ge 2 && -n $2 ]] || fail "$1 requires a value"
                 if [[ $1 == --parent ]]; then parent=$2; else ref=$2; fi
                 shift 2 ;;
             -h|--help)
-                printf 'Usage: bootstrap.sh [--parent DIRECTORY] [--ref BRANCH] [--project-ref refs/remotes/origin/BRANCH]\n'
+                printf 'Usage: bootstrap.sh [--parent DIRECTORY] [--ref BRANCH] [--workspace-repo OWNER/REPO] [--workspace-branch BRANCH] [--workflow-repo OWNER/REPO] [--workflow-branch BRANCH] [--project-ref refs/remotes/origin/BRANCH]\n'
                 return ;;
             *) fail "Unknown option: $1" ;;
         esac
@@ -139,8 +143,11 @@ main() {
         'The directory you choose will be the root of this local Hermes instance.' \
         '  The .hermes-local/ directory stores the runtime and state.' \
         '  .hermes-kanban-workflow/ holds the workflow managed by the installer.' \
-        '  .hermes-kanban-project-workflow/ holds this project’s editable role prompts.' \
-        '  .hermes-kanban-project-workspace/ holds the project workspace that supplies card worktrees.' >&2
+        '  The workspace GitHub repository supplies the code and project documents used by Kanban cards.' \
+        '    .hermes-kanban-project-workspace/ supplies the Git worktrees for those cards.' \
+        '  The workflow GitHub repository supplies role prompts and settings in .hermes-kanban-project-workflow/' \
+        '    Setup adds, commits, and pushes missing workflow files to the chosen branch.' \
+        '  You choose a branch for each repository. Press Enter to use main.' >&2
     while [[ -z $parent ]]; do
         printf 'Choose a dedicated installation directory, for example ~/HERMES_DEV/HERMES_KANBAN_PREBINDGEN.\n' >&2
         printf 'Enter an absolute path or a path relative to %s.\n' "$(pwd -P)" >&2

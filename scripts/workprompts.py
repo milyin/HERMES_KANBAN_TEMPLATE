@@ -193,12 +193,21 @@ def _commit_prompts(path, head, changes, message):
     return revision
 
 
-def initialize(path, *, templates=None, sandbox_policy=None):
-    path = Path(path).expanduser().resolve()
+def default_files(*, templates=None, sandbox_policy=None):
     supplied = {} if templates is None else templates
     defaults = {filename(profile): _content_bytes(text) for profile, text in {**DEFAULT_PROMPTS, **supplied}.items()}
     if sandbox_policy is not None:
         defaults["codex-sandbox.json"] = _content_bytes(json.dumps(sandbox_policy, indent=2) + "\n")
+    return defaults
+
+
+def missing_defaults(path, revision, *, sandbox_policy):
+    return [name for name in default_files(sandbox_policy=sandbox_policy) if _entry(Path(path), revision, name) is None]
+
+
+def initialize(path, *, templates=None, sandbox_policy=None):
+    path = Path(path).expanduser().resolve()
+    defaults = default_files(templates=templates, sandbox_policy=sandbox_policy)
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not (path / ".git").exists() and not any(path.iterdir()):
         _git(path, "init", "--template=", "--initial-branch=main")

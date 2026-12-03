@@ -112,8 +112,8 @@ class BootstrapTest(unittest.TestCase):
         self.assertIn("The directory you choose will be the root of this local Hermes instance.", output)
         self.assertIn(".hermes-local/ directory stores the runtime and state", output)
         self.assertIn(".hermes-kanban-workflow/ holds the workflow managed by the installer.", output)
-        self.assertIn(".hermes-kanban-project-workflow/ holds this project’s editable role prompts.", output)
-        self.assertIn(".hermes-kanban-project-workspace/ holds the project workspace that supplies card worktrees.", output)
+        self.assertIn("The workflow GitHub repository supplies role prompts and settings in .hermes-kanban-project-workflow/", output)
+        self.assertIn(".hermes-kanban-project-workspace/ supplies the Git worktrees for those cards.", output)
         self.assertIn(f"absolute path or a path relative to {self.area}", output)
         self.assertIn(f"Using {parent} as the local Hermes instance root.", output)
         self.assertNotIn(f"Using {self.area} as the local Hermes instance root.", output)
@@ -274,9 +274,11 @@ class BootstrapTest(unittest.TestCase):
     def test_explicit_governing_project_ref_is_forwarded_to_the_wizard(self):
         parent = self.area / "with governing project"
         ref = "refs/remotes/origin/project-definition"
-        code, output = self.run_bootstrap("--parent", parent, "--project-ref", ref)
+        options = ["--workspace-repo", "org/code", "--project-ref", ref, "--workflow-repo", "org/prompts",
+                   "--workspace-branch", "feature/code", "--workflow-branch", "release"]
+        code, output = self.run_bootstrap("--parent", parent, *options)
         self.assertEqual(code, 0, output)
-        self.assertEqual([str(parent), str(parent), "1", "--project-ref", ref], self.receipt.read_text().splitlines())
+        self.assertEqual([str(parent), str(parent), "1", *options], self.receipt.read_text().splitlines())
 
     def test_explicit_main_and_no_terminal_behavior(self):
         parent = self.area / "future"

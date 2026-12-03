@@ -9,7 +9,6 @@ import stat
 import subprocess
 import tempfile
 import unicodedata
-from urllib.parse import unquote, urlsplit
 
 from project import (
     HOME_NAME, WORKSPACE_NAME, deployment_home, github_repo, run_git, require_dedicated_install_parent,
@@ -91,53 +90,6 @@ def verify_independent_workspace(path):
         raise ValueError(f"The workspace destination {path} must be an independent Git checkout.")
 
 
-def workprompts_request(value, *, github_shorthand=False):
-    value = os.fspath(value)
-    if value.startswith("file://"):
-        url = urlsplit(value)
-        if url.netloc not in ("", "localhost") or not url.path.startswith("/") or url.query or url.fragment:
-            raise ValueError("Use a file:///absolute/path URL for a local project workflow repository.")
-        return Path(unquote(url.path))
-    if "://" in value or value.startswith("git@"):
-        return github_clone_url(value)
-    path = Path(value).expanduser()
-    if value.startswith(("./", "../")):
-        return path.absolute()
-    if (github_shorthand and not path.exists() and value.count("/") == 1
-            and not value.startswith(("/", "~/"))):
-        try:
-            return github_clone_url(value)
-        except ValueError:
-            pass
-    return path
-
-
-def workprompts_source(destination, source):
-    if not isinstance(source, Path):
-        return source
-    source = source.expanduser().resolve()
-    if source == destination:
-        return None
-    if source.is_relative_to(destination) or destination.is_relative_to(source):
-        raise ValueError("Choose a local project workflow source separate from the installed prompts checkout.")
-    if not source.is_dir():
-        raise ValueError(f"The local project workflow source is unavailable: {source}")
-    bare = run_git(source, "rev-parse", "--is-bare-repository")
-    if bare.returncode or bare.stdout.strip() != "true":
-        validate_git_workspace(source)
-    return source.as_uri()
-
-
-def validate_workprompts_checkout(checkout, source):
-    if not source.startswith("file://"):
-        validate_download_checkout(checkout, source)
-        return
-    validate_git_workspace(checkout)
-    origin = run_git(checkout, "config", "--local", "--get", "remote.origin.url")
-    if origin.returncode or origin.stdout.rstrip("\n") != source:
-        raise ValueError(f"{checkout} must have origin {source}")
-
-
 def validate_download_checkout(checkout, url):
     validate_git_workspace(checkout)
     origin = run_git(checkout, "config", "--local", "--get", "remote.origin.url")
@@ -145,74 +97,115 @@ def validate_download_checkout(checkout, url):
         raise ValueError(f"{checkout} must have origin {github_repo(url)}")
 
 
-def destination_state(destination, url):
+def destination_state(destination, source):
+    if destination.is_symlink() or destination.exists() and not destination.is_dir():
+        raise ValueError(f"The destination {destination} is occupied by a different checkout or files.")
     if not destination.exists():
         return "missing"
     if not any(destination.iterdir()):
         return "empty"
     try:
-        validate_download_checkout(destination, url)
+        validate_download_checkout(destination, source)
+        verify_independent_workspace(destination)
     except ValueError as error:
         raise ValueError(f"The destination {destination} is occupied by a different checkout or files.") from error
     return "checkout"
+
+
+def branch_name(value):
+    if (not isinstance(value, str) or not value or value == "HEAD" or value.startswith("-")
+            or subprocess.run(["git", "check-ref-format", f"refs/heads/{value}"], capture_output=True).returncode):
+        raise ValueError("Enter a valid Git branch name, such as main.")
+    return value
+
+
+def git_commit(checkout, ref="HEAD"):
+    result = run_git(checkout, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def current_branch(checkout):
+    result = run_git(checkout, "symbolic-ref", "--quiet", "HEAD")
+    return result.stdout.strip().removeprefix("refs/heads/") if result.returncode == 0 else None
+
+
+def clean_checkout(checkout):
+    result = run_git(checkout, "-c", "core.fsmonitor=false", "status", "--porcelain=v1",
+                     "--untracked-files=all", "--ignore-submodules=none")
+    if result.returncode:
+        raise ValueError(f"Could not inspect local Git changes in {checkout}.")
+    if result.stdout:
+        raise ValueError(f"{checkout} has local changes. Commit or stash them before switching branches or installing defaults.")
 
 
 def fast_forwardable(checkout, local, remote):
     return run_git(checkout, "merge-base", "--is-ancestor", local, remote).returncode == 0
 
 
-def align_existing_checkout(checkout, ref, revision):
-    branch = ref.removeprefix(ORIGIN_REFS)
-    head = run_git(checkout, "symbolic-ref", "--quiet", "HEAD")
-    current = head.stdout.strip().removeprefix("refs/heads/") if head.returncode == 0 else None
-    status = run_git(checkout, "-c", "core.fsmonitor=false", "status", "--porcelain=v1",
-                     "--untracked-files=all", "--ignore-submodules=none")
-    if status.returncode:
-        raise ValueError(f"Could not inspect local Git changes in {checkout}: {status.stderr.strip()}")
-    if status.stdout:
-        return "the checkout has local changes"
-    if not current:
-        return "the checkout has a detached HEAD"
-    if not fast_forwardable(checkout, "HEAD", ORIGIN_REFS + current):
-        return f"local branch {current} has commits outside its fetched origin branch"
-
-    local = f"refs/heads/{branch}"
-    exists = run_git(checkout, "show-ref", "--verify", "--quiet", local).returncode == 0
-    if exists and not fast_forwardable(checkout, local, revision):
-        return f"local branch {branch} has commits outside {ref}"
-    switch = ("switch", "--no-overwrite-ignore", "--no-recurse-submodules")
-    if current != branch:
-        arguments = ("--", branch) if exists else ("-c", branch, "--track", ref)
-        switched = run_git(checkout, "-c", "core.hooksPath=/dev/null", *switch, *arguments)
-        if switched.returncode and not exists:
-            # A single-branch fetch configuration may exclude the chosen ref
-            # from tracking even though it has been fetched explicitly.
-            switched = run_git(checkout, "-c", "core.hooksPath=/dev/null",
-                               *switch, "-c", branch, "--no-track", revision)
-        if switched.returncode:
-            return switched.stderr.strip() or f"Git could not switch safely to {branch}"
-    if exists and run_git(checkout, "rev-parse", "HEAD").stdout.strip() != revision:
-        merged = run_git(checkout, "-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false",
-                         "merge", "--ff-only", "--no-overwrite-ignore", revision)
-        if merged.returncode:
-            return merged.stderr.strip() or f"Git could not fast-forward {branch}"
-    return None
-
-
-def checkout_download_branch(checkout, destination, select_ref, *, fresh):
-    ref = select_ref(checkout, destination)
-    if ref is None:
-        return
-    result = run_git(checkout, "rev-parse", "--verify", f"{ref}^{{commit}}")
+def _git_checked(checkout, *args, error):
+    result = run_git(checkout, *args)
     if result.returncode:
-        raise ValueError(f"Could not resolve fetched branch {ref}")
-    if fresh:
-        branch = ref.removeprefix(ORIGIN_REFS)
-        subprocess.run(["git", "-C", str(checkout), "switch", "-C", branch, "--track", ref], check=True)
-    else:
-        preserved = align_existing_checkout(checkout, ref, result.stdout.strip())
-        if preserved:
-            print(f"Keeping the current checkout at {checkout} because {preserved}.")
+        raise ValueError(error)
+    return result.stdout.strip()
+
+
+def _switch(checkout, *args):
+    _git_checked(
+        checkout, "-c", "core.hooksPath=/dev/null", "switch", "--no-overwrite-ignore", "--no-recurse-submodules", *args,
+        error=f"Could not switch branches safely in {checkout}. Resolve conflicting or ignored local files and retry.",
+    )
+
+
+def _checkout_branch(checkout, branch, *, existing=False, announce=None):
+    selected = ORIGIN_REFS + branch
+    if existing:
+        current = current_branch(checkout)
+        if current == branch:
+            return
+        if current is None:
+            raise ValueError(f"{checkout} has a detached HEAD. Preserve that work and check out {branch} before retrying.")
+        clean_checkout(checkout)
+        if git_commit(checkout, f"refs/heads/{branch}"):
+            _switch(checkout, "--", branch)
+            return
+        _git_checked(checkout, "fetch", "--prune", "--no-prune-tags", "--no-tags", "--no-recurse-submodules", "origin",
+                     "+refs/heads/*:refs/remotes/origin/*", error=f"Could not fetch origin branches for {checkout}.")
+        if not git_commit(checkout, selected):
+            run_git(checkout, "remote", "set-head", "origin", "--auto")
+    if git_commit(checkout, selected):
+        if existing:
+            # Some single-branch clones have no matching origin fetch refspec.
+            _switch(checkout, "-c", branch, "--no-track", selected)
+            _track_branch(checkout, branch)
+        else:
+            _switch(checkout, "-C", branch, "--track", selected)
+        return
+
+    default = run_git(checkout, "symbolic-ref", "--quiet", ORIGIN_REFS + "HEAD").stdout.strip()
+    if default.startswith(ORIGIN_REFS) and git_commit(checkout, default):
+        _switch(checkout, "-c", branch, "--no-track", default)
+        if announce is not None:
+            print(f"Created local branch {branch} from the remote default {default.removeprefix(ORIGIN_REFS)} in {announce}.")
+        return
+    refs = _git_checked(checkout, "for-each-ref", "--format=%(refname)", ORIGIN_REFS, "refs/tags/",
+                        error="Could not inspect the remote Git branch list.").splitlines()
+    if any(ref != ORIGIN_REFS + "HEAD" for ref in refs) or existing and git_commit(checkout):
+        raise ValueError(f"Branch {branch} is absent and the remote default is unavailable. Select an existing Git branch.")
+    _git_checked(checkout, "symbolic-ref", "HEAD", f"refs/heads/{branch}",
+                 error=f"Could not select branch {branch} in the empty repository.")
+    if announce is not None:
+        print(f"The remote repository is empty. Using branch {branch} in {announce}.")
+
+
+def _track_branch(checkout, branch):
+    for key, value in (("remote", "origin"), ("merge", f"refs/heads/{branch}")):
+        _git_checked(checkout, "config", "--local", "--replace-all", f"branch.{branch}.{key}", value,
+                     error=f"Could not configure origin tracking for {branch} in {checkout}.")
+
+
+def _clone(source, checkout):
+    subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "clone", "--origin", "origin", "--no-local",
+                    "--no-checkout", "--", source, str(checkout)], check=True)
 
 
 def publish_download(checkout, destination, empty):
@@ -242,118 +235,147 @@ def publish_download(checkout, destination, empty):
                 pass
 
 
-def clone_workspace(parent, url, select_ref):
-    repo = github_repo(url)
-    destination = workspace_destination(parent)
-    state = destination_state(destination, url)
-    parent = destination.parent
+def _acquire_checkout(destination, source, branch, *, workspace):
+    branch = branch_name(branch)
+    state = destination_state(destination, source)
     if state == "checkout":
-        verify_independent_workspace(destination)
-        print(f"Fetching origin branches in the existing checkout at {destination}. Local work is preserved.")
-        validate_download_checkout(destination, url)
-        subprocess.run(
-            ["git", "-C", str(destination), "fetch", "--prune", "--no-prune-tags", "--no-tags",
-             "--no-recurse-submodules", "origin",
-             "+refs/heads/*:refs/remotes/origin/*"],
-            check=True,
-        )
-        # A single-branch checkout can lack origin/HEAD. Refresh the symbolic
-        # default where the remote declares one, without changing the local HEAD.
-        run_git(destination, "remote", "set-head", "origin", "--auto")
-        checkout_download_branch(destination, destination, select_ref, fresh=False)
+        _checkout_branch(destination, branch, existing=True, announce=destination)
+        if workspace and git_commit(destination) is None:
+            clean_checkout(destination)
+            _commit_empty_workspace(destination)
         return destination
-
     empty = destination.lstat() if state == "empty" else None
-    print(f"Cloning {repo} into {destination}")
-    with tempfile.TemporaryDirectory(dir=parent, prefix=".workspace-") as temporary:
+    print(f"Cloning the GitHub repository into {destination}.")
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".hermes-clone-") as temporary:
         checkout = Path(temporary) / "repository"
-        subprocess.run(["git", "clone", "--no-checkout", "--", url, str(checkout)], check=True)
-        checkout_download_branch(checkout, destination, select_ref, fresh=True)
-        deployment_home(destination, external=True)
+        _clone(source, checkout)
+        validate_download_checkout(checkout, source)
+        _checkout_branch(checkout, branch, announce=destination)
+        if workspace:
+            if git_commit(checkout) is None:
+                _commit_empty_workspace(checkout)
+            deployment_home(destination, external=True)
         publish_download(checkout, destination, empty)
     return destination
 
 
-def import_workspace(parent, source):
-    destination = workspace_destination(parent)
-    source = Path(source).resolve(strict=True)
-    validate_git_workspace(source)
-    if source == destination:
-        verify_independent_workspace(destination)
-        return destination
-    if source.is_relative_to(destination) or destination.is_relative_to(source):
-        raise ValueError("Choose a local Git workspace separate from the installation checkout.")
-    uri = source.as_uri()
-    if destination.exists() and any(destination.iterdir()):
-        validate_git_workspace(destination)
-        verify_independent_workspace(destination)
-        recorded = run_git(destination, "config", "--local", "--get", "hermes.workspaceSource")
-        if recorded.returncode or recorded.stdout.rstrip("\n") != uri:
-            raise ValueError(f"The workspace destination {destination} already contains a different checkout.")
-        return destination
-    empty = destination.lstat() if destination.exists() else None
-    print(f"Importing committed work into {destination}. Uncommitted changes stay at {source}.")
-    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".workspace-") as temporary:
-        checkout = Path(temporary) / "repository"
-
-        def git(directory, *args):
-            subprocess.run(["git", "-C", str(directory), *map(str, args)], check=True)
-
-        git(destination.parent, "-c", "core.hooksPath=/dev/null", "clone", "--no-local",
-            "--origin", "workspace-source", "--", uri, checkout)
-        git(checkout, "remote", "remove", "workspace-source")
-        origin = run_git(source, "config", "--local", "--get", "remote.origin.url")
-        if origin.returncode == 0:
-            url = origin.stdout.rstrip("\n")
-            local_origin = source / url
-            if ":" not in url and local_origin.is_dir():
-                url = str(local_origin.resolve())
-            git(checkout, "remote", "add", "--", "origin", url)
-            git(checkout, "fetch", "--no-tags", "--no-recurse-submodules", "--", uri,
-                "+refs/remotes/origin/*:refs/remotes/origin/*")
-            default = run_git(source, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
-            if default.returncode == 0:
-                git(checkout, "symbolic-ref", "refs/remotes/origin/HEAD", default.stdout.strip())
-            branch = run_git(source, "symbolic-ref", "--quiet", "--short", "HEAD")
-            upstream = run_git(source, "rev-parse", "--symbolic-full-name", "@{upstream}")
-            if branch.returncode == 0 and upstream.returncode == 0 and upstream.stdout.startswith(ORIGIN_REFS):
-                git(checkout, "branch", "--set-upstream-to", upstream.stdout.strip(), branch.stdout.strip())
-        git(checkout, "config", "--local", "hermes.workspaceSource", uri)
-        git(checkout, "config", "--local", "hermes.workspaceSourceName", source.name)
-        deployment_home(destination, external=True)
-        publish_download(checkout, destination, empty)
-    return destination
+def clone_workspace(parent, url, branch="main"):
+    return _acquire_checkout(workspace_destination(parent), github_clone_url(url), branch, workspace=True)
 
 
-def clone_workprompts(destination, source, select_ref):
-    if destination.exists() and any(destination.iterdir()):
-        validate_workprompts_checkout(destination, source)
-        return destination
-    empty = destination.lstat() if destination.exists() else None
-    print(f"Cloning project workflow prompts into {destination}.")
-    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".workprompts-") as temporary:
-        checkout = Path(temporary) / "repository"
-        subprocess.run(["git", "clone", "--no-local", "--no-checkout", "--", source, str(checkout)], check=True)
-        validate_workprompts_checkout(checkout, source)
-        checkout_download_branch(checkout, destination, select_ref, fresh=True)
-        publish_download(checkout, destination, empty)
-    return destination
+def clone_workprompts(destination, source, branch="main"):
+    return _acquire_checkout(Path(destination), github_clone_url(source), branch, workspace=False)
 
 
-def seed_workspace(checkout):
-    subprocess.run(["git", "init", "--template=", "--initial-branch=main", str(checkout)], check=True)
-    subprocess.run(
-        ["git", "-C", str(checkout), "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty",
-         "-m", "Initialize repository"],
-        check=True,
-    )
+def _verify_workprompts_lineage(stage, checkout, branch, before, base):
+    if before is None or before == base:
+        return
+    _git_checked(stage, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--", checkout.as_uri(),
+                 f"refs/heads/{branch}", error=f"Could not inspect local branch {branch} in {checkout}.")
+    if not base or not fast_forwardable(stage, before, base):
+        raise ValueError(f"Local branch {branch} in {checkout} contains work outside the remote history. "
+                         "Preserve or publish those commits yourself, then retry with a reconciled branch.")
 
 
-def create_workspace(parent, repo, visibility):
+def _sync_workprompts(checkout, stage, branch, previous, revision):
+    if current_branch(checkout) != branch or git_commit(checkout) != previous:
+        raise ValueError(f"The local branch in {checkout} changed during setup. Review it and retry.")
+    if previous == revision:
+        return
+    clean_checkout(checkout)
+    staged_ref = "refs/hermes/verified-workflow"
+    _git_checked(stage, "update-ref", staged_ref, revision, error="Could not retain the verified workflow revision.")
+    _git_checked(checkout, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--", stage.as_uri(),
+                 f"+{staged_ref}:{ORIGIN_REFS}{branch}",
+                 error=f"The workflow branch was verified on GitHub but could not be fetched into {checkout}.")
+    if previous is None:
+        _switch(checkout, "-C", branch, "--no-track", revision)
+    else:
+        _git_checked(checkout, "-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false",
+                     "merge", "--ff-only", "--no-overwrite-ignore", revision,
+                     error=f"Could not update {checkout} without overwriting local work. Resolve the conflicts and retry.")
+    _track_branch(checkout, branch)
+
+
+def _workflow_publish_error(branch, result):
+    message = f"Could not publish or verify the project workflow defaults on {branch}."
+    if not result.returncode:
+        return f"{message} The push completed, but GitHub readback did not confirm the defaults. Retry setup."
+    detail = result.stderr.lower()
+    if any(marker in detail for marker in ("gh006", "gh013", "protected branch", "repository rule")):
+        return f"{message} GitHub branch protection or repository rules rejected the push. Choose a writable branch or ask an administrator for access."
+    if any(marker in detail for marker in ("authentication failed", "permission denied", "write access", "could not read username", "repository not found", "403")):
+        return f"{message} GitHub denied authentication or write access. Sign in with a Git credential that can push to this repository, then retry."
+    return f"{message} Check that the selected branch allows pushes, then retry setup."
+
+
+def publish_workprompts(checkout, branch="main", *, sandbox_policy):
+    """Seed and verify the selected remote branch without publishing local user work."""
+    from workprompts import initialize, missing_defaults
+
+    if not isinstance(sandbox_policy, dict):
+        raise ValueError("Provide the default Codex sandbox policy for the project workflow repository.")
+    checkout = Path(checkout).resolve(strict=True)
+    branch = branch_name(branch)
+    validate_git_workspace(checkout)
+    verify_independent_workspace(checkout)
+    if current_branch(checkout) != branch:
+        raise ValueError(f"Check out {branch} in {checkout} before publishing project workflow defaults.")
+    source = _git_checked(checkout, "config", "--local", "--get", "remote.origin.url",
+                          error=f"Configure the GitHub origin for {checkout} before publishing workflow defaults.")
+    github_repo(source)
+    before = git_commit(checkout)
+    ref = f"refs/heads/{branch}"
+    for last_attempt in (False, True):
+        with tempfile.TemporaryDirectory(dir=checkout.parent, prefix=".workflow-publish-") as temporary:
+            stage = Path(temporary) / "repository"
+            _clone(source, stage)
+            _checkout_branch(stage, branch)
+            base = git_commit(stage)
+            remote = git_commit(stage, ORIGIN_REFS + branch)
+            if remote and not missing_defaults(stage, remote, sandbox_policy=sandbox_policy):
+                if before and not missing_defaults(checkout, before, sandbox_policy=sandbox_policy):
+                    # No seed is required. Preserve an existing checkout and its local revisions.
+                    return checkout
+                clean_checkout(checkout)
+                _verify_workprompts_lineage(stage, checkout, branch, before, base)
+                _sync_workprompts(checkout, stage, branch, before, remote)
+                return checkout
+            clean_checkout(checkout)
+            _verify_workprompts_lineage(stage, checkout, branch, before, base)
+            initialize(stage, sandbox_policy=sandbox_policy)
+            seed = git_commit(stage)
+            pushed = run_git(stage, "push", "--no-verify", "--", "origin", f"{seed}:{ref}")
+            verified = run_git(stage, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--", "origin", ref)
+            published = git_commit(stage, "FETCH_HEAD") if verified.returncode == 0 else None
+            if published and not missing_defaults(stage, published, sandbox_policy=sandbox_policy):
+                if pushed.returncode or fast_forwardable(stage, seed, published):
+                    _sync_workprompts(checkout, stage, branch, before, published)
+                    print(f"Verified the project workflow defaults on the GitHub branch {branch}.")
+                    return checkout
+            if not published or published == remote or last_attempt:
+                raise ValueError(_workflow_publish_error(branch, pushed))
+            # A concurrent push moved the branch. Start again from the live branch,
+            # filling only the defaults still absent there.
+
+
+def _commit_empty_workspace(checkout):
+    _git_checked(checkout, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+                 "-c", "user.name=Hermes", "-c", "user.email=hermes@localhost", "commit", "--allow-empty",
+                 "-m", "Initialize repository", error=f"Could not create an initial local commit in {checkout}.")
+
+
+def seed_workspace(checkout, branch="main"):
+    subprocess.run(["git", "init", "--template=", f"--initial-branch={branch}", str(checkout)], check=True)
+    _commit_empty_workspace(checkout)
+
+
+def create_workspace(parent, repo, visibility, branch="main"):
     if visibility not in ("private", "public"):
         raise ValueError("Enter private or public.")
     github_repo(repo)
     destination = workspace_destination(parent)
+    branch = branch_name(branch)
     if destination.exists() and any(destination.iterdir()):
         raise ValueError(f"The workspace destination {destination} is occupied.")
     empty = destination.lstat() if destination.exists() else None
@@ -361,7 +383,7 @@ def create_workspace(parent, repo, visibility):
         raise ValueError("Install and sign in to the GitHub CLI (gh) before creating a workspace repository.")
     with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".workspace-") as temporary:
         checkout = Path(temporary) / "repository"
-        seed_workspace(checkout)
+        seed_workspace(checkout, branch)
         deployment_home(destination, external=True)
         publish_download(checkout, destination, empty)
 
@@ -371,7 +393,7 @@ def create_workspace(parent, repo, visibility):
         cwd=destination, env=env,
     )
     if result.returncode:
-        push = shlex.join(["git", "-C", str(destination), "push", "-u", "origin", "main"])
+        push = shlex.join(["git", "-C", str(destination), "push", "-u", "origin", branch])
         raise RuntimeError(
             f"GitHub repository creation or initial push failed. The initial commit is at {destination}. "
             f"Check whether {repo} was created, set its origin if needed, and run {push} before retrying setup."

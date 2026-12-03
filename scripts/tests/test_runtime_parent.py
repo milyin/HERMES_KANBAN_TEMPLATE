@@ -40,7 +40,9 @@ class RuntimeParentTest(unittest.TestCase):
         stderr = StringIO()
         with patch.object(install, "TEMPLATE", template), patch.object(install, "check_prerequisites") as prereqs, \
                 redirect_stderr(stderr):
-            self.assertEqual(1, install.main(["init", str(workspace), "--non-interactive"]))
+            self.assertEqual(1, install.main(["init", "--non-interactive", "--workspace-repo", "example/workspace",
+                                              "--workspace-branch", "main", "--workflow-repo", "example/workflow",
+                                              "--workflow-branch", "main"]))
         self.assertIn("directly in your home directory", stderr.getvalue())
         prereqs.assert_not_called()
         self.assertFalse((self.home / ".hermes-local").exists())
@@ -79,5 +81,5 @@ class RuntimeParentTest(unittest.TestCase):
                 patch.object(install, "check_deployment", return_value="p_example") as verify, redirect_stdout(StringIO()):
             install.install(workspace, MANIFEST, "check", False, False, None)
         validate.assert_called_once_with(workspace, MANIFEST, home=runtime)
-        verify.assert_called_once_with(workspace, MANIFEST, None)
+        verify.assert_called_once_with(workspace, MANIFEST)
         cron.assert_not_called()

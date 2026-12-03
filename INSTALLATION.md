@@ -1,6 +1,6 @@
 # Hermes Kanban Workflow setup
 
-Select an ordinary Git repository as the **project workspace**. The installer places it in `.hermes-kanban-project-workspace/` under the installation root. Hermes uses that checkout for native card worktrees. Choose a Git repository as the source for **project workflow prompts**, or initialize one locally. Its installed path is always `.hermes-kanban-project-workflow/`. The shared template is cloned into `.hermes-kanban-workflow/`. The deployed template holds the shared workflow and stays read-only during card work. Follow the [project deployment guide](doc/PROJECT.md) for initialization, registration and upgrades. Configure the [host GitHub App](doc/GITHUB_APP.md) for PR and report publication.
+Choose two GitHub repositories during installation. The **project workspace** contains the code and project documents. Hermes clones it into `.hermes-kanban-project-workspace/` and creates card worktrees from that checkout. The **project workflow prompts** repository contains the instructions and settings that adapt the four roles to this project. Hermes clones it into `.hermes-kanban-project-workflow/`. The universal profiles and card workflow live in `.hermes-kanban-workflow/`. See the [project deployment guide](doc/PROJECT.md) for board setup and the [GitHub App guide](doc/GITHUB_APP.md) for PR and report publication.
 
 For the guided GitHub project setup, start the harness installer in an interactive terminal:
 
@@ -29,17 +29,19 @@ curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --non-i
 
 ## 2. Choose project workspace settings
 
+Enter the GitHub repository and branch for the project workspace, then the GitHub repository and branch for the project workflow prompts. Use an `owner/repo` name or a GitHub HTTPS or SSH clone URL. Press Enter at either branch prompt to use `main`.
+
+Any GitHub repository can hold workflow prompts, including an empty one. Setup preserves existing files and adds missing role prompts and the worker sandbox settings. It commits the additions and pushes them to the selected workflow branch using your Git credentials. Choose a writable branch if setup needs to add files.
+
+If the selected branch is missing, setup starts it from the remote’s default branch. For an empty workspace, setup creates an initial local commit so Git can create card worktrees. To create a workspace repository on GitHub during guided setup, enter `create` at the workspace repository prompt.
+
 Choose **local** if the browser runs on the Hermes host, or **ssh** if the browser connects through a tunnel from another machine. The dashboard binds to loopback in both modes. For SSH access, the installer also asks for the connection details used to build the tunnel command.
 
 The installer creates four profiles using the `openai-codex` provider. The Developer runs Codex on assigned cards. The Reviewer checks the results. The board is bound to the selected repository. Architect and Coordinator can read its committed root `AGENTS.md` when present.
 
 First choose the Hermes model that manages cards for the Developer profile. The next prompt selects the default model for the Codex agent that the Developer profile launches to carry out each coding job. To override it for one job, put a line such as `model: gpt-6.2-astra` in the card description.
 
-For a standalone installation, you can configure the Default board by entering a GitHub `owner/repo` or an HTTPS or SSH Git clone URL. The installer clones it under `.hermes-local/repos/`, uses the clone for the board’s worktree cards, and names the board after the repository. For example, `milyin/prebindgen` produces a board displayed as **prebindgen** with the internal ID `default`. Set up Git credentials on the Hermes host before cloning a private repository.
-
-In standalone setup, press Enter to skip cloning and keep the **Default** board as-is. On reinstall, Enter keeps the current board setup, and entering the same clone URL reuses the local clone. You can create multiple boards, each with its own repository checkout.
-
-The installer prepares the runtime, creates the workflow virtual environment, and installs the workflow profiles. Settings, credentials, and Kanban data live in the installation parent’s `.hermes-local/` directory for a new project, or the checkout’s existing runtime for a standalone installation. Commands in `.hermes-local/bin/` take precedence inside the workspace when that directory exists.
+The installer prepares the runtime, creates the workflow virtual environment, and installs the profiles. Settings, credentials and Kanban data live in the installation directory’s `.hermes-local/`.
 
 The installer saves dashboard access settings in `.hermes-local/dashboard.env`.
 

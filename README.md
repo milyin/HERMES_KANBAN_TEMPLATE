@@ -10,7 +10,7 @@ From an interactive terminal, run:
 curl -fsSL https://raw.githubusercontent.com/milyin/hermes-kanban-workflow/project-aware-kanban/bootstrap.sh | bash
 ```
 
-Choose the installation directory and the **project workspace**. For **project workflow prompts**, create a new local repository or provide an existing repository to clone. The installer uses the same hidden directory names for every project.
+Choose an installation directory, then enter a GitHub repository and branch for each checkout. The **project workspace** supplies code and documents for card worktrees. The **project workflow prompts** repository holds project-specific role instructions and settings. Both branch prompts default to `main`. Setup commits and pushes missing workflow defaults to the selected workflow branch and preserves existing files.
 
 ```text
 HERMES_KANBAN_PREBINDGEN/
@@ -29,7 +29,7 @@ Project setup schedules the Coordinator every 15 minutes and the Architect daily
 
 Run `./update.sh` from the installation directory to fetch the latest changes on the template’s tracked branch and refresh the installed profiles, skills, and workflow helpers. Both root commands forward to their implementations in `.hermes-kanban-workflow/`. To review and activate a committed change to project permissions, run `./update.sh --project-policy`. Project memory stays in `.hermes-local/`, and role adaptations stay in their own Git history.
 
-The [project deployment guide](doc/PROJECT.md) covers board binding, schedules, upgrades, and optional manifest-based installations. The [workflow specification](doc/WORKFLOW.md) describes card handoffs and release authority. The [installation guide](INSTALLATION.md) covers prerequisites, authentication and the original single-checkout setup.
+The [project deployment guide](doc/PROJECT.md) covers board binding, schedules, upgrades, and optional manifest-based installations. The [workflow specification](doc/WORKFLOW.md) describes card handoffs and release authority. The [installation guide](INSTALLATION.md) covers prerequisites, authentication and project setup.
 
 ## Optional direnv activation
 
