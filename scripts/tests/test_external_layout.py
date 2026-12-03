@@ -184,10 +184,7 @@ with connect_closing(board="default") as db:
 
     def test_dashboard_defaults_and_shell_select_the_same_external_deployment(self):
         self.initialize_external()
-        for source in (".hermes-env.sh", "scripts/project.py", "scripts/hermes_dashboard.py", "workflow/session.sh"):
-            destination = self.template / source
-            destination.parent.mkdir(exist_ok=True, parents=True)
-            shutil.copyfile(TEMPLATE / source, destination)
+        self.copy_shell_launch_files()
         env = {"PATH": os.environ.get("PATH", os.defpath), "HERMES_DASHBOARD_AUTOSTART": "0"}
         with patch.dict(os.environ, env, clear=True):
             self.assertEqual((self.workspace, self.home), hermes_dashboard.dashboard_context(self.template))
@@ -223,16 +220,76 @@ with connect_closing(board="default") as db:
         python.write_text('#!/bin/sh\nprintf "%s\\n" "$HERMES_KANBAN_BOARD" "$@"\n')
         python.chmod(0o700)
         session = subprocess.run(
-            ["bash", str(self.template / "workflow" / "session.sh"), "t_123"],
+            [str(self.template / "workflow" / "session.sh"), "t_123"],
             env=env, text=True, capture_output=True, check=True,
         )
         self.assertEqual([self.policy["board"], str(runtime), "connect", "t_123"], session.stdout.splitlines())
 
     def copy_shell_launch_files(self):
-        for source in ("env.sh", ".hermes-env.sh", "scripts/project.py", "scripts/hermes_dashboard.py"):
+        for source in ("env.sh", ".hermes-env.sh", "scripts/project.py", "scripts/hermes_dashboard.py", "workflow/session.sh"):
             destination = self.template / source
             destination.parent.mkdir(exist_ok=True, parents=True)
-            shutil.copyfile(TEMPLATE / source, destination)
+            shutil.copy(TEMPLATE / source, destination)
+
+    def test_root_session_uses_bound_runtime_board_and_explicit_python(self):
+        self.initialize_external()
+        self.copy_shell_launch_files()
+        script = self.template / "workflow" / "session.sh"
+        runtime = self.home / "kanban-workflow" / "kanban.py"
+        runtime.touch()
+        (self.home / "bin").mkdir()
+        other = self.parent / "stale deployment" / ".hermes-local"
+        other_bin = other / "bin"
+        other_bin.mkdir(parents=True)
+        (other_bin / "python3").write_text("#!/bin/sh\nexit 99\n")
+        (other_bin / "python3").chmod(0o700)
+        python = self.parent / "test python"
+        python.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$HERMES_HOME" "$HERMES_KANBAN_HOME" '
+            '"$HERMES_KANBAN_WORKSPACE" "$CODEX_HOME" "${HERMES_KANBAN_BOARD:-unset}" '
+            '"${HERMES_KANBAN_DB:-unset}" "${HERMES_KANBAN_TASK:-unset}" "$PATH" "$@"\n'
+        )
+        python.chmod(0o700)
+        env = {"PATH": f"{other_bin}:{os.environ.get('PATH', os.defpath)}", "HERMES_WORKFLOW_PYTHON": str(python),
+               "HERMES_HOME": str(other), "HERMES_KANBAN_HOME": str(other), "HERMES_KANBAN_WORKSPACE": str(other.parent),
+               "CODEX_HOME": str(other / "codex"), "HERMES_KANBAN_BOARD": "wrong-board",
+               "HERMES_KANBAN_DB": str(other / "wrong.db"), "HERMES_KANBAN_TASK": "t_999"}
+        for args in ([], ["--board", "custom"], ["--board=custom"]):
+            with self.subTest(args=args):
+                session = subprocess.run(
+                    [str(script), "--deployment-root", str(self.parent), "t_123", *args],
+                    env=env, text=True, capture_output=True, check=True,
+                )
+                home, workflow_home, workspace, codex, board, database, task, path, *forwarded = session.stdout.splitlines()
+                self.assertEqual((str(self.home), str(self.home), str(self.workspace), str(self.home / "codex")),
+                                 (home, workflow_home, workspace, codex))
+                self.assertEqual("unset" if args else self.policy["board"], board)
+                self.assertEqual(("unset", "unset"), (database, task))
+                self.assertEqual(str(self.home / "bin"), path.split(os.pathsep)[0])
+                self.assertNotIn(str(other_bin), path.split(os.pathsep))
+                self.assertEqual([str(runtime), "connect", "t_123", *args], forwarded)
+
+    def test_root_session_help_and_invalid_installation(self):
+        self.copy_shell_launch_files()
+        script = str(self.template / "workflow" / "session.sh")
+        for args, code in (([], 2), (["--deployment-root"], 2), (["--deployment-root", str(self.parent)], 2),
+                           (["--help"], 0), (["--deployment-root", str(self.parent), "--help"], 0)):
+            with self.subTest(args=args):
+                result = subprocess.run([script, *args], text=True, capture_output=True)
+                self.assertEqual(code, result.returncode)
+                self.assertIn("Usage:", result.stderr if code else result.stdout)
+                if len(args) >= 2:
+                    self.assertEqual("Usage: ./session.sh <card-id> [--board <board>]\n",
+                                     result.stderr if code else result.stdout)
+        command = [script, "--deployment-root", str(self.parent), "t_123", "--board", "custom"]
+        unbound = subprocess.run(command, text=True, capture_output=True)
+        self.assertEqual(1, unbound.returncode)
+        self.assertIn("Initialize a Hermes project deployment", unbound.stderr)
+        self.initialize_external()
+        self.workspace.rename(self.parent / "moved workspace")
+        missing = subprocess.run(command, text=True, capture_output=True)
+        self.assertEqual(1, missing.returncode)
+        self.assertIn("workspace bound", missing.stderr)
 
     def test_interactive_shell_runs_plain_hermes_from_root_or_workspace(self):
         self.initialize_external()

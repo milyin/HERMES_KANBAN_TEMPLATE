@@ -467,6 +467,19 @@ def files_for_run(directory, run_id):
 
 def operator_session_command(args):
     if project_pin().is_file() or plain_repository_marker().is_file():
+        from project import WORKSPACE_ROOT_FILE
+
+        home = hermes_home()
+        launcher = home.parent / "session.sh"
+        if ((home / WORKSPACE_ROOT_FILE).is_file()
+                and not launcher.is_symlink() and launcher.is_file() and os.access(launcher, os.X_OK)):
+            try:
+                with launcher.open("rb") as script:
+                    managed = script.read(256).splitlines()[3:4] == [b"# Hermes Kanban session launcher."]
+            except OSError:
+                managed = False
+            if managed:
+                return shlex.join(["./session.sh", args.card, "--board", args.board])
         return cli("connect", args.card, "--board", args.board)
     board = () if args.board == "default" else ("--board", args.board)
     return shlex.join(["./workflow/session.sh", args.card, *board])

@@ -146,7 +146,7 @@ hermes -p architect kanban --board example-project create \
   'Plan the next approved project increment'
 ```
 
-Run `./env.sh` in the installation parent. The shell opens there with the board and profiles of the bound workspace. Existing deployments with an in-workspace home keep their original location. Dashboard settings, profile memory, Codex state, credential stores, and Kanban databases stay under `.hermes-local/`. Run `./workflow/session.sh CARD_ID --board BOARD` from the template checkout within that project shell to open a developer session.
+Run `./env.sh` in the installation parent. The shell opens there with the board and profiles of the bound workspace. Existing deployments with an in-workspace home keep their original location. Dashboard settings, profile memory, Codex state, credential stores, and Kanban databases stay under `.hermes-local/`. From the installation directory, run `./session.sh CARD_ID` to attach to a live developer session or resume a saved thread. The bound board is the default. Pass `--board BOARD` to select a board explicitly. If Hermes has cleaned up the original workspace, the saved conversation opens read-only.
 
 ## Update managed files
 
@@ -156,7 +156,7 @@ From the installation root, run:
 ./update.sh
 ```
 
-The root launcher calls the template’s `update.sh`, which fast-forwards its current branch from the configured upstream and applies the managed files to the bound workspace. To apply an already selected template revision directly, run `./install.sh update ../.hermes-kanban-project-workspace` from the template checkout.
+The root launcher calls the template’s `update.sh`, which fast-forwards its current branch from the configured upstream and applies the managed files to the bound workspace. The update also installs or refreshes `session.sh` alongside `env.sh` and `update.sh` in the installation directory. To apply an already selected template revision directly, run `./install.sh update ../.hermes-kanban-project-workspace` from the template checkout.
 
 `update` refreshes the installed workflow and distribution-owned role files. It preserves profile memory, local settings, credentials, the project registry, checkouts, and card history. Use `init` to create missing profiles or register added folders.
 

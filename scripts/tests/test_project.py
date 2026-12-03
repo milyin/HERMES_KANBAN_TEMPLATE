@@ -448,6 +448,7 @@ class InstallRootLauncherTest(unittest.TestCase):
         self.home = self.root / project.HOME_NAME
         self.launcher = self.root / "env.sh"
         self.update_launcher = self.root / "update.sh"
+        self.session_launcher = self.root / "session.sh"
         self.template.mkdir(parents=True)
         self.workspace.mkdir()
         template_env = self.template / "env.sh"
@@ -456,6 +457,10 @@ class InstallRootLauncherTest(unittest.TestCase):
         template_update = self.template / "update.sh"
         template_update.write_text("#!/usr/bin/env bash\nprintf '%s\\n' 'template update' \"$@\"\n")
         template_update.chmod(0o755)
+        template_session = self.template / "workflow" / "session.sh"
+        template_session.parent.mkdir()
+        template_session.write_text("#!/usr/bin/env bash\nprintf '%s\\n' 'template session' \"$@\"\n")
+        template_session.chmod(0o755)
         template_patch = patch.object(install, "TEMPLATE", self.template)
         template_patch.start()
         self.addCleanup(template_patch.stop)
@@ -464,6 +469,7 @@ class InstallRootLauncherTest(unittest.TestCase):
         self.assertEqual(self.launcher, install.install_root_launcher(self.workspace, self.home))
         before = self.launcher.stat()
         self.assertIn(b'"$root"/.hermes-kanban-workflow/env.sh', self.launcher.read_bytes())
+        self.assertEqual(b"", self.launcher.read_bytes().splitlines()[3])
         self.assertEqual(self.launcher, install.install_root_launcher(self.workspace, self.home))
         self.assertEqual(before.st_ino, self.launcher.stat().st_ino)
         result = subprocess.run([str(self.launcher)], cwd=self.workspace, capture_output=True, text=True, check=True)
@@ -473,6 +479,7 @@ class InstallRootLauncherTest(unittest.TestCase):
         self.assertEqual(self.update_launcher, install.install_root_launcher(self.workspace, self.home, script="update.sh"))
         before = self.update_launcher.stat()
         self.assertIn(b'"$root"/.hermes-kanban-workflow/update.sh', self.update_launcher.read_bytes())
+        self.assertEqual(b"", self.update_launcher.read_bytes().splitlines()[3])
         self.assertEqual(self.update_launcher, install.install_root_launcher(self.workspace, self.home, script="update.sh"))
         self.assertEqual(before.st_ino, self.update_launcher.stat().st_ino)
         result = subprocess.run(
@@ -482,6 +489,38 @@ class InstallRootLauncherTest(unittest.TestCase):
         self.assertEqual([
             "template update", "--deployment-root", str(self.root), "--ref", "project-aware-kanban",
         ], result.stdout.splitlines())
+
+    def test_session_launcher_forwards_root_and_card_arguments_and_is_idempotent(self):
+        self.assertEqual(self.session_launcher,
+                         install.install_root_launcher(self.workspace, self.home, script="session.sh"))
+        contents = self.session_launcher.read_bytes()
+        self.assertEqual(b"# Hermes Kanban session launcher.", contents.splitlines()[3])
+        self.assertIn(b'"$root"/.hermes-kanban-workflow/workflow/session.sh', contents)
+        before = self.session_launcher.stat()
+        self.assertEqual(self.session_launcher,
+                         install.install_root_launcher(self.workspace, self.home, script="session.sh"))
+        self.assertEqual(before.st_ino, self.session_launcher.stat().st_ino)
+        args = ["t_123", "--title", "Project card title"]
+        result = subprocess.run([str(self.session_launcher), *args], cwd=self.workspace, capture_output=True,
+                                text=True, check=True)
+        self.assertEqual(["template session", "--deployment-root", str(self.root), *args], result.stdout.splitlines())
+
+    def test_session_launcher_leaves_unrelated_files_and_symlinks_untouched(self):
+        content = b"existing session helper\n"
+        other = self.root / "operator script"
+        other.write_bytes(content)
+        for symlink in (False, True):
+            with self.subTest(symlink=symlink):
+                self.session_launcher.unlink(missing_ok=True)
+                if symlink:
+                    self.session_launcher.symlink_to(other)
+                else:
+                    self.session_launcher.write_bytes(content)
+                with redirect_stderr(StringIO()):
+                    self.assertIsNone(install.install_root_launcher(self.workspace, self.home, script="session.sh"))
+                self.assertEqual(symlink, self.session_launcher.is_symlink())
+                self.assertEqual(content, self.session_launcher.read_bytes())
+                self.assertEqual(content, other.read_bytes())
 
     def test_update_collision_keeps_existing_file_and_preserves_env_launcher(self):
         self.update_launcher.write_text("local update command\n")
@@ -684,11 +723,12 @@ class InstallRootLauncherTest(unittest.TestCase):
             install.install(self.template, None, "init", True, True, None)
         cron.assert_not_called()
 
-    def test_project_init_and_update_install_both_launchers(self):
+    def test_project_init_and_update_install_all_launchers(self):
         for mode in ("init", "update"):
             with self.subTest(mode=mode), ExitStack() as stack:
                 self.launcher.unlink(missing_ok=True)
                 self.update_launcher.unlink(missing_ok=True)
+                self.session_launcher.unlink(missing_ok=True)
                 for name in ("check_prerequisites", "check_hermes_features", "validate_workspace", "initialize_workflow",
                              "prepare_repositories", "refresh_workflow", "check_managed_runtime", "hermes", "register"):
                     stack.enter_context(patch.object(install, name))
@@ -705,6 +745,7 @@ class InstallRootLauncherTest(unittest.TestCase):
                 self.assertEqual("HERMES_DASHBOARD_ACCESS=local\n", (self.home / "dashboard.env").read_text())
                 self.assertTrue(self.launcher.is_file())
                 self.assertTrue(self.update_launcher.is_file())
+                self.assertTrue(self.session_launcher.is_file())
                 self.assertIn(f"cd '{self.root}' && ./env.sh", output.getvalue())
 
 

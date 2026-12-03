@@ -48,7 +48,7 @@ When the SDK also requires a change, declare it as a second PR component. The re
 
 ## Codex session and operator access
 
-The launcher starts a Codex app server on a private Unix socket for each developer run. It starts or resumes the card’s thread in the card’s workspace, then saves the thread ID as soon as it is available. The card shows one command for the operator to run from the repository root, `./workflow/session.sh <card-id>`. It connects to the live server when available and resumes the saved thread once the worker releases the card lock.
+The launcher starts a Codex app server on a private Unix socket for each developer run. It starts or resumes the card’s thread in the card’s workspace, then saves the thread ID as soon as it is available. The card shows one **Codex session** command. For a project installation, run `./session.sh CARD_ID` from the installation directory. It uses the bound board by default and accepts `--board BOARD`. It connects to the live server when available and resumes the saved thread once the worker releases the card lock. After workspace cleanup, the saved conversation opens read-only.
 
 A live connection lets the operator watch, steer, or continue the conversation in the same thread. The launcher tracks when the operator attaches and exits. It keeps collecting events and delays the handoff until the operator has disconnected and all active turns have finished. It then closes the server before verifying the result. On cancellation the launcher interrupts the active turn. A supervisor stops the Codex process group when the launcher exits, including after a crash, and holds the card lock through cleanup. A retry, a review round, or a developer reassignment can resume the saved thread.
 
