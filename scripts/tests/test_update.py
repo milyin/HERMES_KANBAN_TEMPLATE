@@ -108,8 +108,10 @@ class TemplateUpdateTest(unittest.TestCase):
         (path / "memory").write_bytes(b"preserve local memory")
         return path
 
-    def run_update(self, *args, install_status=None, partial_copy=False):
+    def run_update(self, *args, install_status=None, partial_copy=False, extra_env=None):
         env = dict(os.environ, UPDATE_TEST_RECEIPT=str(self.receipt))
+        if extra_env:
+            env.update(extra_env)
         if install_status is not None:
             env["UPDATE_TEST_INSTALL_STATUS"] = str(install_status)
         if partial_copy:
@@ -118,6 +120,91 @@ class TemplateUpdateTest(unittest.TestCase):
             [str(self.template / "update.sh"), *map(str, args)], cwd=self.area,
             env=env, capture_output=True, text=True,
         )
+
+    def fake_github(self):
+        commands = self.area / "fake github bin"
+        commands.mkdir()
+        state = self.area / "github-requests.jsonl"
+        git = commands / "git"
+        git.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [[ "${4-}" == remote && "${5-}" == get-url ]]; then\n'
+            "    printf '%s\\n' 'https://github.com/example/workflow.git'\n"
+            "    exit 0\n"
+            "fi\n"
+            'exec "$UPDATE_TEST_REAL_GIT" "$@"\n'
+        )
+        gh = commands / "gh"
+        gh.write_text("""#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import sys
+
+log = Path(os.environ["UPDATE_TEST_GITHUB_REQUESTS"])
+args = sys.argv[1:]
+previous = log.read_text().splitlines() if log.exists() else []
+with log.open("a") as out:
+    print(json.dumps(args), file=out)
+url = "https://github.com/example/workflow/pull/42"
+if args[:2] == ["pr", "list"]:
+    created = any(json.loads(line)[:2] == ["pr", "create"] for line in previous)
+    print(json.dumps([{"url": url, "baseRefName": "release", "headRefName": "hermes-local/template-checkout",
+                       "isCrossRepository": False}] if created else []))
+elif args[:2] == ["pr", "create"]:
+    if not sys.stdin.read().strip():
+        sys.exit("Missing pull request body")
+    print(url)
+else:
+    sys.exit("Unexpected GitHub command")
+""")
+        git.chmod(0o700)
+        gh.chmod(0o700)
+        return state, {"PATH": f"{commands}{os.pathsep}{os.environ['PATH']}",
+                       "UPDATE_TEST_REAL_GIT": shutil.which("git"),
+                       "UPDATE_TEST_GITHUB_REQUESTS": str(state)}
+
+    def test_create_pr_publishes_and_reuses_the_installation_branch(self):
+        runtime = self.runtime(self.template)
+        (runtime / "managed-source").write_text("first local edit\n")
+        log, env = self.fake_github()
+        branch = "hermes-local/template-checkout"
+        url = "https://github.com/example/workflow/pull/42"
+
+        created = self.run_update("--create-pr", extra_env=env)
+        self.assertEqual(0, created.returncode, created.stderr)
+        self.assertIn(f"Workflow pull request: {url}", created.stdout)
+        self.assertLess(created.stdout.index("Installed template revision"), created.stdout.index(url))
+        self.assertEqual(self.git(self.template, "rev-parse", "HEAD"), self.git(self.source, "rev-parse", branch))
+
+        (runtime / "managed-source").write_text("second local edit\n")
+        reused = self.run_update("--create-pr", extra_env=env)
+        self.assertEqual(0, reused.returncode, reused.stderr)
+        self.assertIn(f"Workflow pull request: {url}", reused.stdout)
+        self.assertEqual("second local edit", self.git(self.source, "show", f"{branch}:managed-source"))
+
+        args = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual([["pr", "list"], ["pr", "create"], ["pr", "list"]], [call[:2] for call in args])
+        for command in args:
+            self.assertEqual(["--repo", "github.com/example/workflow", "--head", branch, "--base", "release"], command[-6:])
+
+    def test_create_pr_skips_an_empty_diff(self):
+        self.runtime(self.template)
+        log, env = self.fake_github()
+        result = self.run_update("--create-pr", extra_env=env)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("No local workflow changes to publish.", result.stdout)
+        self.assertFalse(log.exists())
+        self.assertEqual("", self.git(self.source, "for-each-ref", "refs/heads/hermes-local"))
+
+    def test_create_pr_skips_publication_after_failed_refresh(self):
+        runtime = self.runtime(self.template)
+        (runtime / "managed-source").write_text("local edit\n")
+        log, env = self.fake_github()
+        result = self.run_update("--create-pr", install_status=23, extra_env=env)
+        self.assertEqual(23, result.returncode, result.stderr)
+        self.assertFalse(log.exists())
+        self.assertEqual("", self.git(self.source, "for-each-ref", "refs/heads/hermes-local"))
 
     def test_help_requires_no_deployment_and_does_not_fetch(self):
         self.next_release()
