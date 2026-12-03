@@ -393,6 +393,8 @@ class RolesTest(unittest.TestCase):
             (workspace / "AGENTS.md").write_text("UNAPPROVED LOCAL DIRECTIONS")
             with project.installation_lock(workspace, external=True) as home:
                 project.bind_workspace(workspace, home)
+            state = home / "kanban-workflow" / "coordinator-scheduled-session.json"
+            roles.save(state, {"session_id": "old-gateway-session", "cwd": str(workspace)})
 
             launches = []
 
@@ -403,13 +405,8 @@ class RolesTest(unittest.TestCase):
                 self.assertNotIn("--no-restore-cwd", argv)
                 self.assertEqual(argv[argv.index("--toolsets") + 1], roles.TOOLSET)
                 self.assertEqual(argv[argv.index("--skills") + 1], "hermes-kanban-coordinator")
-                if launches:
-                    self.assertEqual(launches[0], cwd)
-                    self.assertEqual(argv[argv.index("--resume") + 1], "gateway-session-id")
-                    self.assertNotIn("--create-if-missing", argv)
-                else:
-                    self.assertTrue(argv[argv.index("--continue") + 1].startswith("example-coordinator-scheduled-"))
-                    self.assertIn("--create-if-missing", argv)
+                self.assertNotIn(cwd, launches)
+                self.assertTrue({"--resume", "--continue", "--create-if-missing"}.isdisjoint(argv))
                 launches.append(cwd)
                 self.assertEqual(env["TERMINAL_CWD"], str(cwd))
                 self.assertEqual(env["HERMES_KANBAN_APPROVED_SHA"], HEAD)
@@ -428,18 +425,21 @@ class RolesTest(unittest.TestCase):
                 self.assertEqual(roles.scheduled_run("coordinator")["status"], "reconciled")
                 self.assertEqual(roles.scheduled_run("coordinator")["status"], "reconciled")
             self.assertEqual(2, len(launches))
+            self.assertTrue(all(not path.exists() for path in launches))
+            self.assertEqual("old-gateway-session", roles.load(state)["session_id"])
             self.assertIsNone(roles.scheduled_revision(home, "coordinator"))
             self.assertTrue(all(call.args[0] == workspace for call in git.call_args_list))
 
     def test_gateway_role_tools_receive_pin_and_unknown_result_preserves_it(self):
         with TemporaryDirectory() as temporary, patch.dict(os.environ):
             home = Path(temporary).resolve()
+            workspace = home / "workspace"
             os.environ.pop("HERMES_KANBAN_APPROVED_SHA", None)
             with patch.object(roles, "command", side_effect=WorkflowError("Chat timed out")) as chat:
                 with self.assertRaisesRegex(WorkflowError, "Chat timed out"):
-                    roles.scheduled_chat(home, home, "example", "coordinator", HEAD, "Reconcile", {})
+                    roles.scheduled_chat(home, workspace, "coordinator", HEAD, "Reconcile", {})
                 with self.assertRaisesRegex(WorkflowError, "previous coordinator pass did not confirm completion"):
-                    roles.scheduled_chat(home, home, "example", "coordinator", OLD_HEAD, "Reconcile", {})
+                    roles.scheduled_chat(home, workspace, "coordinator", OLD_HEAD, "Reconcile", {})
                 chat.assert_called_once()
 
             def scoped_action(args):

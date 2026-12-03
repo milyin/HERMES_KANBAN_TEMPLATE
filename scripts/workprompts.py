@@ -1,4 +1,4 @@
-"""Manage the four committed role work prompts in a separate local Git repository."""
+"""Manage committed role prompts and memory in the project workflow repository."""
 # Copyright (c) 2026
 
 from contextlib import contextmanager
@@ -21,10 +21,10 @@ DEFAULT_PROMPTS = {
 }
 
 
-def filename(profile):
+def filename(profile, *, memory=False):
     if profile not in PROFILES:
         raise ValueError(f"Choose one of these work prompt profiles: {', '.join(PROFILES)}")
-    return f"{profile}.md"
+    return f"{profile}.memory.md" if memory else f"{profile}.md"
 
 
 def _git_args(path, *args):
@@ -88,8 +88,8 @@ def _entry(path, revision, name):
     return mode, oid
 
 
-def read_prompt(path, profile, *, revision=None):
-    name = filename(profile)
+def read_prompt(path, profile, *, revision=None, memory=False):
+    name = filename(profile, memory=memory)
     path = _checkout(path)
     revision = _head(path) if revision is None else revision
     if revision is None or not COMMIT.fullmatch(revision):
@@ -98,13 +98,15 @@ def read_prompt(path, profile, *, revision=None):
         raise ValueError("The specified project workflow prompts revision is unavailable")
     entry = _entry(path, revision, name)
     if entry is None:
+        if memory:
+            return ""
         raise ValueError(f"No committed work prompt for {profile} at {revision}")
     try:
         text = _git(path, "cat-file", "blob", entry[1]).stdout.decode("utf-8")
     except UnicodeDecodeError as error:
-        raise ValueError(f"The committed work prompt {name} must contain UTF-8 text") from error
+        raise ValueError(f"The committed file {name} must contain UTF-8 text") from error
     if "\0" in text:
-        raise ValueError(f"The committed work prompt {name} contains a NUL character")
+        raise ValueError(f"The committed file {name} contains a NUL character")
     return text
 
 
@@ -221,8 +223,8 @@ def initialize(path, *, templates=None, sandbox_policy=None):
     return path
 
 
-def edit_prompt(path, profile, content, *, expected_commit=None):
-    name = filename(profile)
+def edit_prompt(path, profile, content, *, expected_commit=None, memory=False):
+    name = filename(profile, memory=memory)
     desired = _content_bytes(content)
     path = _checkout(path)
     with _edit_lock(path):
@@ -230,12 +232,18 @@ def edit_prompt(path, profile, content, *, expected_commit=None):
         if head is None:
             raise ValueError("Initialize the project workflow prompts repository before editing")
         entry = _entry(path, head, name)
-        if entry and _git(path, "cat-file", "blob", entry[1]).stdout == desired:
+        _check_targets(path, head, (name,))
+        current = _git(path, "cat-file", "blob", entry[1]).stdout if entry else b""
+        if current == desired and (entry or memory):
             return head
         if expected_commit is not None and head != expected_commit:
-            raise ValueError("The project workflow prompts commit changed. Read the current prompt and retry the edit")
-        _check_targets(path, head, (name,))
-        return _commit_prompts(path, head, {name: desired}, f"Update {profile} work prompt")
+            same_memory = (memory and COMMIT.fullmatch(expected_commit)
+                           and _git(path, "merge-base", "--is-ancestor", expected_commit, head, check=False).returncode == 0
+                           and _entry(path, expected_commit, name) == entry)
+            if not same_memory:
+                raise ValueError("The project workflow commit changed. Read the current text and retry the edit")
+        label = "project memory" if memory else "work prompt"
+        return _commit_prompts(path, head, {name: desired}, f"Update {profile} {label}")
 
 
 def commit_github_app(path, settings, *, key_installation):

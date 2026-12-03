@@ -147,25 +147,16 @@ class CodexClient:
                     raise RpcError(method, message["error"])
                 return message["result"]
 
-    def open_thread(self, workspace, model, previous_id, *, permissions=None):
+    def open_thread(self, workspace, model, *, permissions=None):
         params = {"cwd": str(workspace), "model": model, "approvalPolicy": "never"}
         if permissions:
             params["permissions"] = permissions
-        if previous_id:
-            params.update(threadId=previous_id, excludeTurns=True)
-            try:
-                response = self.request("thread/resume", params)
-            except RpcError as exc:
-                if "list_turns is not supported" not in exc.message:
-                    raise
-                response = self.request("thread/resume", {**params, "excludeTurns": False})
-        else:
-            response = self.request("thread/start", params)
+        response = self.request("thread/start", params)
         thread = response["thread"]
         self.thread_id = thread["id"]
         self.permission_profile = (response.get("activePermissionProfile") or {}).get("id")
         if thread.get("status", {}).get("type") == "active":
-            raise WorkflowError("The saved Codex thread already has an active turn")
+            raise WorkflowError("The new Codex thread already has an active turn")
         return self.thread_id
 
     def start_turn(self, workspace, model, instruction):

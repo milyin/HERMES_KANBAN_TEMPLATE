@@ -8,6 +8,7 @@ import subprocess
 
 NAME = "hermes_kanban_role"
 WORKPROMPT = "hermes_workprompt"
+MEMORY = "hermes_project_memory"
 PROFILES = {"architect", "coordinator", "developer", "reviewer"}
 COMMON = {
     "project": "Read the board, repository settings, available instruction files and source commit.",
@@ -74,41 +75,47 @@ def register(context):
             return json.dumps({"status": "blocked", "reason": "Invalid action or arguments for this profile"})
         return json.dumps(invoke(action, arguments), ensure_ascii=False)
 
-    def read_workprompt():
-        value = invoke("workprompt-read")
+    def read_document(document):
+        value = invoke(f"{document}-read")
         if not isinstance(value, dict):
-            return {"status": "blocked", "reason": "The workflow did not return a workprompt receipt"}
+            return {"status": "blocked", "reason": "The workflow did not return a project document receipt"}
         return value
 
-    def edit_workprompt(args, **_):
-        action = args.get("action")
-        if action == "read" and set(args) == {"action"}:
-            value = read_workprompt()
-            value.pop("context", None)
-        elif (action == "commit" and set(args) == {"action", "content", "expected_revision"}
-              and isinstance(args["content"], str) and isinstance(args["expected_revision"], str)):
-            value = invoke("workprompt-commit", data={key: args[key] for key in ("content", "expected_revision")})
-        else:
-            value = {"status": "blocked", "reason": "Read this profile's workprompt or supply its revision and replacement text"}
-        return json.dumps(value, ensure_ascii=False)
+    def register_document(name, document, description):
+        def edit(args, **_):
+            action = args.get("action")
+            if action == "read" and set(args) == {"action"}:
+                value = read_document(document)
+                value.pop("context", None)
+            elif (action == "commit" and set(args) == {"action", "content", "expected_revision"}
+                  and isinstance(args["content"], str) and isinstance(args["expected_revision"], str)):
+                value = invoke(f"{document}-commit", data={key: args[key] for key in ("content", "expected_revision")})
+            else:
+                value = {"status": "blocked", "reason": "Read this profile's document or supply its revision and replacement text"}
+            return json.dumps(value, ensure_ascii=False)
+
+        schema = {"name": name, "description": description + (
+            " Use read to obtain the committed text and revision. To save an update as a Git commit, "
+            "supply the replacement content and expected_revision. Managed role instructions and permissions stay in force."
+        ), "parameters": {
+            "type": "object", "additionalProperties": False, "required": ["action"],
+            "properties": {"action": {"type": "string", "enum": ["read", "commit"]},
+                           "content": {"type": "string"}, "expected_revision": {"type": "string"}}}}
+        context.register_tool(name=name, toolset=NAME, schema=schema, handler=edit)
 
     def load_workprompt(**_):
-        result = read_workprompt()
+        result = read_document("workprompt")
         if result.get("status") == "blocked":
-            return {"action": "block", "message": f"Could not load the {role} project workprompt. {result['reason']}"}
+            return {"action": "block", "message": f"Could not load the {role} project context. {result['reason']}"}
         if result.get("context"):
             return {"context": result["context"]}
         return None
 
-    workprompt = {"name": WORKPROMPT, "description": (
-        "Read or commit project adaptations for this profile. Use read to obtain the committed text and revision. "
-        "To commit an update, supply the replacement content and expected_revision. Managed role instructions "
-        "and permissions stay in force."
-    ), "parameters": {
-        "type": "object", "additionalProperties": False, "required": ["action"],
-        "properties": {"action": {"type": "string", "enum": ["read", "commit"]},
-                       "content": {"type": "string"}, "expected_revision": {"type": "string"}}}}
-    context.register_tool(name=WORKPROMPT, toolset=NAME, schema=workprompt, handler=edit_workprompt)
+    register_document(WORKPROMPT, "workprompt", "Read or update project instructions for this profile.")
+    register_document(MEMORY, "memory", (
+        "Read or update this profile's durable project facts and lessons. Keep notes concise and grounded in evidence. "
+        "Keep secrets, personal details, and card status out of the notes."
+    ))
     context.register_hook("pre_llm_call", load_workprompt)
 
     if not actions:
@@ -121,7 +128,7 @@ def register(context):
         "properties": {"action": {"type": "string", "enum": list(actions)},
                        "arguments": {"type": "array", "items": {"type": "string"}}}}}
     def guard(tool_name="", **_):
-        if tool_name not in (NAME, WORKPROMPT):
+        if tool_name not in (NAME, WORKPROMPT, MEMORY):
             return {"action": "block", "message": "Use the scoped Hermes project tool in this role profile."}
         return None
 

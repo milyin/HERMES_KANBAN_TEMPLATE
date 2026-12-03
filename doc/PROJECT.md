@@ -14,6 +14,8 @@ Setup checks for `developer.md`, `reviewer.md`, `coordinator.md`, `architect.md`
 
 Hermes reads each role’s committed prompt. For example, ask the Reviewer to remember a project-specific regression check. The Reviewer uses `hermes_workprompt` to read its own instructions and commit the edit. You can also edit the file and commit it yourself. From the installation directory, inspect its history with `git -C .hermes-kanban-project-workflow log -p -- reviewer.md`. Push subsequent role edits when you want to share them. Template updates preserve the project workflow prompts repository.
 
+Each role starts a fresh conversation for each scheduled pass or card run. It loads its own committed project memory alongside its prompt. Use `hermes_project_memory` to read and update `architect.memory.md`, `coordinator.memory.md`, `developer.memory.md` or `reviewer.memory.md` through the corresponding profile. Each edit made with `hermes_project_memory` or `hermes_workprompt` creates a local Git commit for that file. Memory files are created on the first save. For example, inspect Architect memory with `git -C .hermes-kanban-project-workflow log -p -- architect.memory.md`.
+
 The base profiles, managed skills and card workflow belong to the template. The deployment makes its tracked source files and their directories read-only during normal use. The updater opens the checkout for Git operations and leaves conflicts editable for the operator. File modes protect against ordinary writes. Use the installation branch to review and publish changes to managed workflow files.
 
 ### Edit project settings
@@ -35,7 +37,7 @@ The default Codex worker sandbox allows workspace edits with outbound network di
 }
 ```
 
-The developer launcher reads `codex-sandbox.json` when it starts a worker process, including when it resumes a saved thread. A running process keeps its current permissions. For a blocked card, save the edit before asking the Coordinator to unblock it. [Codex permission profiles](https://learn.chatgpt.com/docs/permissions)
+The developer launcher reads `codex-sandbox.json` when it starts a worker process. The operator session launcher also reads it when opening a saved thread. A running process keeps its current permissions. For a blocked card, save the edit before asking the Coordinator to unblock it. [Codex permission profiles](https://learn.chatgpt.com/docs/permissions)
 
 ### Publish Architect reports to a GitHub wiki
 
@@ -146,7 +148,7 @@ hermes -p architect kanban --board example-project create \
   'Plan the next approved project increment'
 ```
 
-Run `./env.sh` in the installation parent. The shell opens there with the board and profiles of the bound workspace. Existing deployments with an in-workspace home keep their original location. Dashboard settings, profile memory, Codex state, credential stores, and Kanban databases stay under `.hermes-local/`. From the installation directory, run `./session.sh CARD_ID` to attach to a live developer session or resume a saved thread. The bound board is the default. Pass `--board BOARD` to select a board explicitly. If Hermes has cleaned up the original workspace, the saved conversation opens read-only.
+Run `./env.sh` in the installation parent. The shell opens there with the board and profiles of the bound workspace. Existing deployments with an in-workspace home keep their original location. Dashboard settings, conversation logs, Codex state, credential stores, and Kanban databases stay under `.hermes-local/`. From the installation directory, run `./session.sh CARD_ID` to attach to a live developer session or resume the latest saved thread. The bound board is the default. Pass `--board BOARD` to select a board explicitly. If Hermes has cleaned up the original workspace, the saved conversation opens read-only.
 
 ## Update managed files
 

@@ -66,9 +66,11 @@ class WorkpromptRuntimeTest(unittest.TestCase):
                               plugin.hooks["pre_llm_call"]()["context"])
                 if role in ("architect", "coordinator"):
                     self.assertIsNone(plugin.hooks["pre_tool_call"](tool_name=role_plugin.WORKPROMPT))
+                    self.assertIsNone(plugin.hooks["pre_tool_call"](tool_name=role_plugin.MEMORY))
+                    self.assertEqual("block", plugin.hooks["pre_tool_call"](tool_name="memory")["action"])
                     self.assertEqual("block", plugin.hooks["pre_tool_call"](tool_name="terminal")["action"])
                 else:
-                    self.assertEqual({role_plugin.WORKPROMPT}, set(plugin.tools))
+                    self.assertEqual({role_plugin.WORKPROMPT, role_plugin.MEMORY}, set(plugin.tools))
                     self.assertNotIn("pre_tool_call", plugin.hooks)
 
     def test_role_can_commit_its_own_workprompt_and_next_turn_gets_it(self):
@@ -103,6 +105,29 @@ class WorkpromptRuntimeTest(unittest.TestCase):
         tool = plugin.tools[role_plugin.WORKPROMPT]["handler"]
         self.assertEqual("unconfigured", json.loads(tool({"action": "read"}))["status"])
 
+    def test_all_profiles_commit_and_load_only_their_own_memory(self):
+        profiles = workprompts.PROFILES
+        initial = workprompts.prompt_commit(self.repo)
+        for role in profiles:
+            with self.subTest(role=role):
+                plugin = self.plugin(role)
+                handler = plugin.tools[role_plugin.MEMORY]["handler"]
+                self.assertEqual("", json.loads(handler({"action": "read"}))["text"])
+                fact = f"A verified fact for the {role}."
+                updated = {"action": "commit", "content": fact + "\n", "expected_revision": initial}
+                self.assertEqual("blocked", json.loads(handler({**updated, "profile": "operator"}))["status"])
+                self.assertEqual("committed", json.loads(handler(updated))["status"])
+                commit = workprompts.prompt_commit(self.repo)
+                self.assertEqual(f"{role}.memory.md", workprompts._git_text(self.repo, "diff", "--name-only", "HEAD^", commit))
+                self.assertEqual("", workprompts._git_text(self.repo, "status", "--porcelain"))
+                self.assertEqual("blocked", json.loads(handler({**updated, "content": "Outdated edit"}))["status"])
+                self.assertEqual(commit, workprompts.prompt_commit(self.repo))
+                context = self.plugin(role).hooks["pre_llm_call"]()["context"]
+                self.assertIn(fact, context)
+                self.assertIn(self.initial[role].strip(), context)
+                for other in set(profiles) - {role}:
+                    self.assertNotIn(f"A verified fact for the {other}.", context)
+
     def test_managed_refresh_enables_worker_plugin_without_replacing_worker_toolsets(self):
         safeguards = {}
         for role in workprompts.PROFILES:
@@ -124,7 +149,14 @@ class WorkpromptRuntimeTest(unittest.TestCase):
                 plugin = self.runtime / "profiles" / role / "plugins" / "hermes-kanban-role"
                 self.assertIn("pre_llm_call", (plugin / "plugin.yaml").read_text())
                 self.assertIn(["hermes", "-p", role, "plugins", "enable", "hermes-kanban-role"], commands)
-                self.assertFalse(any(args[:4] == ["hermes", "-p", role, "config"] for args in commands))
+        for role in workprompts.PROFILES:
+            changes = [args[5:] for args in commands if args[:5] == ["hermes", "-p", role, "config", "set"]]
+            if role in ("architect", "coordinator"):
+                changes = [args for args in changes if not args[0].startswith("platform_toolsets.")]
+            self.assertEqual(
+                [["memory.memory_enabled", "false"], ["memory.user_profile_enabled", "false"]],
+                changes,
+            )
         for config, original in safeguards.items():
             self.assertEqual(original, config.read_bytes())
 

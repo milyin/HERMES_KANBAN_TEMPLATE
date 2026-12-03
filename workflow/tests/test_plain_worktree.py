@@ -108,18 +108,20 @@ class PlainWorktreeTest(unittest.TestCase):
         self.git(self.source, "update-ref", "refs/remotes/origin/main", self.start)
         self.git(self.source, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
 
-    def run_developer(self, *, deliverable="other", pr_url=None, verification_checkout=None, guidance=None):
+    def run_developer(self, *, deliverable="other", pr_url=None, verification_checkout=None, guidance=()):
         kanban.save(self.run_dir / "intake.json", {"instruction": "Implement the test change.", "deliverable": deliverable})
         client = MagicMock()
         client.completed = {"turn": {"status": "completed"}}
         client.messages = {}
+        kanban.save(self.run_dir.parent.parent / "thread.json", {"thread_id": "old-thread", "cwd": "/old/workspace"})
 
         def finish_test(cwd, model, instruction):
             self.assertEqual(self.workspace, cwd)
             self.assertIn(self.branch, instruction)
             self.assertIn("AGENTS.md", instruction)
+            for text in guidance:
+                self.assertIn(text, instruction)
             if guidance:
-                self.assertIn(guidance, instruction)
                 self.assertNotIn("Uncommitted draft", instruction)
             self.assertEqual("Explicit project instructions.\n", (cwd / "AGENTS.md").read_text())
             (cwd / "message.txt").write_text("tested change\n")
@@ -132,13 +134,13 @@ class PlainWorktreeTest(unittest.TestCase):
             })
             return "turn"
 
-        def open_thread(_client, _cwd, _model, _previous, *, permissions=None):
+        def open_thread(_cwd, _model, *, permissions=None):
             client.permission_profile = permissions
             return "thread"
 
         client.start_turn.side_effect = finish_test
+        client.open_thread.side_effect = open_thread
         with patch.object(kanban, "app_server", return_value=nullcontext((client, None))), \
-                patch.object(kanban, "resume_or_start", side_effect=open_thread), \
                 patch.object(kanban, "wait_for_handoff", return_value=False):
             return self.invoke("run")
 
@@ -170,10 +172,12 @@ class PlainWorktreeTest(unittest.TestCase):
         self.assertIn(" connect ", prepared["operator_command"])
         prompts = self.root / "workprompts"
         workprompts.initialize(prompts, templates={"developer": "Run the extra parser checks.\n"})
+        workprompts.edit_prompt(prompts, "developer", "The parser fixtures also exercise UTF-8 paths.\n", memory=True)
         workprompts.register(self.runtime, prompts)
         (prompts / "developer.md").write_text("Uncommitted draft\n")
-        result = self.run_developer(guidance="Run the extra parser checks.")
+        result = self.run_developer(guidance=("Run the extra parser checks.", "The parser fixtures also exercise UTF-8 paths."))
         self.assertEqual("ready", result["status"])
+        self.assertEqual("thread", kanban.load(self.run_dir.parent.parent / "thread.json")["thread_id"])
         evidence = result["metadata"]
         self.assertEqual(NATIVE_BRANCH, evidence["worktree_branch"])
         self.assertEqual(self.start, evidence["starting_head_sha"])

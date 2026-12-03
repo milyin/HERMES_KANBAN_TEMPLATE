@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-import stat
 import sys
 import tempfile
 import time
@@ -29,7 +28,7 @@ from role_evidence import archive_done, preserve_artifacts, referenced_attachmen
 
 
 TOOLSET = "hermes_kanban_role"
-WORKPROMPT_ACTIONS = {"workprompt-read", "workprompt-commit"}
+PROJECT_DOCUMENT_ACTIONS = {"workprompt-read", "workprompt-commit", "memory-read", "memory-commit"}
 ROLE_PROFILES = {"architect", "coordinator", "developer", "reviewer"}
 ARCHITECT = {"project", "document", "list", "show", "github", "previous-report",
              "comment", "create"}
@@ -812,25 +811,12 @@ def scheduled_revision(home, role):
     return value
 
 
-def scheduled_chat(home, root, slug, role, revision, instructions, env):
-    state_path = home / "kanban-workflow" / f"{role}-scheduled-session.json"
-    state = load(state_path)
+def scheduled_chat(home, root, role, revision, instructions, env):
     temporary_root = (home / "cache" / "scratch").resolve()
-    temporary_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if state is None:
-        context = Path(tempfile.mkdtemp(prefix="hermes-role-context-", dir=temporary_root))
-        state = {"cwd": str(context), "title": f"{slug}-{role}-scheduled-{context.name.rsplit('-', 1)[-1]}"}
-        save(state_path, state)
-    else:
-        context = Path(state["cwd"])
-    if (context.parent != temporary_root or context.is_relative_to(root)
-            or not context.name.startswith("hermes-role-context-") or context.resolve() != context
-            or any((parent / ".git").exists() for parent in context.parents)):
+    if (not temporary_root.is_relative_to(home) or temporary_root.is_relative_to(root)
+            or any((path / ".git").exists() for path in (temporary_root, *temporary_root.parents))):
         raise WorkflowError("The scheduled role requires an isolated working directory outside Git checkouts")
-    context.mkdir(mode=0o700, exist_ok=True)
-    info = context.stat()
-    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700 or any(context.iterdir()):
-        raise WorkflowError("The scheduled role working directory must be private and empty")
+    temporary_root.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     pin_path = scheduled_revision_path(home, role)
     pending = scheduled_revision(home, role)
@@ -838,14 +824,12 @@ def scheduled_chat(home, root, slug, role, revision, instructions, env):
         raise WorkflowError(f"The previous {role} pass did not confirm completion at {pending}. "
                             f"Verify that it stopped before clearing {pin_path}")
     save(pin_path, revision)
-    session = (["--resume", state["session_id"]] if state.get("session_id")
-               else ["--continue", state["title"], "--create-if-missing"])
-    env["TERMINAL_CWD"] = str(context)
-    # On a gateway resume --in and the explicit tool flags check the owner's frozen policy.
-    output = command(["hermes", "-p", role, "chat", *session, "--in", str(context),
-                      "--toolsets", TOOLSET, "--skills", f"hermes-kanban-{role}",
-                      "--oneshot", "--format", "stream-json", "-q", instructions],
-                     cwd=context, env=env, timeout=900)
+    with tempfile.TemporaryDirectory(prefix="hermes-role-context-", dir=temporary_root) as directory:
+        context = Path(directory)
+        output = command(["hermes", "-p", role, "chat", "--in", str(context),
+                          "--toolsets", TOOLSET, "--skills", f"hermes-kanban-{role}",
+                          "--oneshot", "--format", "stream-json", "-q", instructions],
+                         cwd=context, env={**env, "TERMINAL_CWD": str(context)}, timeout=900)
     final = None
     for line in output.splitlines():
         if line.startswith("{"):
@@ -854,10 +838,6 @@ def scheduled_chat(home, root, slug, role, revision, instructions, env):
                 final = event
     if not final or final.get("exit_code") != 0 or not str(final.get("text") or "").strip():
         raise WorkflowError(f"The {role} session returned no completed result")
-    if session_id := final.get("session_id"):
-        if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", session_id):
-            raise WorkflowError(f"The {role} session returned an invalid session ID")
-        save(state_path, {**state, "session_id": session_id})
     pin_path.unlink()
     return final["text"].strip() + "\n"
 
@@ -901,7 +881,7 @@ def scheduled_run(role):
                "HERMES_KANBAN_APPROVED_SHA": revision}
         for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME"):
             env.pop(name, None)
-        content = scheduled_chat(home, root, manifest["slug"], role, revision, instructions[role], env)
+        content = scheduled_chat(home, root, role, revision, instructions[role], env)
         if role == "coordinator":
             if policy_and_revision()[1] != revision:
                 raise WorkflowError("The governing revision changed during the role pass; reconcile the board before rerunning")
@@ -991,12 +971,19 @@ def positive(value):
     return number
 
 
-def role_workprompt(args):
+def role_document(args):
     if args.role not in ROLE_PROFILES:
-        raise WorkflowError("Use the profile's own workprompt tool")
-    if args.action == "workprompt-read":
+        raise WorkflowError("Use the profile's own project document tool")
+    memory = args.action.startswith("memory-")
+    if args.action.endswith("-read"):
         snapshot = workprompt_snapshot(args.role)
-        return {**snapshot, "context": workprompt_context(snapshot)}
+        if snapshot["status"] == "ready":
+            if memory:
+                snapshot["text"] = snapshot["memory"]
+            else:
+                snapshot["context"] = workprompt_context(snapshot)
+            del snapshot["memory"]
+        return snapshot
     data = json.load(sys.stdin)
     if not isinstance(data, dict) or set(data) != {"content", "expected_revision"}:
         raise WorkflowError("Supply the replacement text and the revision returned by read")
@@ -1008,7 +995,7 @@ def role_workprompt(args):
         raise WorkflowError("No project workflow prompts repository is registered")
     from workprompts import edit_prompt
 
-    commit = edit_prompt(repository, args.role, content, expected_commit=revision)
+    commit = edit_prompt(repository, args.role, content, expected_commit=revision, memory=memory)
     return {"status": "committed", "profile": args.role, "revision": commit}
 
 
@@ -1016,7 +1003,7 @@ def parser():
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     cli.add_argument("--role", choices=sorted(ROLE_PROFILES | {"operator"}), default="operator")
     sub = cli.add_subparsers(dest="action", required=True)
-    for action in sorted(ARCHITECT | COORDINATOR | WORKPROMPT_ACTIONS | {"run", "retry-report"}):
+    for action in sorted(ARCHITECT | COORDINATOR | PROJECT_DOCUMENT_ACTIONS | {"run", "retry-report"}):
         p = sub.add_parser(action, allow_abbrev=False)
         if action in {"show", "attachments", "comment", "assign", "edit", "link", "specify", "promote",
                       "schedule", "unblock", "reopen-review", "escalate", "clear-escalation", "publish", "ready", "draft", "retarget", "merge", "archive"}:
@@ -1073,8 +1060,8 @@ def parser():
 
 def perform(args):
     action = args.action
-    if action in WORKPROMPT_ACTIONS:
-        return role_workprompt(args)
+    if action in PROJECT_DOCUMENT_ACTIONS:
+        return role_document(args)
     if args.role in {"developer", "reviewer"}:
         raise WorkflowError(f"The {args.role} role cannot perform {action}")
     allowed = {"architect": ARCHITECT, "coordinator": COORDINATOR}.get(args.role)

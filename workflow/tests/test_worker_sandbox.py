@@ -88,8 +88,7 @@ class WorkerSandboxTest(unittest.TestCase):
             lease = Mock()
             client = Mock(permission_profile="previous-profile")
             with patch.object(kanban, "hermes_home", return_value=home), \
-                    patch.object(kanban, "app_server", return_value=nullcontext((client, None))) as server, \
-                    patch.object(kanban, "resume_or_start", return_value="thread"):
+                    patch.object(kanban, "app_server", return_value=nullcontext((client, None))) as server:
                 with self.assertRaisesRegex(WorkflowError, "configured sandbox profile"):
                     kanban.run_codex(home, 1, {"cwd": str(workspace)}, "instruction", "model", home / "log", lease,
                                     sandbox=DEFAULT_POLICY)

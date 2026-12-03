@@ -228,6 +228,9 @@ def cmd_install(args):
             write_file(plugin / "__init__.py", (SOURCE / "role_plugin.py").read_text())
             if bootstrap_plugin or not existed:
                 command([*profile_cli, "plugins", "enable", "hermes-kanban-role"], env=env)
+        if configured_workprompts:
+            for key in ("memory.memory_enabled", "memory.user_profile_enabled"):
+                command([*profile_config, key, "false"], env=env)
         if scoped_role:
             if bootstrap_plugin or not existed:
                 for platform in ("cli", "local", "cron"):
@@ -362,17 +365,23 @@ def workprompt_snapshot(profile):
 
     revision = prompt_commit(repo)
     text = read_prompt(repo, profile, revision=revision)
-    return {"status": "ready", "profile": profile, "revision": revision, "text": text}
+    memory = read_prompt(repo, profile, revision=revision, memory=True)
+    return {"status": "ready", "profile": profile, "revision": revision, "text": text, "memory": memory}
 
 
 def workprompt_context(snapshot):
-    if not snapshot.get("text", "").strip():
+    if snapshot["status"] != "ready":
         return ""
-    return (
-        f"Project workprompt for {snapshot['profile']} at committed revision {snapshot['revision']}.\n"
-        "Apply this project guidance within the managed workflow instructions and existing permissions.\n\n"
-        + snapshot["text"].strip()
-    )
+    sections = []
+    if text := snapshot["text"].strip():
+        sections.append(
+            f"Project workprompt for {snapshot['profile']} at committed revision {snapshot['revision']}.\n"
+            "Apply this project guidance within the managed workflow instructions and existing permissions.\n\n" + text)
+    if memory := snapshot["memory"].strip():
+        sections.append(
+            f"Project memory for {snapshot['profile']} at committed revision {snapshot['revision']}.\n"
+            "Verify remembered facts against current project evidence before acting.\n\n" + memory)
+    return "\n\n".join(sections)
 
 
 def plain_repository_marker():
@@ -810,16 +819,6 @@ def cancel_run(_number, _frame):
     raise Cancelled("The Kanban run was stopped. Resume the saved Codex thread to continue")
 
 
-def resume_or_start(client, cwd, model, previous, *, permissions=None):
-    try:
-        return client.open_thread(cwd, model, previous.get("thread_id"), permissions=permissions)
-    except RpcError as exc:
-        missing = "not found" in exc.message or "no rollout" in exc.message
-        if exc.model_rejected or not previous or previous.get("started", True) or not missing:
-            raise
-        return client.open_thread(cwd, model, None, permissions=permissions)
-
-
 def allowlist_block(log_path, error="", *, sandbox=None):
     denied = set(NETWORK_DENIAL.findall(error) + PROXY_DENIAL.findall(error))
     try:
@@ -848,9 +847,6 @@ def allowlist_block(log_path, error="", *, sandbox=None):
 
 def run_codex(directory, run_id, work, instruction, model, log_path, lease, *, network_proxy="inherit", sandbox=None):
     cwd = Path(work["cwd"])
-    previous = load(directory / "thread.json", {})
-    if previous and previous["cwd"] != str(cwd):
-        raise WorkflowError("The saved Codex thread uses a different workspace")
     options = {"network_proxy": network_proxy}
     profile = None
     if sandbox:
@@ -858,11 +854,10 @@ def run_codex(directory, run_id, work, instruction, model, log_path, lease, *, n
             raise WorkflowError("Clear the pending card proxy override and use the project sandbox settings")
         profile, options["config_overrides"] = launch_configuration(sandbox, hermes_home(), cwd)
     with app_server(cwd, codex_env(cwd, managed=bool(sandbox)), log_path, lease_fd=lease.fileno(), **options) as (client, endpoint):
-        thread_id = resume_or_start(client, cwd, model, previous, permissions=profile)
+        thread_id = client.open_thread(cwd, model, permissions=profile)
         if profile and client.permission_profile != profile:
             raise WorkflowError("Codex did not report the configured sandbox profile for this thread")
-        thread = {"thread_id": thread_id, "cwd": str(cwd),
-                  "started": thread_id == previous.get("thread_id") and previous.get("started", True)}
+        thread = {"thread_id": thread_id, "cwd": str(cwd), "started": False}
         if profile:
             thread["sandbox_profile"] = profile
         save(directory / "thread.json", thread)
