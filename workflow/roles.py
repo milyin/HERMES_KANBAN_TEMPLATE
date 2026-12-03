@@ -144,6 +144,15 @@ def pull_request(url):
     return repository, number, data
 
 
+def quota_timestamp(value):
+    seconds = math.ceil(value)
+    try:
+        utc = datetime.fromtimestamp(seconds, timezone.utc).isoformat(timespec="seconds")
+    except (OverflowError, OSError, ValueError) as error:
+        raise WorkflowError("Codex returned an invalid quota timestamp") from error
+    return seconds, utc.replace("+00:00", "Z")
+
+
 def quota_windows(result, limit_id, checked_at, quota_policy="paced"):
     buckets = result.get("rateLimitsByLimitId") or {}
     limits = buckets.get(limit_id)
@@ -169,15 +178,19 @@ def quota_windows(result, limit_id, checked_at, quota_policy="paced"):
         if not (0 <= used <= 100 and 0 < seconds < math.inf and checked_at < reset <= checked_at + seconds + 2):
             raise WorkflowError(f"Codex quota window {name} is stale or invalid")
         elapsed = max(0, 100 * (1 - (reset - checked_at) / seconds))
-        catches_up_at = reset - seconds * ((100 - used) / 100)
+        catch_up = reset - seconds * ((100 - used) / 100)
+        resets_at, resets_at_utc = quota_timestamp(reset)
+        catches_up_at, catches_up_at_utc = quota_timestamp(catch_up)
         windows.append({"window": name, "used_percent": used, "elapsed_percent": round(elapsed, 2),
-                        "resets_at": reset, "catches_up_at": catches_up_at, "admitted": (
-                            used < 100 and (quota_policy == "exhaustion" or used == 0 or checked_at >= catches_up_at)
+                        "resets_at": resets_at, "resets_at_utc": resets_at_utc,
+                        "catches_up_at": catches_up_at, "catches_up_at_utc": catches_up_at_utc, "admitted": (
+                            used < 100 and (quota_policy == "exhaustion" or used == 0 or checked_at >= catch_up)
                         )})
     if not windows:
         raise WorkflowError("Codex returned no applicable quota windows")
+    latest = max(windows, key=lambda window: window["catches_up_at"])
     return {"admitted": all(window["admitted"] for window in windows),
-            "catches_up_at": max(window["catches_up_at"] for window in windows), "windows": windows}
+            "catches_up_at": latest["catches_up_at"], "catches_up_at_utc": latest["catches_up_at_utc"], "windows": windows}
 
 
 def read_quota():

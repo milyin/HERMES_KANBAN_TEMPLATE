@@ -105,6 +105,7 @@ class RolesTest(unittest.TestCase):
         self.assertFalse(quota["admitted"])
         self.assertEqual([640, 1720], [window["catches_up_at"] for window in quota["windows"]])
         self.assertEqual(1720, quota["catches_up_at"])
+        self.assertEqual("1970-01-01T00:28:40Z", quota["catches_up_at_utc"])
         exhaustion = roles.quota_windows(result, "codex", 1000, "exhaustion")
         self.assertTrue(exhaustion["admitted"])
         self.assertEqual(quota["catches_up_at"], exhaustion["catches_up_at"])
@@ -118,13 +119,27 @@ class RolesTest(unittest.TestCase):
         window = {"usedPercent": 33.25, "windowDurationMins": 1, "resetsAt": 2060}
         result = {"rateLimits": {"primary": window}}
         quota = roles.quota_windows(result, "codex", 2010)
-        self.assertAlmostEqual(2019.95, quota["catches_up_at"])
-        self.assertFalse(roles.quota_windows(result, "codex", quota["catches_up_at"] - 0.001)["admitted"])
-        self.assertTrue(roles.quota_windows(result, "codex", quota["catches_up_at"])["admitted"])
+        self.assertEqual(2020, quota["catches_up_at"])
+        self.assertFalse(roles.quota_windows(result, "codex", 2019.949)["admitted"])
+        self.assertTrue(roles.quota_windows(result, "codex", 2019.95)["admitted"])
         window["usedPercent"] = 100
+        window["resetsAt"] = 2060.75
         quota = roles.quota_windows(result, "codex", 2010, "exhaustion")
-        self.assertEqual(window["resetsAt"], quota["catches_up_at"])
+        self.assertEqual(2061, quota["catches_up_at"])
+        self.assertEqual(2061, quota["windows"][0]["resets_at"])
         self.assertFalse(quota["admitted"])
+
+    def test_quota_output_pairs_integer_unix_seconds_with_readable_utc_times(self):
+        result = {"rateLimits": {"primary": {"usedPercent": 8, "windowDurationMins": 10080, "resetsAt": 1796888773}}}
+        quota = roles.quota_windows(result, "codex", 1796322500)
+        window = quota["windows"][0]
+        for data in (quota, window):
+            self.assertIs(int, type(data["catches_up_at"]))
+            self.assertEqual(1796332357, data["catches_up_at"])
+            self.assertEqual("2026-12-03T21:12:37Z", data["catches_up_at_utc"])
+        self.assertIs(int, type(window["resets_at"]))
+        self.assertEqual(1796888773, window["resets_at"])
+        self.assertEqual("2026-12-10T07:46:13Z", window["resets_at_utc"])
 
     def test_quota_tool_only_requests_account_rate_limits(self):
         client = Mock(spec=["request"])
