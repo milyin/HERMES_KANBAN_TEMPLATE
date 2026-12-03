@@ -27,7 +27,7 @@ from project import (
 )
 from template_guard import protect_if_deployed
 from workprompts import prompt_commit, read_prompt, register as register_workprompts
-from workprompts import recorded_repository, registered_repository
+from workprompts import registered_repository
 from workspace_setup import (
     DEPLOYMENT_NAMES, ORIGIN_REFS, WORKPROMPTS_NAME, branch_name, clone_workspace, clone_workprompts, create_workspace,
     destination_key, github_clone_url, github_repository_name, publish_workprompts, workprompts_destination,
@@ -334,11 +334,6 @@ def check_managed_runtime(workspace, *, manifest):
             raise ValueError(f"Missing installed workflow file: {home / artifact}. Run ./install.sh init.")
 
 
-def workprompts_path(workspace, home):
-    current = recorded_repository(home)
-    return workprompts_destination(workspace, TEMPLATE, current or workspace.parent / WORKPROMPTS_NAME)
-
-
 def default_sandbox_policy():
     module_path = Path(__file__).resolve().parents[1] / "workflow" / "worker_sandbox.py"
     spec = importlib.util.spec_from_file_location("worker_sandbox", module_path)
@@ -355,7 +350,7 @@ def configure_workprompts(workspace, home, new_checkout=None):
         return workprompts_destination(workspace, TEMPLATE, current)
     if new_checkout is None:
         raise ValueError(f"No project workflow checkout is bound to the existing Hermes deployment at {home}")
-    destination = workprompts_path(workspace, home)
+    destination = workprompts_destination(workspace, TEMPLATE, workspace.parent / WORKPROMPTS_NAME)
     if destination != new_checkout:
         raise ValueError(f"The project workflow checkout must be at {destination}")
     validate_git_workspace(destination)
