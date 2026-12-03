@@ -71,9 +71,9 @@ The installer installs Hermes’s bundled `sdlc-review` skill for the reviewer a
 
 For local GitHub PR work, install `gh` with `sudo apt install gh`, sign in with `gh auth login`, and configure Git credentials with `gh auth setup-git`. The account needs access to the target GitHub repository and a writable head branch.
 
-Configure the worker sandbox in `.hermes-kanban-project-workflow/codex-sandbox.json`. To allow a required package registry, add its hostname with the value `"allow"` under `network.domains`, enable the network, and commit. Preview and apply that revision from the project shell before resuming the blocked card. The worker launcher translates the approved rules into a native Codex permission profile. [Project policy procedure](doc/PROJECT.md#apply-project-policy) · [Codex permission profiles](https://learn.chatgpt.com/docs/permissions)
+Configure the worker sandbox in `.hermes-kanban-project-workflow/codex-sandbox.json`. To allow a required package registry, add its hostname with the value `"allow"` under `network.domains`, enable the network, and save the file. The next worker launch reads those settings and translates them into a native Codex permission profile. Commit the edit for the project’s Git history. [Project settings](doc/PROJECT.md#edit-project-settings) · [Codex permission profiles](https://learn.chatgpt.com/docs/permissions)
 
-For App-authored publication, commit the App identity and its allowed repositories to `.hermes-kanban-project-workflow/github-app.json`. The installation host supplies the PEM key. [GitHub App setup](doc/GITHUB_APP.md)
+For App-authored publication, put the App identity and allowed repositories in `.hermes-kanban-project-workflow/github-app.json`. The publisher reads that file when it runs. The installation host supplies the PEM key. [GitHub App setup](doc/GITHUB_APP.md)
 
 ## 5. Run a card
 

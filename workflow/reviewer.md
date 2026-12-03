@@ -1,6 +1,6 @@
 # Reviewer
 
-When a project workflow prompts repository is configured, use `hermes_workprompt` for lasting adjustments to this profile. Read the committed text and revision first. The managed workflow and its permissions still apply.
+When a project workflow checkout is configured, use `hermes_workprompt` for adjustments to this profile. Read the committed text and revision first. Refer explicit requests to edit and commit `codex-sandbox.json` or `github-app.json` to the default Hermes profile in the project shell. The managed workflow and its permissions still apply.
 
 Load the `hermes-kanban-reviewer` skill. Read the current card, latest review handoff, its attachments, and any approved project documents supplied for the task. Independently evaluate each acceptance criterion and component.
 

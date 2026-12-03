@@ -424,7 +424,6 @@ class InstallRootLauncherTest(unittest.TestCase):
             for name in ("check_prerequisites", "check_hermes_features", "initialize_workflow", "hermes"):
                 stack.enter_context(patch.object(install, name))
             refresh = stack.enter_context(patch.object(install, "refresh_workflow"))
-            offer = stack.enter_context(patch.object(install, "offer_project_policy"))
             registration = stack.enter_context(patch.object(install, "register_workspace", side_effect=register_workspace))
             manifest_repos = stack.enter_context(patch.object(install, "prepare_repositories"))
 
@@ -450,7 +449,6 @@ class InstallRootLauncherTest(unittest.TestCase):
         prompts = workprompts.registered_repository(self.home)
         self.assertEqual(self.root / install.WORKPROMPTS_NAME, prompts)
         self.assertEqual(install.default_sandbox_policy(), json.loads(git(prompts, "show", "HEAD:codex-sandbox.json")))
-        offer.assert_called_once()
         self.assertTrue(self.launcher.is_file())
         self.assertTrue(self.update_launcher.is_file())
         self.assertFalse((self.home / install.FRESH_INSTALL_PENDING).exists())
@@ -465,7 +463,7 @@ class InstallRootLauncherTest(unittest.TestCase):
         workprompts.register(home, workflow)
         before = binding.read_bytes()
         with ExitStack() as stack:
-            for name in ("check_prerequisites", "check_hermes_features", "check_managed_runtime", "refresh_workflow", "offer_project_policy"):
+            for name in ("check_prerequisites", "check_hermes_features", "check_managed_runtime", "refresh_workflow"):
                 stack.enter_context(patch.object(install, name))
             register = stack.enter_context(patch.object(install, "register_workspace"))
             protect = stack.enter_context(patch.object(install, "protect_if_deployed"))
@@ -547,7 +545,7 @@ class InstallRootLauncherTest(unittest.TestCase):
                 self.launcher.unlink(missing_ok=True)
                 self.update_launcher.unlink(missing_ok=True)
                 for name in ("check_prerequisites", "check_hermes_features", "validate_workspace", "initialize_workflow",
-                             "prepare_repositories", "refresh_workflow", "check_managed_runtime", "hermes", "register", "offer_project_policy"):
+                             "prepare_repositories", "refresh_workflow", "check_managed_runtime", "hermes", "register"):
                     stack.enter_context(patch.object(install, name))
                 output = StringIO()
                 stack.enter_context(redirect_stdout(output))

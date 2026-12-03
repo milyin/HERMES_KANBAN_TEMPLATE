@@ -115,7 +115,7 @@ def publish_report(repository, name, content, *, config_path=None):
     if not isinstance(content, bytes) or not content:
         raise ValueError("Publish a non-empty Architect report")
 
-    config = github_app.load_config(config_path)
+    config = github_app.load_config(config_path, wiki_repository=repository)
     token = github_app.installation_token(config, repository, required_permissions=("contents",))
     url = f"https://github.com/{repository}.wiki.git"
     page_url = f"https://github.com/{repository}/wiki/{name.removesuffix('.md')}"

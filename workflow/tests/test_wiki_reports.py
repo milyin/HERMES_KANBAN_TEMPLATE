@@ -69,7 +69,7 @@ class WikiReportTest(unittest.TestCase):
                 patch.object(wiki_reports.github_app, "installation_token", return_value="app-token") as auth, \
                 patch.object(wiki_reports, "_network_git", side_effect=transport or self.offline):
             result = wiki_reports.publish_report(REPOSITORY, NAME, content, config_path=self.config_path)
-        load.assert_called_once_with(self.config_path)
+        load.assert_called_once_with(self.config_path, wiki_repository=REPOSITORY)
         auth.assert_called_once_with(CONFIG, REPOSITORY, required_permissions=("contents",))
         return result
 

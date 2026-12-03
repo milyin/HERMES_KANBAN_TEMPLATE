@@ -6,7 +6,7 @@ The Coordinator publishes verified work through a GitHub App installation. The s
 
 1. Create a GitHub App and install it on the selected publication repositories in your project manifest. Grant repository **Contents** and **Pull requests** read/write. Grant **Workflows** write if the project publishes changes under `.github/workflows/`.
 2. Keep the PEM private key on the host. The installed helper reads `$HERMES_KANBAN_HOME/kanban-workflow/credentials/github-app.pem` inside the project shell. Use a private directory (mode `0700`) and key (mode `0600`).
-3. Commit `github-app.json` in the root of `.hermes-kanban-project-workflow/`. It holds the App’s numeric ID, bot slug, and the repository allowlist. Add `wiki_repository` when the Architect should publish to an initialized GitHub wiki on one of those repositories.
+3. Save `github-app.json` in the root of the installed `.hermes-kanban-project-workflow/` checkout. It holds the App’s numeric ID, bot slug, and the repository allowlist. Add `wiki_repository` when the Architect should publish to an initialized GitHub wiki on one of those repositories.
 
 ```json
 {
@@ -17,7 +17,7 @@ The Coordinator publishes verified work through a GitHub App installation. The s
 }
 ```
 
-Preview and apply the committed settings using the [project policy procedure](PROJECT.md#apply-project-policy). The App’s GitHub installation grants, repository allowlist and project delivery rules all apply.
+The publisher reads the current `github-app.json` when it runs. Commit edits to record them in Git. The App’s GitHub installation grants, repository allowlist and project delivery rules all apply. [Project settings](PROJECT.md#edit-project-settings)
 
 In the new installation’s project shell, provision the key using its local source path.
 

@@ -91,14 +91,12 @@ class InstallRefreshTest(unittest.TestCase):
             context.enter_context(patch.object(install, "check_hermes_features"))
             context.enter_context(patch.object(install, "configure_workprompts"))
             context.enter_context(patch.object(install, "ensure_default_jobs"))
-            offer_policy = context.enter_context(patch.object(install, "offer_project_policy"))
             runner = context.enter_context(patch.object(install.subprocess, "run", side_effect=run_workflow))
             context.enter_context(patch.object(kanban.shutil, "which", return_value="/test/bin/tool"))
             command = context.enter_context(patch.object(kanban, "command", side_effect=hermes_command))
             context.enter_context(redirect_stdout(StringIO()))
             install.install(workspace, project, "update", True, False, "refs/remotes/origin/main")
         runner.assert_called_once()
-        offer_policy.assert_called_once_with(home, environment(workspace))
         self.assertEqual(4, command.call_count)
         for relative, content in saved.items():
             with self.subTest(path=relative):

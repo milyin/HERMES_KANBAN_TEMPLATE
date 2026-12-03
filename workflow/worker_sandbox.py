@@ -1,4 +1,4 @@
-"""Translate approved project sandbox data to a narrow Codex permission profile."""
+"""Translate project sandbox settings to a native Codex permission profile."""
 # Copyright (c) 2026
 
 from hashlib import sha256

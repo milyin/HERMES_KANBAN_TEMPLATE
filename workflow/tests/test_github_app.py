@@ -1,12 +1,16 @@
 # Copyright (c) 2026
 
+import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import github_app
+import wiki_reports
+import workprompts
 
 
 REPO = "example/component"
@@ -14,6 +18,82 @@ CONFIG = {"app_id": "123", "slug": "example-app", "repositories": [REPO]}
 
 
 class GitHubAppTest(unittest.TestCase):
+    def set_up_bound_project(self, root):
+        root = Path(root).resolve()
+        home = root / ".hermes-local"
+        checkout = workprompts.initialize(root / ".hermes-kanban-project-workflow")
+        workprompts.register(home, checkout)
+        settings = checkout / "github-app.json"
+        settings.write_text(json.dumps({**CONFIG, "wiki_repository": REPO}))
+        return home, settings
+
+    def test_explicit_legacy_config_remains_available_to_unbound_install(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {"HERMES_KANBAN_HOME": temporary}):
+            path = Path(temporary) / "explicit-config.json"
+            legacy = {**CONFIG, "private_key": str(path.with_suffix(".pem"))}
+            path.touch(mode=0o600)
+            path.write_text(json.dumps(legacy))
+            self.assertEqual(legacy, github_app.load_config(path))
+
+    def test_bound_install_does_not_fall_back_to_legacy_configs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home, settings = self.set_up_bound_project(temporary)
+            settings.unlink()
+            legacy = {**CONFIG, "private_key": str(home / "legacy.pem")}
+            deployed = home / "kanban-workflow/github-app.json"
+            explicit = home / "explicit-config.json"
+            for path in (deployed, explicit):
+                path.touch(mode=0o600)
+                path.write_text(json.dumps(legacy))
+            with patch.dict(os.environ, {"HERMES_KANBAN_HOME": str(home)}):
+                with self.assertRaisesRegex(ValueError, "has no github-app.json"):
+                    github_app.load_config(deployed)
+                with self.assertRaisesRegex(ValueError, "bound project workflow checkout"):
+                    github_app.load_config(explicit)
+
+    def test_bound_config_requires_private_credentials_outside_git(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home, settings = self.set_up_bound_project(temporary)
+            path = home / "kanban-workflow/github-app.json"
+            key = home / github_app.PROJECT_KEY
+            with self.assertRaisesRegex(ValueError, "host-only file"):
+                github_app.load_config(path)
+            key.parent.mkdir(mode=0o700)
+            key.touch()
+            key.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "mode 0600"):
+                github_app.load_config(path)
+            key.unlink()
+            repository_key = settings.with_suffix(".pem")
+            repository_key.touch(mode=0o600)
+            key.symlink_to(repository_key)
+            with self.assertRaisesRegex(ValueError, "regular file"):
+                github_app.load_config(path)
+            key.unlink()
+            os.link(repository_key, key)
+            with self.assertRaisesRegex(ValueError, "without hard links"):
+                github_app.load_config(path)
+            key.unlink()
+            key.touch(mode=0o600)
+            key.parent.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, "mode 0700"):
+                github_app.load_config(path)
+            key.parent.chmod(0o700)
+            self.assertEqual(str(key), github_app.load_config(path)["private_key"])
+            subprocess.run(["git", "init", "--quiet", "--template=", str(home.parent)], check=True)
+            with self.assertRaisesRegex(ValueError, "outside Git"):
+                github_app.load_config(path)
+
+    def test_bound_wiki_publisher_requires_current_opt_in_even_for_an_allowed_repo(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home, settings = self.set_up_bound_project(temporary)
+            path = home / "kanban-workflow/github-app.json"
+            settings.write_text(json.dumps(CONFIG))
+            with patch.object(github_app, "installation_token") as token:
+                with self.assertRaisesRegex(ValueError, "no longer configured"):
+                    wiki_reports.publish_report(REPO, "Architect-20261202T183000Z.md", b"Report", config_path=path)
+                token.assert_not_called()
+
     def test_requests_only_selected_repository_and_permissions(self):
         with patch.object(github_app, "sign", return_value="jwt"), patch.object(github_app, "api", side_effect=[
             {"slug": "example-app"},

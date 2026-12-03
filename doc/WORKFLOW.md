@@ -15,7 +15,7 @@ The board uses the selected source checkout as its default working directory. He
 | `developer` | Implements and tests the card in a dedicated Codex session. |
 | `reviewer` | Reviews the deliverable in native Hermes with a fixed model configured on the profile. |
 
-Each profile receives its own committed `<profile>.md` from the project workflow prompts checkout. Those instructions specialize the shared workflow within the role's existing permissions. For example, the Coordinator can adapt how it reports quota pressure and remains responsible for the flow of existing cards. A change to this shared responsibility belongs in the template. Role adaptations have their own Git history, independently of card branches and project memory.
+Each profile receives its committed `<profile>.md` from the installed project workflow checkout. Those instructions specialize the shared workflow within the role’s existing permissions. For example, the Coordinator can adapt how it reports quota pressure and remains responsible for the flow of existing cards. Changes to shared responsibilities belong in the template. Commit role adaptations to record them in the workflow checkout’s history. For sandbox or App settings, use the default Hermes profile from the project shell when you want Hermes to make and commit an explicit edit. [Project settings](PROJECT.md#edit-project-settings)
 
 The developer uses its configured Hermes model to manage Codex. For a new or resumed Codex turn, the launcher checks for a standalone `model: MODEL` line in the card description, then the operator's latest standalone `model: MODEL` comment, then the Codex default chosen during installation. An empty operator comment containing only `model:` clears the comment override. If Codex rejects an override, the launcher retries once with the configured default and reuses the saved thread when available.
 
@@ -62,7 +62,7 @@ If publication succeeds but References writeback fails, retry the writeback from
 
 For standalone deployments, the launcher returns the final evidence and relevant decisions from the operator’s conversation to the developer. The developer summarizes them in `kanban_request_review` with `reviewer="reviewer"`. For a PR, the launcher verifies the open PR and its final head commit and reports CI status for that revision. Pending CI is recorded in the handoff. For other tasks, the handoff identifies the deliverable and how to verify it. If the requested result is missing or intended changes exist only locally, the developer blocks with a concrete reason.
 
-If the Codex network allowlist rejects a hostname, the developer blocks the card and asks the operator to add the exact hostname to the project’s `codex-sandbox.json`, commit and apply the policy, then unblock the card.
+If the Codex network allowlist rejects a hostname, the Developer blocks the card and asks the operator to add the exact hostname to the installed workflow checkout’s `codex-sandbox.json`. After the operator saves the edit, the next worker launch reads the new settings. A running worker keeps its current permissions.
 
 The reviewer checks the final deliverable and evidence. A PR must be mergeable at the revision reviewed. For any Git workspace, the reviewer returns staged or unstaged changes, untracked files that Git does not ignore, and unpushed commits to the developer as concrete findings.
 

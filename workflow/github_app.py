@@ -71,7 +71,7 @@ def validate_project_config(config):
     if not isinstance(slug, str) or not APP_SLUG.fullmatch(slug):
         raise ValueError("Provide the GitHub App slug for its bot identity")
     if not isinstance(allowed, list) or not allowed or any(not valid_repo(repo) for repo in allowed):
-        raise ValueError("List the approved GitHub App repositories as owner/repo entries")
+        raise ValueError("List the GitHub App repositories as owner/repo entries")
     repositories = sorted({repo.casefold() for repo in allowed})
     if len(repositories) != len(allowed):
         raise ValueError("List each GitHub App repository once")
@@ -79,7 +79,7 @@ def validate_project_config(config):
     if "wiki_repository" in config:
         wiki = config["wiki_repository"]
         if not valid_repo(wiki) or wiki.casefold() not in repositories:
-            raise ValueError("The Architect Wiki repository must be in the approved GitHub App repository list")
+            raise ValueError("The Architect Wiki repository must be in the GitHub App repository list")
         result["wiki_repository"] = wiki.casefold()
     return result
 
@@ -111,20 +111,32 @@ def _project_key(home):
     return key
 
 
-def load_config(path=None):
-    host_only()
-    path = default_config() if path is None else Path(path).expanduser()
-    if path.name == "github-app.json" and path.parent.name == "kanban-workflow":
-        from project_policy import approved_policy
+def read_project_config(home):
+    from project_policy import read_project_setting
 
-        approved = approved_policy(path.parent.parent)
-        if approved is not None:
-            config = approved["github_app"]
-            if config is None:
-                raise ValueError("The approved project workflow policy has no GitHub App settings")
-            return {**config, "private_key": str(_project_key(path.parent.parent))}
+    config = read_project_setting(home, "github-app.json")
+    return None if config is None else validate_project_config(config)
+
+
+def load_config(path=None, *, wiki_repository=None):
+    host_only()
+    from project_policy import recorded_repository
+
+    default = default_config()
+    path = default if path is None else Path(path).expanduser()
+    runtime_path = path.name == "github-app.json" and path.parent.name == "kanban-workflow"
+    home = path.parent.parent if runtime_path else None
+    if home is not None and recorded_repository(home) is not None:
+        config = read_project_config(home)
+        if config is None:
+            raise ValueError("The bound project workflow checkout has no github-app.json. See doc/GITHUB_APP.md.")
+        if wiki_repository is not None and config.get("wiki_repository") != wiki_repository.casefold():
+            raise ValueError("The requested repository is no longer configured for Architect Wiki publication")
+        return {**config, "private_key": str(_project_key(home))}
+    if path != default and recorded_repository(default.parent.parent) is not None:
+        raise ValueError("Use github-app.json in the bound project workflow checkout for this deployment")
     if not path.is_file():
-        raise ValueError("GitHub App publication requires an approved project workflow policy. See doc/GITHUB_APP.md.")
+        raise ValueError("GitHub App publication requires configuration. See doc/GITHUB_APP.md.")
     try:
         config = json.loads(private_file(path).read_text(encoding="utf-8"))
     except json.JSONDecodeError:

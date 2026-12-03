@@ -14,8 +14,10 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import github_app
 import project
 import roles
+import workprompts
 from codex_session import WorkflowError
 
 
@@ -46,6 +48,21 @@ def reviewed_card():
 
 def wiki_settings(home, repository):
     roles.save(home / "kanban-workflow/architect-wiki.json", {"repository": repository})
+
+
+def project_app_settings(path, repository="example/shared", *, slug="workflow-app", wiki=True):
+    settings = {"app_id": "123", "slug": slug, "repositories": [repository]}
+    if wiki:
+        settings["wiki_repository"] = repository
+    roles.save(path, settings)
+
+
+def bound_app_settings(home):
+    repository = workprompts.initialize(home.parent / ".hermes-kanban-project-workflow")
+    workprompts.register(home, repository)
+    path = repository / "github-app.json"
+    project_app_settings(path)
+    return path
 
 
 class RolesTest(unittest.TestCase):
@@ -193,7 +210,8 @@ class RolesTest(unittest.TestCase):
             root.mkdir()
             with project.installation_lock(root, external=True) as home:
                 project.bind_workspace(root, home)
-            wiki_settings(home, "Example/Shared")
+            app_settings = bound_app_settings(home)
+            project_app_settings(app_settings, "Example/Shared")
             current = (manifest, HEAD)
             url = "https://github.com/example/shared/wiki/Architect-20261203T120000Z"
 
@@ -225,11 +243,11 @@ class RolesTest(unittest.TestCase):
                 publisher.side_effect = None
                 publisher.return_value = url
 
-                wiki_settings(home, "example/other")
+                project_app_settings(app_settings, "example/other")
                 current = (manifest, OLD_HEAD)
                 with self.assertRaisesRegex(WorkflowError, "receipt for the configured destination"):
                     roles.retry_report(path.name)
-                wiki_settings(home, "example/shared")
+                project_app_settings(app_settings)
                 path.write_bytes(b"edited")
                 with self.assertRaisesRegex(WorkflowError, "bytes do not match"):
                     roles.retry_report(path.name)
@@ -251,10 +269,10 @@ class RolesTest(unittest.TestCase):
             root.mkdir()
             with project.installation_lock(root, external=True) as home:
                 project.bind_workspace(root, home)
-            wiki_settings(home, "example/shared")
+            app_settings = bound_app_settings(home)
 
             def launch(*args, **kwargs):
-                (home / "kanban-workflow/architect-wiki.json").unlink()
+                app_settings.unlink()
                 return '{"type":"result","exit_code":0,"text":"Plan"}'
 
             with patch.object(roles, "hermes_home", return_value=home), \
@@ -313,41 +331,59 @@ class RolesTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "operator with mode 0600"):
                 roles.architect_wiki_repository(home)
 
-    def test_approved_project_app_supersedes_legacy_wiki_setting(self):
+    def test_bound_wiki_reads_live_app_settings_without_falling_back_to_legacy(self):
         with TemporaryDirectory() as temporary:
-            home = Path(temporary).resolve()
+            home = Path(temporary).resolve() / ".hermes-local"
             wiki_settings(home, "legacy/wiki")
-            with patch("project_policy.approved_policy", return_value={"github_app": {
-                "wiki_repository": "approved/wiki",
-            }}) as approved:
-                self.assertEqual("approved/wiki", roles.architect_wiki_repository(home))
-            approved.assert_called_once_with(home)
-            with patch("project_policy.approved_policy", return_value={"github_app": None}):
-                self.assertIsNone(roles.architect_wiki_repository(home))
-            with patch("project_policy.approved_policy", return_value=None):
-                self.assertEqual("legacy/wiki", roles.architect_wiki_repository(home))
+            self.assertEqual("legacy/wiki", roles.architect_wiki_repository(home))
+            path = bound_app_settings(home)
+            self.assertEqual("example/shared", roles.architect_wiki_repository(home))
+            project_app_settings(path, "Example/Other")
+            self.assertEqual("example/other", roles.architect_wiki_repository(home))
+            project_app_settings(path, wiki=False)
+            self.assertIsNone(roles.architect_wiki_repository(home))
+            path.write_text("{", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "valid JSON"):
+                roles.architect_wiki_repository(home)
+            path.unlink()
+            self.assertIsNone(roles.architect_wiki_repository(home))
 
-    def test_app_only_project_policy_keeps_the_default_worker_sandbox(self):
+    def test_app_only_project_settings_keep_the_default_worker_sandbox(self):
         import kanban
-        import project_policy
         import worker_sandbox
-        import workprompts
 
         with TemporaryDirectory() as temporary:
-            root = Path(temporary).resolve()
-            home = root / ".hermes-local"
-            repository = workprompts.initialize(root / ".hermes-kanban-project-workflow")
-            workprompts.register(home, repository)
-            roles.save(home / project_policy.RECEIPT, {
-                "version": 1,
-                "repository": str(repository),
-                "revision": workprompts.prompt_commit(repository),
-                "github_app": {"app_id": "123", "slug": "workflow-app", "repositories": ["example/project"]},
-                "sandbox": None,
-            })
+            home = Path(temporary).resolve() / ".hermes-local"
+            bound_app_settings(home)
             with patch.object(kanban, "hermes_home", return_value=home):
-                self.assertEqual({"revision": None, "policy": worker_sandbox.DEFAULT_POLICY},
-                                 kanban.approved_worker_sandbox())
+                self.assertEqual(worker_sandbox.DEFAULT_POLICY, kanban.worker_sandbox_policy())
+
+    def test_app_gh_cli_reads_bound_settings_again_on_each_command(self):
+        with TemporaryDirectory() as temporary:
+            home = Path(temporary).resolve() / ".hermes-local"
+            path = bound_app_settings(home)
+            key = home / github_app.PROJECT_KEY
+            key.parent.mkdir(mode=0o700)
+            key.touch(mode=0o600)
+
+            def invoke_cli(arguments):
+                with patch.object(sys, "argv", arguments[1:]):
+                    return github_app.main()
+
+            with patch.object(roles, "hermes_home", return_value=home), \
+                    patch.object(roles, "command", side_effect=invoke_cli), patch.object(github_app, "gh") as gh:
+                self.assertEqual(0, roles.app_gh("example/shared", "pr", "ready", "8"))
+                self.assertEqual("workflow-app", gh.call_args.args[0]["slug"])
+                self.assertEqual(str(key), gh.call_args.args[0]["private_key"])
+                project_app_settings(path, "example/other", slug="renamed-app")
+                self.assertEqual(0, roles.app_gh("example/other", "pr", "ready", "8"))
+                self.assertEqual("renamed-app", gh.call_args.args[0]["slug"])
+                self.assertEqual(["example/other"], gh.call_args.args[0]["repositories"])
+                path.unlink()
+                with patch("sys.stderr", new_callable=StringIO) as error:
+                    self.assertEqual(1, roles.app_gh("example/other", "pr", "ready", "8"))
+                self.assertIn("has no github-app.json", error.getvalue())
+                self.assertEqual(2, gh.call_count)
 
     def test_scheduled_role_uses_a_clean_context_outside_the_dirty_workspace(self):
         manifest = {**MANIFEST, "slug": "example"}

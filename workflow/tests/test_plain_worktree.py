@@ -132,9 +132,13 @@ class PlainWorktreeTest(unittest.TestCase):
             })
             return "turn"
 
+        def open_thread(_client, _cwd, _model, _previous, *, permissions=None):
+            client.permission_profile = permissions
+            return "thread"
+
         client.start_turn.side_effect = finish_test
         with patch.object(kanban, "app_server", return_value=nullcontext((client, None))), \
-                patch.object(kanban, "resume_or_start", return_value="thread"), \
+                patch.object(kanban, "resume_or_start", side_effect=open_thread), \
                 patch.object(kanban, "wait_for_handoff", return_value=False):
             return self.invoke("run")
 

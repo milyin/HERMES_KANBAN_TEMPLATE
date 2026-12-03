@@ -201,14 +201,6 @@ def refresh_workflow(workspace, env, models=None, codex_model=None):
                 staged.unlink(missing_ok=True)
 
 
-def offer_project_policy(home, env, *, interactive=False):
-    command = [str(home / "workflow-venv/bin/python"), str(home / "kanban-workflow/project_policy.py"),
-               "--home", str(home), "offer"]
-    if not interactive:
-        command.append("--non-interactive")
-    subprocess.run(command, env=env, check=True)
-
-
 def initialize_workflow(workspace, env):
     home = deployment_home(workspace)
     subprocess.run(["hermes", "-p", "default", "pm", "install"], cwd=workspace, env=env, check=True)
@@ -412,8 +404,6 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, 
             if not legacy:
                 configure_workprompts(workspace, home)
             refresh_workflow(workspace, env)
-            if not legacy:
-                offer_project_policy(home, env)
             launcher = install_root_launcher(workspace, home)
             install_root_launcher(workspace, home, script="update.sh")
             protect_if_deployed(TEMPLATE, workspace, home)
@@ -453,8 +443,6 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, 
         if manifest:
             prepare_repositories(workspace, manifest, clone=True)
         refresh_workflow(workspace, env, models, codex_model)
-        if not legacy:
-            offer_project_policy(home, env, interactive=not non_interactive)
         if manifest:
             pin = home / PROJECT_REF_FILE
             source = home / PROJECT_SOURCE_FILE
