@@ -11,6 +11,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from runtime_packages import CODE_ROOT, SKILL_ROOTS, managed_source, save_state
 from runtime_sources import capture_runtime
+from template_update import PENDING_REF, SOURCE_REF, verify_runtime_capture
 
 
 def git(root, *args):
@@ -121,9 +122,25 @@ class RuntimeSourcesTest(unittest.TestCase):
         self.assertEqual("Edit. Run `@LAUNCHER@ connect`.", git(self.template, "show", f"{revision}:workflow/developer.md"))
         self.assertEqual("new guidance", git(self.template, "show", f"{revision}:workflow/skills/developer/SKILL.md"))
         self.assertEqual("new plugin", git(self.template, "show", f"{revision}:workflow/role_plugin.py"))
-        write(self.home, self.staged_soul, f"Another edit. `{self.launcher}`\n")
-        with self.assertRaisesRegex(ValueError, "copies of workflow/developer.md differ"):
+        write(self.home, "profiles/coordinator/plugins/hermes-kanban-role/__init__.py", "another plugin edit\n")
+        with self.assertRaisesRegex(ValueError, "copies of workflow/role_plugin.py differ"):
             self.capture()
+
+    def test_pre_refresh_check_does_not_recapture_staged_soul_after_a_live_edit(self):
+        write(self.home, self.live_soul, f"Local guidance. Run `{self.launcher} prepare`.\n")
+        captured = self.capture()
+        self.assertNotEqual(self.baseline, captured)
+        self.assertEqual("Local guidance. Run `@LAUNCHER@ prepare`.",
+                         git(self.template, "show", f"{captured}:workflow/developer.md"))
+        git(self.template, "update-ref", SOURCE_REF, captured)
+        git(self.template, "update-ref", PENDING_REF, captured)
+
+        verify_runtime_capture(self.template, self.home)
+        self.assertEqual(f"Run `{self.launcher} prepare`.\n", (self.home / self.staged_soul).read_text())
+
+        write(self.home, self.live_soul, "Another live edit during the update.\n")
+        with self.assertRaisesRegex(ValueError, "uncaptured changes"):
+            verify_runtime_capture(self.template, self.home)
 
     def test_missing_and_linked_managed_files_require_reconciliation(self):
         path = self.home / self.runtime_roles
@@ -146,7 +163,7 @@ class RuntimeSourcesTest(unittest.TestCase):
         git(self.template, "commit", "-m", "Attempted refresh")
         attempted = git(self.template, "rev-parse", "HEAD")
         write(self.home, self.runtime_roles, "updated roles\n")
-        write(self.home, self.staged_soul, f"Updated `{self.launcher} prepare`.\n")
+        write(self.home, self.live_soul, f"Updated `{self.launcher} prepare`.\n")
         self.assertEqual(self.baseline, capture_runtime(self.template, self.home, self.baseline, also_installed=attempted))
         write(self.home, self.live_soul, f"Local `{self.launcher} prepare`.\n")
         revision = capture_runtime(self.template, self.home, self.baseline, also_installed=attempted)
