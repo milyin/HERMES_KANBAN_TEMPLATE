@@ -101,13 +101,46 @@ class RolesTest(unittest.TestCase):
             "primary": {"usedPercent": 40, "windowDurationMins": 60, "resetsAt": 2800},
             "secondary": {"usedPercent": 60, "windowDurationMins": 120, "resetsAt": 4600},
         }}}
-        self.assertFalse(roles.quota_windows(result, "codex", 1000)["admitted"])
-        self.assertTrue(roles.quota_windows(result, "codex", 1000, "exhaustion")["admitted"])
-        self.assertTrue(roles.quota_windows(result, "codex", 3000 - 750)["admitted"])
+        quota = roles.quota_windows(result, "codex", 1000)
+        self.assertFalse(quota["admitted"])
+        self.assertEqual([640, 1720], [window["catches_up_at"] for window in quota["windows"]])
+        self.assertEqual(1720, quota["catches_up_at"])
+        exhaustion = roles.quota_windows(result, "codex", 1000, "exhaustion")
+        self.assertTrue(exhaustion["admitted"])
+        self.assertEqual(quota["catches_up_at"], exhaustion["catches_up_at"])
+        self.assertTrue(roles.quota_windows(result, "codex", quota["catches_up_at"])["admitted"])
         with self.assertRaisesRegex(WorkflowError, "stale"):
             roles.quota_windows(result, "codex", 3000)
         with self.assertRaisesRegex(WorkflowError, "unavailable"):
             roles.quota_windows(result, "other-account", 1000)
+
+    def test_quota_catch_up_uses_precise_usage_and_includes_exhausted_windows(self):
+        window = {"usedPercent": 33.25, "windowDurationMins": 1, "resetsAt": 2060}
+        result = {"rateLimits": {"primary": window}}
+        quota = roles.quota_windows(result, "codex", 2010)
+        self.assertAlmostEqual(2019.95, quota["catches_up_at"])
+        self.assertFalse(roles.quota_windows(result, "codex", quota["catches_up_at"] - 0.001)["admitted"])
+        self.assertTrue(roles.quota_windows(result, "codex", quota["catches_up_at"])["admitted"])
+        window["usedPercent"] = 100
+        quota = roles.quota_windows(result, "codex", 2010, "exhaustion")
+        self.assertEqual(window["resetsAt"], quota["catches_up_at"])
+        self.assertFalse(quota["admitted"])
+
+    def test_quota_tool_only_requests_account_rate_limits(self):
+        client = Mock(spec=["request"])
+        client.request.return_value = {"rateLimits": {"primary": {
+            "usedPercent": 50, "windowDurationMins": 60, "resetsAt": 4000,
+        }}}
+        args = roles.parser().parse_args(["--role", "coordinator", "quota"])
+        with patch.object(roles, "workspace", return_value=Path("/test/workspace")), \
+                patch.object(roles, "codex_env", return_value={}), \
+                patch.object(roles, "app_server", return_value=nullcontext((client, None))), \
+                patch.object(roles, "policy", return_value={"quota_policy": "paced"}), \
+                patch.object(roles.time, "time", return_value=1500):
+            quota = roles.perform(args)
+        client.request.assert_called_once_with("account/rateLimits/read", {}, timeout=20)
+        self.assertEqual(2200, quota["catches_up_at"])
+        self.assertFalse(quota["admitted"])
 
     def test_dispatch_does_not_spawn_when_paused(self):
         args = roles.parser().parse_args(["dispatch"])

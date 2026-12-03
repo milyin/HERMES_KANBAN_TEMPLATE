@@ -165,16 +165,19 @@ def quota_windows(result, limit_id, checked_at, quota_policy="paced"):
         used, duration, reset = (window.get(key) for key in ("usedPercent", "windowDurationMins", "resetsAt"))
         if any(type(value) not in (int, float) or not math.isfinite(value) for value in (used, duration, reset)):
             raise WorkflowError(f"Codex quota window {name} has incomplete measurements")
-        if not (0 <= used <= 100 and duration > 0 and checked_at < reset <= checked_at + duration * 60 + 2):
+        seconds = duration * 60
+        if not (0 <= used <= 100 and 0 < seconds < math.inf and checked_at < reset <= checked_at + seconds + 2):
             raise WorkflowError(f"Codex quota window {name} is stale or invalid")
-        elapsed = max(0, 100 * (1 - (reset - checked_at) / (duration * 60)))
+        elapsed = max(0, 100 * (1 - (reset - checked_at) / seconds))
+        catches_up_at = reset - seconds * ((100 - used) / 100)
         windows.append({"window": name, "used_percent": used, "elapsed_percent": round(elapsed, 2),
-                        "resets_at": reset, "admitted": (
-                            used < 100 and (quota_policy == "exhaustion" or used <= elapsed)
+                        "resets_at": reset, "catches_up_at": catches_up_at, "admitted": (
+                            used < 100 and (quota_policy == "exhaustion" or used == 0 or checked_at >= catches_up_at)
                         )})
     if not windows:
         raise WorkflowError("Codex returned no applicable quota windows")
-    return {"admitted": all(window["admitted"] for window in windows), "windows": windows}
+    return {"admitted": all(window["admitted"] for window in windows),
+            "catches_up_at": max(window["catches_up_at"] for window in windows), "windows": windows}
 
 
 def read_quota():
