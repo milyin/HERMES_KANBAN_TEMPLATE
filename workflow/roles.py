@@ -815,7 +815,8 @@ def scheduled_revision(home, role):
 def scheduled_chat(home, root, slug, role, revision, instructions, env):
     state_path = home / "kanban-workflow" / f"{role}-scheduled-session.json"
     state = load(state_path)
-    temporary_root = Path(tempfile.gettempdir()).resolve()
+    temporary_root = (home / "cache" / "scratch").resolve()
+    temporary_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if state is None:
         context = Path(tempfile.mkdtemp(prefix="hermes-role-context-", dir=temporary_root))
         state = {"cwd": str(context), "title": f"{slug}-{role}-scheduled-{context.name.rsplit('-', 1)[-1]}"}
