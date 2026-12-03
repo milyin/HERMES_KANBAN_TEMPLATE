@@ -84,17 +84,23 @@ def validate_project_config(config):
     return result
 
 
-def _project_key(home):
+def project_key_location(home, *, create_directory=False):
     path = Path(home).resolve() / PROJECT_KEY
     directory = path.parent
+    if directory.parent.resolve() != directory.parent:
+        raise ValueError("Use the host runtime's own kanban-workflow directory for credentials")
+    if create_directory:
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        else:
+            directory.chmod(0o700)
     try:
         info = directory.lstat()
         if (directory.resolve() != directory or not stat.S_ISDIR(info.st_mode)
                 or info.st_uid != os.getuid() or info.st_mode & 0o077):
             raise ValueError("Use an owner-only host credentials directory with mode 0700")
-        key = private_file(path)
-        if key.stat().st_nlink != 1:
-            raise ValueError("Store the GitHub App key in a separate host-only file without hard links")
     except FileNotFoundError:
         raise ValueError(f"Store the GitHub App private key in the host-only file {path} (mode 0600)") from None
     try:
@@ -108,6 +114,17 @@ def _project_key(home):
         raise ValueError("Store the GitHub App private key outside Git repositories")
     if repository.returncode != 128 or b"not a git repository" not in repository.stderr:
         raise ValueError("Could not verify that the host key is outside Git")
+    return path
+
+
+def _project_key(home):
+    path = project_key_location(home)
+    try:
+        key = private_file(path)
+        if key.stat().st_nlink != 1:
+            raise ValueError("Store the GitHub App key in a separate host-only file without hard links")
+    except FileNotFoundError:
+        raise ValueError(f"Store the GitHub App private key in the host-only file {path} (mode 0600)") from None
     return key
 
 

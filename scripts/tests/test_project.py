@@ -275,6 +275,119 @@ class InstallerWizardTest(unittest.TestCase):
         self.assertIn("Finish the interrupted setup", self.run_installer(["check"], status=1)[-1])
 
 
+class GitHubAppWizardTest(unittest.TestCase):
+    settings = {"app_id": "123", "slug": "original-app", "repositories": ["example/workspace"],
+                "wiki_repository": "example/workspace"}
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        plan = Path(temp.name).resolve()
+        self.workspace = plan / "selected project"
+        checkout(self.workspace, "example/workspace")
+        self.home = plan / project.HOME_NAME
+        self.host_key = self.home / install.PROJECT_KEY
+        self.pem = plan / "local app-key.pem"
+
+    def choose(self, answers, *, current=None, has_key=False, manifest=None):
+        if has_key:
+            self.host_key.parent.mkdir(parents=True, exist_ok=True)
+            self.host_key.write_text("Existing key fixture")
+        out = StringIO()
+        with patch.object(install, "read_project_config", return_value=current), \
+                patch.object(install, "configure_github_app", return_value="a" * 40) as save, \
+                patch.object(install, "validate_private_key", return_value=self.pem) as validate, \
+                patch("builtins.input", side_effect=answers) as prompt, redirect_stdout(out):
+            install.select_github_app(self.workspace, self.home, manifest)
+        return prompt, save, validate, out.getvalue()
+
+    def test_skip_is_safe_default_with_or_without_existing_key(self):
+        prompt, save, validate, output = self.choose(("",))
+        self.assertIn("[skip]", prompt.call_args.args[0])
+        self.assertIn("publication is unavailable", output)
+        save.assert_not_called()
+        validate.assert_not_called()
+        prompt, save, validate, output = self.choose(("",), current=self.settings, has_key=True)
+        self.assertIn("[skip]", prompt.call_args.args[0])
+        self.assertNotIn("unavailable", output)
+        save.assert_not_called()
+        validate.assert_not_called()
+
+    def test_valid_existing_config_with_no_key_defaults_to_pem_import_only(self):
+        prompt, save, validate, output = self.choose(("", str(self.pem)), current=self.settings)
+        self.assertEqual(2, prompt.call_count)
+        self.assertIn("[import]", prompt.call_args_list[0].args[0])
+        self.assertIn("PEM path", prompt.call_args_list[1].args[0])
+        validate.assert_called_once_with(self.pem)
+        save.assert_called_once_with(self.home, self.settings, key_path=self.pem, key_only=True)
+        self.assertIn("Installed the GitHub App PEM", output)
+
+    def test_deferred_existing_key_import_makes_no_changes(self):
+        _, save, validate, output = self.choose(("", ""), current=self.settings)
+        save.assert_not_called()
+        validate.assert_not_called()
+        self.assertIn("publication is unavailable", output)
+
+    def test_configure_keeps_known_app_and_key_and_can_clear_wiki(self):
+        prompt, save, validate, _ = self.choose(("configure", "", "", "", "none", ""),
+                                                current=self.settings, has_key=True)
+        self.assertIn("[original-app]", prompt.call_args_list[2].args[0])
+        self.assertIn("[example/workspace]", prompt.call_args_list[3].args[0])
+        self.assertIn("[example/workspace]", prompt.call_args_list[4].args[0])
+        expected = {key: value for key, value in self.settings.items() if key != "wiki_repository"}
+        save.assert_called_once_with(self.home, expected, key_path=None, key_only=False)
+        validate.assert_not_called()
+
+    def test_replacing_configured_app_without_its_own_pem_skips_change(self):
+        _, save, validate, output = self.choose(("configure", "999", "another-app", "", "", ""),
+                                                 current=self.settings, has_key=True)
+        self.assertIn("A different App ID requires its own PEM", output)
+        save.assert_not_called()
+        validate.assert_not_called()
+        self.assertEqual("Existing key fixture", self.host_key.read_text())
+
+    def test_unreadable_config_offers_reconfigure_and_rejects_reuse_of_unknown_app_key(self):
+        self.host_key.parent.mkdir(parents=True)
+        self.host_key.write_text("Existing key fixture")
+        out, err = StringIO(), StringIO()
+        with patch.object(install, "read_project_config", side_effect=ValueError("Invalid JSON")), \
+                patch.object(install, "configure_github_app") as save, \
+                patch("builtins.input", side_effect=("configure", "456", "new-app", "", "", "")) as prompt, \
+                redirect_stdout(out), redirect_stderr(err):
+            install.select_github_app(self.workspace, self.home, None)
+        self.assertIn("Invalid JSON", err.getvalue())
+        self.assertIn("(create/configure/skip) [skip]", prompt.call_args_list[0].args[0])
+        self.assertNotIn("[123]", prompt.call_args_list[1].args[0])
+        self.assertIn("requires its own PEM", out.getvalue())
+        save.assert_not_called()
+        self.assertEqual("Existing key fixture", self.host_key.read_text())
+
+    def test_reconfiguring_same_app_accepts_a_new_pem(self):
+        _, save, validate, _ = self.choose(("configure", "", "", "", "", str(self.pem)),
+                                           current=self.settings, has_key=True)
+        validate.assert_called_once_with(self.pem)
+        save.assert_called_once_with(self.home, self.settings, key_path=self.pem, key_only=False)
+
+    def test_create_guides_browser_steps_and_saves_metadata_when_key_is_deferred(self):
+        prompt, save, validate, output = self.choose(("create", "456", "new-app", "", "", ""), manifest=MANIFEST)
+        self.assertIn("[example/component-fork, example/workspace]", prompt.call_args_list[3].args[0])
+        self.assertIn("https://github.com/settings/apps/new", output)
+        self.assertIn("Contents and Pull requests read/write", output)
+        self.assertIn("Turn off the webhook", output)
+        self.assertIn("Workflows write only", output)
+        self.assertIn("https://github.com/apps/new-app/installations/new", output)
+        self.assertIn("publication is unavailable", output)
+        validate.assert_not_called()
+        save.assert_called_once_with(self.home, {"app_id": "456", "slug": "new-app",
+                                                 "repositories": ["example/component-fork", "example/workspace"]},
+                                     key_path=None, key_only=False)
+
+    def test_plain_setup_suggests_github_origin(self):
+        prompt, save, _, _ = self.choose(("configure", "456", "new-app", "", "", ""))
+        self.assertIn("[example/workspace]", prompt.call_args_list[3].args[0])
+        save.assert_called_once()
+
+
 class DashboardSetupTest(unittest.TestCase):
     def test_prompts_for_ssh_with_an_optional_client_forwarding_port(self):
         for forwarded in ("", "9124"):
@@ -424,6 +537,7 @@ class InstallRootLauncherTest(unittest.TestCase):
             for name in ("check_prerequisites", "check_hermes_features", "initialize_workflow", "hermes"):
                 stack.enter_context(patch.object(install, name))
             refresh = stack.enter_context(patch.object(install, "refresh_workflow"))
+            app = stack.enter_context(patch.object(install, "select_github_app"))
             registration = stack.enter_context(patch.object(install, "register_workspace", side_effect=register_workspace))
             manifest_repos = stack.enter_context(patch.object(install, "prepare_repositories"))
 
@@ -439,6 +553,7 @@ class InstallRootLauncherTest(unittest.TestCase):
             install.install(self.workspace, None, "init", True, False, None, workprompts=workflow)
         registration.assert_called_once_with(self.workspace)
         cron.assert_called_once_with(self.workspace)
+        app.assert_not_called()
         self.assertIn("Created the Coordinator cron job.", output.getvalue())
         self.assertIn("Created the Architect cron job.", output.getvalue())
         self.assertIn("start it to run the scheduled jobs", output.getvalue())
@@ -453,6 +568,34 @@ class InstallRootLauncherTest(unittest.TestCase):
         self.assertTrue(self.update_launcher.is_file())
         self.assertFalse((self.home / install.FRESH_INSTALL_PENDING).exists())
 
+    def test_interactive_bound_init_offers_app_setup_before_workflow_or_jobs_start(self):
+        workflow = self.prepare_workflow_checkout()
+        checkout(self.workspace, "example/workspace")
+        with project.installation_lock(self.workspace, external=True) as home:
+            project.bind_workspace(self.workspace, home)
+            (home / project.PLAIN_REPOSITORY_FILE).write_text(json.dumps({
+                "slug": "workspace", "name": "Workspace", "board": "default",
+            }))
+            workprompts.register(home, workflow)
+        with ExitStack() as stack:
+            for name in ("check_prerequisites", "check_hermes_features", "initialize_workflow", "refresh_workflow",
+                         "register_workspace", "select_dashboard"):
+                stack.enter_context(patch.object(install, name))
+            stack.enter_context(patch.object(install, "model_settings", return_value=({}, "test-model")))
+            stack.enter_context(redirect_stdout(StringIO()))
+            app = stack.enter_context(patch.object(install, "select_github_app"))
+
+            def initialize(workspace, env):
+                app.assert_called_once_with(self.workspace, self.home, None)
+                self.assertEqual(self.workspace, workspace)
+                self.assertEqual(workflow, workprompts.registered_repository(self.home))
+
+            install.initialize_workflow.side_effect = initialize
+            jobs = stack.enter_context(patch.object(install, "configure_cron_jobs"))
+            install.install(self.workspace, None, "init", False, False, None)
+        app.assert_called_once_with(self.workspace, self.home, None)
+        jobs.assert_called_once_with(self.workspace)
+
     def test_update_refreshes_existing_plain_deployment_without_registering_board_again(self):
         git(self.workspace, "init", "-b", "main")
         with project.installation_lock(self.workspace, external=True) as home:
@@ -466,13 +609,15 @@ class InstallRootLauncherTest(unittest.TestCase):
             for name in ("check_prerequisites", "check_hermes_features", "check_managed_runtime", "refresh_workflow"):
                 stack.enter_context(patch.object(install, name))
             register = stack.enter_context(patch.object(install, "register_workspace"))
+            app = stack.enter_context(patch.object(install, "select_github_app"))
             protect = stack.enter_context(patch.object(install, "protect_if_deployed"))
             cron = stack.enter_context(patch.object(install, "ensure_default_jobs", return_value={
                 "coordinator": "reused", "architect": "created",
             }))
             output = stack.enter_context(redirect_stdout(StringIO()))
-            install.install(self.workspace, None, "update", True, False, None)
+            install.install(self.workspace, None, "update", False, False, None)
         register.assert_not_called()
+        app.assert_not_called()
         cron.assert_called_once_with(self.workspace)
         self.assertIn("Reused the Coordinator cron job.", output.getvalue())
         self.assertIn("Created the Architect cron job.", output.getvalue())

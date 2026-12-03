@@ -13,7 +13,12 @@ import sys
 import tempfile
 import sqlite3
 
+TEMPLATE = Path(__file__).resolve().parents[1]
+sys.path.insert(1, str(TEMPLATE / "workflow"))
+
 from cron_setup import ensure_default_jobs
+from github_app_setup import (PROJECT_KEY, configure_github_app, read_project_config, validate_private_key,
+                              validate_project_config)
 from hermes_dashboard import parse_port, read_dashboard_settings, ssh_defaults
 
 
@@ -34,7 +39,6 @@ from workspace_setup import (
 )
 
 
-TEMPLATE = Path(__file__).resolve().parents[1]
 FRESH_INSTALL_PENDING = Path("kanban-workflow/fresh-install-pending")
 ROLES = {
     "developer": "gpt-6.1-terra",
@@ -351,6 +355,126 @@ def configure_workprompts(workspace, home, new_checkout=None):
     return path
 
 
+def default_app_repositories(workspace, manifest):
+    if manifest:
+        targets = [manifest["workspace"], *manifest.get("repositories", [])]
+        return sorted({github_repo(target["url"]) for target in targets})
+    origin = run_git(workspace, "config", "--local", "--get", "remote.origin.url")
+    if origin.returncode == 0:
+        try:
+            return [github_repo(origin.stdout.rstrip("\n"))]
+        except ValueError:
+            pass
+    return []
+
+
+def select_github_app(workspace, home, manifest):
+    try:
+        current = read_project_config(home)
+    except (OSError, ValueError) as error:
+        print(f"Could not read the existing GitHub App settings. {error}", file=sys.stderr)
+        current = None
+    host_key = home / PROJECT_KEY
+    key_exists = host_key.exists() or host_key.is_symlink()
+    choices = ("create", "configure", "import", "skip") if current else ("create", "configure", "skip")
+    default = "import" if current and not key_exists else "skip"
+
+    def choice(value):
+        value = value.casefold()
+        if value == "keep":
+            value = "skip"
+        if value not in choices:
+            raise ValueError(f"Choose {'/'.join(choices)}.")
+        return value
+
+    action = ask(f"GitHub App for PR and report publication ({'/'.join(choices)})", default, choice)
+    if action == "skip":
+        if not current or not key_exists:
+            print("GitHub App publication is unavailable until App settings and a host PEM key are configured.")
+        return
+
+    if action == "import":
+        config = current
+    else:
+        print("GitHub App settings: https://github.com/settings/apps")
+        if action == "create":
+            print("Register the App in your browser: https://github.com/settings/apps/new")
+            print("For an organization, open its Settings, Developer settings, GitHub Apps.")
+            print("Use the project's GitHub repository URL as the Homepage URL.")
+            print("Registration guide: https://docs.github.com/en/apps/creating-github-apps/"
+                  "registering-a-github-app/registering-a-github-app")
+        print("Turn off the webhook. Grant Contents and Pull requests read/write under Repository permissions.")
+        print("Grant Workflows write only where the App publishes changes under .github/workflows/.")
+        defaults = current or {}
+        identity = defaults if action == "configure" else {}
+
+        def app_id(value):
+            if not re.fullmatch(r"[1-9][0-9]*", value) and value != identity.get("app_id"):
+                raise ValueError("Enter the numeric App ID from GitHub App settings.")
+            return value
+
+        def app_slug(value):
+            if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", value):
+                raise ValueError("Enter the App slug from its GitHub URL, without the [bot] suffix.")
+            return value
+
+        def repositories(value):
+            entries = re.split(r"[,\s]+", value.strip())
+            repos = [github_repo(entry) for entry in entries]
+            if len(set(repos)) != len(repos):
+                raise ValueError("List each GitHub repository once.")
+            return repos
+
+        config = {"app_id": ask("GitHub App ID (numeric)", identity.get("app_id", ""), app_id),
+                  "slug": ask("GitHub App slug (without [bot])", identity.get("slug", ""), app_slug)}
+        allowed = defaults.get("repositories") or default_app_repositories(workspace, manifest)
+        config["repositories"] = ask("GitHub repositories for App publication (owner/repo, comma-separated)",
+                                     ", ".join(allowed), repositories)
+
+        def wiki_repository(value):
+            if not value or value.casefold() == "none":
+                return None
+            repository = github_repo(value)
+            if repository not in config["repositories"]:
+                raise ValueError("Choose an App publication repository or enter none.")
+            return repository
+
+        wiki = ask("Architect Wiki repository (optional, enter none to clear)",
+                   defaults.get("wiki_repository", ""), wiki_repository)
+        if wiki:
+            config["wiki_repository"] = wiki
+        config = validate_project_config(config)
+        print(f"Install the App for the chosen repositories: https://github.com/apps/{config['slug']}/installations/new")
+        print(f"In Install App, select only these repositories: {', '.join(config['repositories'])}.")
+
+    replacing = key_exists and (current is None or config["app_id"] != current["app_id"])
+    if not key_exists or replacing or action == "import":
+        print("The Hermes host uses the PEM to request short-lived GitHub App installation tokens.")
+        print("In the App settings, open Credentials → Key pairs → New key. Enter the downloaded PEM's local path.")
+        print("Key guide: https://docs.github.com/en/apps/creating-github-apps/"
+              "authenticating-with-a-github-app/managing-private-keys-for-github-apps")
+    blank_action = "skip this change" if replacing else "keep current key" if key_exists else "defer"
+    key_path = ask(f"Local GitHub App PEM path (Enter to {blank_action})", "",
+                   lambda value: validate_private_key(Path(value).expanduser()) if value else None)
+    if key_path is None and (replacing or action == "import"):
+        if replacing:
+            print("A different App ID requires its own PEM. Kept the existing App settings and key.")
+        elif not key_exists:
+            print("GitHub App publication is unavailable until a host PEM key is installed.")
+        return
+    try:
+        revision = configure_github_app(home, config, key_path=key_path, key_only=action == "import")
+    except (OSError, ValueError) as error:
+        print(f"GitHub App setup could not finish. {error}", file=sys.stderr)
+        return
+    if action != "import":
+        print(f"GitHub App settings recorded locally at {revision}.")
+    if key_path is not None:
+        print("Installed the GitHub App PEM in the host credentials directory.")
+    elif not key_exists:
+        print("GitHub App publication is unavailable until a host PEM key is installed.")
+
+
 def check_deployment(workspace, manifest):
     check_managed_runtime(workspace, manifest=manifest)
     prompts = registered_repository(deployment_home(workspace))
@@ -429,6 +553,8 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, 
             env = check_prerequisites(workspace)
         if not legacy:
             configure_workprompts(workspace, home, workprompts)
+            if not non_interactive:
+                select_github_app(workspace, home, manifest)
         settings_file = home / "dashboard.env"
         settings = read_dashboard_settings(settings_file)
         settings_exist = settings_file.is_file()

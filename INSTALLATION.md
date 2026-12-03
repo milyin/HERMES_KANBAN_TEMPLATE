@@ -73,7 +73,7 @@ For local GitHub PR work, install `gh` with `sudo apt install gh`, sign in with 
 
 Configure the worker sandbox in `.hermes-kanban-project-workflow/codex-sandbox.json`. To allow a required package registry, add its hostname with the value `"allow"` under `network.domains`, enable the network, and save the file. The next worker launch reads those settings and translates them into a native Codex permission profile. Commit the edit for the project’s Git history. [Project settings](doc/PROJECT.md#edit-project-settings) · [Codex permission profiles](https://learn.chatgpt.com/docs/permissions)
 
-For App-authored publication, put the App identity and allowed repositories in `.hermes-kanban-project-workflow/github-app.json`. The publisher reads that file when it runs. The installation host supplies the PEM key. [GitHub App setup](doc/GITHUB_APP.md)
+For App-authored publication, use the optional App wizard during interactive setup. You can register a new App in your browser, configure one you already own, or skip setup. Rerun `./install.sh init` from the installed template checkout to open the wizard later and keep or change the current settings. `update` and non-interactive installation skip the wizard. The wizard commits public settings locally in `.hermes-kanban-project-workflow/github-app.json`. Give it the path to the PEM on the Hermes host, or defer the key until you need publication. [GitHub App setup](doc/GITHUB_APP.md)
 
 ## 5. Run a card
 

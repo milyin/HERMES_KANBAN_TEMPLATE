@@ -39,6 +39,8 @@ The developer launcher reads `codex-sandbox.json` when it starts a worker proces
 
 ### Publish Architect reports to a GitHub wiki
 
+Interactive `init` offers optional App setup, including when you rerun it on an existing installation. The wizard records the public App ID, slug and repository settings in the project workflow checkout’s local Git history. Provision the private key separately on each host. [GitHub App setup](GITHUB_APP.md)
+
 Set `wiki_repository` in the installed workflow checkout’s `github-app.json` and include that repository in `repositories`. The next publication reads the settings from that file. The App needs Contents write and the wiki must already be initialized. Keep the App private key on the host. [App setup guide](GITHUB_APP.md)
 
 The Architect returns the report as Markdown. The host runner saves it locally before publishing the page and its index. If publication fails, preserve the saved file and retry the same report through the operator’s `retry-report` command after resolving the reported failure.

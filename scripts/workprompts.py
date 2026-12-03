@@ -238,6 +238,35 @@ def edit_prompt(path, profile, content, *, expected_commit=None):
         return _commit_prompts(path, head, {name: desired}, f"Update {profile} work prompt")
 
 
+def commit_github_app(path, settings, *, key_installation):
+    """Commit the public settings locally, then finish the staged host key import."""
+    from github_app import validate_project_config
+
+    name = "github-app.json"
+    desired = (json.dumps(settings, indent=2) + "\n").encode("utf-8")
+    path = _checkout(path)
+    with _edit_lock(path):
+        head = _head(path)
+        if head is None:
+            raise ValueError("Initialize the project workflow repository before configuring its GitHub App")
+        _check_targets(path, head, (name,))
+        entry = _entry(path, head, name)
+        if entry:
+            stored = _git(path, "cat-file", "blob", entry[1]).stdout
+            try:
+                previous = validate_project_config(json.loads(stored))
+            except ValueError:
+                previous = None
+        else:
+            previous = None
+        with key_installation(previous) as install_key:
+            revision = head if previous == settings else _commit_prompts(
+                path, head, {name: desired}, "Configure project GitHub App",
+            )
+            install_key()
+            return revision
+
+
 def recorded_repository(runtime):
     runtime = Path(runtime).expanduser().resolve()
     marker = runtime / WORKPROMPTS_ROOT_FILE
