@@ -178,8 +178,8 @@ class ProjectHandoffTest(unittest.TestCase):
             return "turn"
 
         client.start_turn.side_effect = finish_test
+        client.open_thread.return_value = "thread"
         with patch.object(kanban, "app_server", return_value=contextlib.nullcontext((client, None))), \
-                patch.object(kanban, "resume_or_start", return_value="thread"), \
                 patch.object(kanban, "wait_for_handoff", return_value=False):
             code, result = self.invoke("run")
         self.assertEqual(code, 0)

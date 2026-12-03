@@ -28,11 +28,11 @@ Use a dedicated parent directory for each installation. The parent can be an ord
 
 Interactive setup can guide you through registering a GitHub App, configuring an existing App, or skipping App setup. Use an App for bot-authored PRs and reports. Basic Kanban work can run without one. [GitHub App setup](doc/GITHUB_APP.md)
 
-Project setup schedules the Coordinator every 15 minutes and the Architect daily at 09:00 in the deployment’s timezone. After authentication, run `hermes gateway run` from the project shell to process the schedules. Use `hermes -p default cron list` to see the jobs and their IDs.
+Project setup schedules the Coordinator every 15 minutes, the Architect daily at 09:00, and memory review for all four profiles nightly at 03:00 in the deployment’s timezone. After authentication, run `hermes gateway run` from the project shell to process the schedules. Use `hermes -p default cron list` to see the jobs and their IDs.
 
 Run `./update.sh` from the installation directory. The updater commits local edits to managed workflow files on an installation branch in `.hermes-kanban-workflow/`, merges the upstream branch, and installs the result. If Git reports a conflict, resolve it before running the updater again. Use `./update.sh --create-pr` to push the installation branch and open a pull request for its changes. From the same directory, run `./session.sh CARD_ID` to open a live or saved Codex session. Pass `--board BOARD` to override the bound board.
 
-Edit `codex-sandbox.json` and `github-app.json` in the installed `.hermes-kanban-project-workflow/` checkout. Hermes reads the current settings directly, and commits record their history. Sandbox edits take effect when the next worker launches. Project memory stays in `.hermes-local/`.
+Each automated role run starts a fresh conversation. The roles use `hermes_project_memory` to save durable project facts in their own `<profile>.memory.md` files in `.hermes-kanban-project-workflow/`. The tool commits each edit locally and the next run loads the committed notes. Push the project workflow repository when you want to share its commits. The same checkout holds `codex-sandbox.json` and `github-app.json`. New workers read the current sandbox settings.
 
 The [project deployment guide](doc/PROJECT.md) covers board binding, schedules, upgrades, and optional manifest-based installations. The [workflow specification](doc/WORKFLOW.md) describes card handoffs and release authority. The [installation guide](INSTALLATION.md) covers prerequisites, authentication and project setup.
 

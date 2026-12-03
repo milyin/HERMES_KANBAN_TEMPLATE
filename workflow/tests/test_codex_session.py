@@ -12,6 +12,12 @@ class HandoffHistoryTest(unittest.TestCase):
         self.client = CodexClient(None)
         self.client.thread_id = "thread"
 
+    def test_open_thread_starts_fresh_with_the_selected_permissions(self):
+        with patch.object(self.client, "request", return_value={"thread": {"id": "new-thread"}}) as request:
+            self.assertEqual("new-thread", self.client.open_thread(Path("/work"), "worker-model", permissions="sandbox"))
+        request.assert_called_once_with("thread/start", {
+            "cwd": "/work", "model": "worker-model", "approvalPolicy": "never", "permissions": "sandbox"})
+
     def test_handoff_requests_chat_summary_not_tool_output(self):
         initial = {"id": "initial", "items": [{"type": "userMessage", "content": [
             {"type": "text", "text": "internal worker instructions"}]}]}

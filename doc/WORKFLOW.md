@@ -17,7 +17,7 @@ The board uses the selected source checkout as its default working directory. He
 
 Each profile receives its committed `<profile>.md` from the installed project workflow checkout. Those instructions specialize the shared workflow within the role’s existing permissions. For example, the Coordinator can adapt how it reports quota pressure and remains responsible for the flow of existing cards. Changes to shared responsibilities belong in the template. Commit role adaptations to record them in the workflow checkout’s history. For sandbox or App settings, use the default Hermes profile from the project shell when you want Hermes to make and commit an explicit edit. [Project settings](PROJECT.md#edit-project-settings)
 
-The developer uses its configured Hermes model to manage Codex. For a new or resumed Codex turn, the launcher checks for a standalone `model: MODEL` line in the card description, then the operator's latest standalone `model: MODEL` comment, then the Codex default chosen during installation. An empty operator comment containing only `model:` clears the comment override. If Codex rejects an override, the launcher retries once with the configured default and reuses the saved thread when available.
+The developer uses its configured Hermes model to manage Codex. When launching a Codex run, the launcher checks for a standalone `model: MODEL` line in the card description, then the operator's latest standalone `model: MODEL` comment, then the Codex default chosen during installation. An empty operator comment containing only `model:` clears the comment override. If Codex rejects an override, the launcher retries once with the configured default.
 
 ## Intake and workspace
 
@@ -48,9 +48,9 @@ When the SDK also requires a change, declare it as a second PR component. The re
 
 ## Codex session and operator access
 
-The launcher starts a Codex app server on a private Unix socket for each developer run. It starts or resumes the card’s thread in the card’s workspace, then saves the thread ID as soon as it is available. The card shows one **Codex session** command. For a project installation, run `./session.sh CARD_ID` from the installation directory. It uses the bound board by default and accepts `--board BOARD`. It connects to the live server when available and resumes the saved thread once the worker releases the card lock. After workspace cleanup, the saved conversation opens read-only.
+The launcher starts a Codex app server on a private Unix socket for each developer run. It opens a fresh thread in the card’s workspace and gives Codex the current intake, project prompt, and developer memory. The card shows one **Codex session** command. For a project installation, run `./session.sh CARD_ID` from the installation directory. It uses the bound board by default and accepts `--board BOARD`. It connects to the live server when available and resumes the latest saved thread once the worker releases the card lock. After workspace cleanup, the saved conversation opens read-only.
 
-A live connection lets the operator watch, steer, or continue the conversation in the same thread. The launcher tracks when the operator attaches and exits. It keeps collecting events and delays the handoff until the operator has disconnected and all active turns have finished. It then closes the server before verifying the result. On cancellation the launcher interrupts the active turn. A supervisor stops the Codex process group when the launcher exits, including after a crash, and holds the card lock through cleanup. A retry, a review round, or a developer reassignment can resume the saved thread.
+A live connection lets the operator watch, steer, or continue the conversation in the same thread. The launcher tracks when the operator attaches and exits. It keeps collecting events and delays the handoff until the operator has disconnected and all active turns have finished. It then closes the server before verifying the result. On cancellation the launcher interrupts the active turn. A supervisor stops the Codex process group when the launcher exits, including after a crash, and holds the card lock through cleanup. A retry or review round starts a new thread using the existing card work and recorded feedback.
 
 ## Handoff and review
 
@@ -67,7 +67,7 @@ If the Codex network allowlist rejects a hostname, the Developer blocks the card
 The reviewer checks the final deliverable and evidence. A PR must be mergeable at the revision reviewed. For any Git workspace, the reviewer returns staged or unstaged changes, untracked files that Git does not ignore, and unpushed commits to the developer as concrete findings.
 
 - **Approved.** Call `kanban_complete`. A PR card is Done once it passes review.
-- **Fixable problem.** Call `kanban_request_changes` with specific findings. Hermes returns the card to the developer, which resumes the saved Codex thread.
+- **Fixable problem.** Call `kanban_request_changes` with specific findings. Hermes returns the card to the developer for a fresh run in the existing worktree.
 - **Unclear requirement or disputed decision.** Block the card with a specific question for the operator.
 
 ### Temporary PR bases

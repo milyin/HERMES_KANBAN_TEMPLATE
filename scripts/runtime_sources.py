@@ -130,11 +130,16 @@ def _check_generated(root, home):
         if _runtime_file(root, name) != _distribution_yaml(profile):
             raise ValueError(f"Generated runtime file {name} has changed or is missing. "
                              "Save any local edits separately and restore the installed version before updating.")
-    for profile in SCHEDULED:
-        name = f"scripts/hermes-kanban-{profile}.sh"
+    runners = {profile: ("run", profile) for profile in SCHEDULED}
+    runners["memory-refresh"] = ("refresh-memory",)
+    for job, arguments in runners.items():
+        name = f"scripts/hermes-kanban-{job}.sh"
+        content = _runtime_file(root, name)
+        if job == "memory-refresh" and content is None:
+            continue  # Older installations have no memory refresh launcher to compare.
         launcher = shlex.join([str(home / "workflow-venv/bin/python"), str(home / "kanban-workflow/roles.py"),
-                               "run", profile])
-        if _runtime_file(root, name) != f"#!/usr/bin/env bash\nset -euo pipefail\nexec {launcher}\n".encode():
+                               *arguments])
+        if content != f"#!/usr/bin/env bash\nset -euo pipefail\nexec {launcher}\n".encode():
             raise ValueError(f"Generated runtime file {name} has changed or is missing. "
                              "Save any local edits separately and restore the installed version before updating.")
 

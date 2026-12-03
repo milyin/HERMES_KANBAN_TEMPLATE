@@ -15,22 +15,23 @@ class CompletedHandoffTest(unittest.TestCase):
         client = MagicMock()
         client.completed = {"turn": {"status": "completed"}}
         client.start_turn.return_value = "turn"
+        client.open_thread.return_value = "thread"
         lease = MagicMock()
         with ExitStack() as stack:
             for name, replacement in (
-                ("load", MagicMock(return_value={})),
                 ("save", MagicMock()),
                 ("app_server", MagicMock(return_value=nullcontext((client, None)))),
-                ("resume_or_start", MagicMock(return_value="thread")),
                 ("wait_for_handoff", MagicMock(return_value=False)),
                 ("read_report", MagicMock(return_value={"status": "ready"})),
                 ("finish", finish),
             ):
                 stack.enter_context(patch.object(kanban, name, replacement))
-            return kanban.run_codex(
+            result = kanban.run_codex(
                 log_path.parent, 1, {"cwd": str(log_path.parent)},
                 "instruction", "model", log_path, lease,
             )
+            client.open_thread.assert_called_once_with(log_path.parent, "model", permissions=None)
+            return result
 
     def test_recovered_network_denial_does_not_override_verified_handoff(self):
         with tempfile.TemporaryDirectory() as directory:

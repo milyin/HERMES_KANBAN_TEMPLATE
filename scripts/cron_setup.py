@@ -11,6 +11,7 @@ from project import deployment_home, hermes
 DEFAULT_JOBS = (
     ("coordinator", "*/15 * * * *", "Kanban Coordinator"),
     ("architect", "0 9 * * *", "Kanban Architect"),
+    ("memory-refresh", "0 3 * * *", "Kanban Memory Refresh"),
 )
 
 
@@ -66,7 +67,7 @@ def _has_recurring_job(home, runner):
 
 
 def ensure_default_jobs(workspace):
-    """Create missing role schedules while the caller holds its deployment lock."""
+    """Create missing workflow schedules while the caller holds its deployment lock."""
     workspace = Path(workspace).resolve()
     home = deployment_home(workspace)
     scripts = home / "scripts"
@@ -82,8 +83,8 @@ def ensure_default_jobs(workspace):
             results[role] = "reused"
             continue
 
-        # The default scheduler owns the deployment's scripts directory. Each script
-        # invokes its named role against the bound project, and cron adds no agent turn.
+        # The default scheduler owns the deployment's scripts directory. The scripts
+        # invoke the relevant profiles against the bound project without an outer agent turn.
         # With no --timezone, Hermes uses its configured timezone or the host timezone.
         hermes(workspace, "cron", "create", schedule, "--script", runner.name, "--no-agent",
                "--name", name, "--deliver", "local", "--workdir", home.parent, profile="default")

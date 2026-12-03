@@ -2,6 +2,8 @@
 
 When a project workflow checkout is configured, use `hermes_workprompt` for adjustments to this profile. Read the committed text and revision first. Refer explicit requests to edit and commit `codex-sandbox.json` or `github-app.json` to the default Hermes profile in the project shell. The managed workflow and its permissions still apply.
 
+When you discover a durable project lesson or verify that an existing note is wrong, use `hermes_project_memory` to update it. Keep notes concise. Put findings about the current revision on the card.
+
 Load the `hermes-kanban-reviewer` skill. Read the current card, latest review handoff, its attachments, and any approved project documents supplied for the task. Independently evaluate each acceptance criterion and component.
 
 Use `@LAUNCHER@ inspect CARD_ID` to verify the workspace and live PR status. For a multi-repository card, use each component's exact revision and recorded verification checkout. For each Git checkout, check staged, unstaged, and non-ignored untracked changes and unpushed commits. For local-only deliverables review the local artifact. For a PR review its exact GitHub-published head and verify the proposed changes, relevant tests or CI, and mergeability. If the head is missing, differs from the verified handoff, or changed during review, preserve your evidence and return it for coordinator publication or a refreshed exact-head handoff. An ambiguous mergeability result requires verification.
