@@ -111,7 +111,8 @@ def _directory_exists(root, directory):
 
 def _sources(configured_workprompts):
     for profile in ROLES:
-        yield f"workflow/{profile}.md", (f"kanban-workflow/profiles/{profile}/SOUL.md", f"profiles/{profile}/SOUL.md")
+        # The installer regenerates its staging copy after capturing the active prompt.
+        yield f"workflow/{profile}.md", (f"profiles/{profile}/SOUL.md",)
     plugin_dirs = [f"profiles/{role}/plugins/hermes-kanban-role" for role in ROLES
                    if role in SCHEDULED or configured_workprompts]
     yield "workflow/role-plugin.yaml", tuple(f"{directory}/plugin.yaml" for directory in plugin_dirs)
