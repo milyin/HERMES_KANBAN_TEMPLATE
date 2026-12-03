@@ -166,7 +166,9 @@ If the first upgrade reports uncaptured package files, rerun `./update.sh`. The 
 
 If Git reports conflicts, the updater stops before refreshing the runtime. In `.hermes-kanban-workflow/`, use `git status` to identify the conflicting files, resolve them, stage the resolutions and commit the merge. Then run `./update.sh` again from the installation directory.
 
-From the installation directory, review the branch and push it when you want to open a pull request against the shared workflow branch. The example uses the standard `origin` remote.
+Run `./update.sh --create-pr` from the installation directory to publish the managed workflow changes after a successful refresh. The option uses the configured upstream branch as the PR base and the installation branch as the head. It prints the existing PR URL when that branch already has an open PR against the same base. It uses your Git credentials to push and requires a signed-in GitHub CLI (`gh`) to create the PR.
+
+To review and publish the branch separately, use Git from the installation directory. The example uses the standard `origin` remote.
 
 ```sh
 git -C .hermes-kanban-workflow branch --show-current
