@@ -116,4 +116,4 @@ Check that the card uses a linked checkout under the configured repository's `.w
 
 On the Hermes host, run `./session.sh CARD_ID` from the installation directory, alongside `env.sh` and `update.sh`. Setup and updates install this launcher. It uses the bound board unless you pass `--board BOARD`. It connects to the live Codex session or resumes the saved thread after the worker stops. If Hermes has cleaned up the original workspace, the saved conversation opens read-only. After the operator disconnects and Codex is idle, Hermes hands the result to `reviewer`. Review approval completes the card.
 
-Existing cards with `./workflow/session.sh CARD_ID` can still use that command from the workflow checkout. Set `HERMES_WORKFLOW_PYTHON` if you use a Python interpreter outside the installed workflow virtual environment.
+Set `HERMES_WORKFLOW_PYTHON` if the session launcher should use a Python interpreter outside the installed workflow virtual environment. Existing cards with `./workflow/session.sh CARD_ID` can still use that command from the workflow checkout.

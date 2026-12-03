@@ -1,6 +1,7 @@
 # Copyright (c) 2026
 
 import errno
+import json
 import os
 from pathlib import Path
 import pty
@@ -28,10 +29,12 @@ class BootstrapTest(unittest.TestCase):
         self.remote = self.area / "remote"
         self.remote.mkdir()
         self.receipt = self.area / "receipt"
+        self.update_receipt = self.area / "update-receipt"
         self.env = {
             **os.environ,
             "BOOTSTRAP_SCRIPT": str(BOOTSTRAP),
             "BOOTSTRAP_RECEIPT": str(self.receipt),
+            "BOOTSTRAP_UPDATE_RECEIPT": str(self.update_receipt),
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_COUNT": "1",
@@ -43,6 +46,11 @@ class BootstrapTest(unittest.TestCase):
         (self.remote / "install.sh").write_text(
             "#!/usr/bin/env bash\nset -eu\n[[ -t 0 ]]\n"
             "printf '%s\\n' \"$PWD\" \"$HERMES_INSTALL_PARENT\" \"$GIT_TERMINAL_PROMPT\" \"$@\" > \"$BOOTSTRAP_RECEIPT\"\n"
+        )
+        (self.remote / "update.sh").write_text(
+            '#!/usr/bin/env bash\nset -eu\n'
+            'printf "%s\\n" "$GIT_TERMINAL_PROMPT" "$@" > "$BOOTSTRAP_UPDATE_RECEIPT"\n'
+            'exit "${BOOTSTRAP_UPDATE_STATUS:-0}"\n'
         )
         (self.remote / ".gitignore").write_text("/.hermes-local/\n")
         (self.remote / "version").write_text("first\n")
@@ -181,6 +189,75 @@ class BootstrapTest(unittest.TestCase):
         self.assertIn("local changes", output)
         self.assertEqual((checkout / "version").read_text(), "local change\n")
         self.assertFalse(self.receipt.exists())
+
+    def bind_project(self, parent, *, manifest=False):
+        workspace = parent / "fixture-source"
+        workspace.mkdir()
+        settings = parent / ".hermes-local" / "kanban-workflow"
+        settings.mkdir(parents=True)
+        (settings / "workspace-root").write_text(f"{workspace}\n")
+        marker = "project-ref" if manifest else "plain-repository.json"
+        (settings / marker).write_text("refs/remotes/origin/main\n" if manifest else "{}\n")
+        return settings
+
+    def test_completed_managed_branch_uses_saved_upstream_before_the_installer(self):
+        parent = self.area / "completed managed deployment"
+        code, output = self.run_bootstrap("--parent", parent)
+        self.assertEqual(0, code, output)
+        self.assertFalse(self.update_receipt.exists())
+        self.bind_project(parent, manifest=True)
+        checkout = parent / TEMPLATE
+        branch = "hermes-local/completed-managed-deployment"
+        self.git(checkout, "switch", "-c", branch)
+        self.git(checkout, "commit", "--allow-empty", "-m", "Preserve local workflow edits")
+        head = self.git(checkout, "rev-parse", "HEAD")
+        self.git(checkout, "config", f"branch.{branch}.remote", "origin")
+        self.git(checkout, "config", f"branch.{branch}.merge", "refs/heads/main")
+        self.git(checkout, "config", "hermes.templateUpstream", json.dumps({
+            "remote": "origin", "source": f"refs/heads/{CURRENT}",
+            "tracking": f"refs/remotes/origin/{CURRENT}", "branch": branch,
+        }))
+
+        self.receipt.unlink()
+        code, output = self.run_bootstrap("--parent", parent)
+        self.assertEqual(0, code, output)
+        self.assertEqual(["0", "--deployment-root", str(parent)], self.update_receipt.read_text().splitlines())
+        self.assertEqual([str(parent), str(parent), "1"], self.receipt.read_text().splitlines())
+        self.assertEqual(head, self.git(checkout, "rev-parse", "HEAD"))
+
+        self.receipt.unlink()
+        self.update_receipt.unlink()
+        code, output = self.run_bootstrap("--parent", parent, "--ref", "main")
+        self.assertNotEqual(0, code, output)
+        self.assertIn(f"The existing template follows {CURRENT}", output)
+        self.assertFalse(self.update_receipt.exists())
+        self.assertFalse(self.receipt.exists())
+
+        self.env["BOOTSTRAP_UPDATE_STATUS"] = "17"
+        code, output = self.run_bootstrap("--parent", parent)
+        self.assertEqual(17, code, output)
+        self.assertTrue(self.update_receipt.is_file())
+        self.assertFalse(self.receipt.exists())
+
+    def test_completed_tracking_branch_delegates_but_pending_setup_fast_forwards(self):
+        parent = self.area / "bound tracking branch"
+        code, output = self.run_bootstrap("--parent", parent)
+        self.assertEqual(0, code, output)
+        settings = self.bind_project(parent)
+        (self.remote / "version").write_text("second\n")
+        self.commit("Second release")
+        checkout = parent / TEMPLATE
+        code, output = self.run_bootstrap("--parent", parent)
+        self.assertEqual(0, code, output)
+        self.assertEqual(["0", "--deployment-root", str(parent)], self.update_receipt.read_text().splitlines())
+        self.assertEqual("first\n", (checkout / "version").read_text())
+
+        self.update_receipt.unlink()
+        (settings / "fresh-install-pending").write_text("pending\n")
+        code, output = self.run_bootstrap("--parent", parent)
+        self.assertEqual(0, code, output)
+        self.assertFalse(self.update_receipt.exists())
+        self.assertEqual("second\n", (checkout / "version").read_text())
 
     def test_fresh_bootstrap_leaves_the_previous_checkout_in_place(self):
         parent = self.area / "previous installation"

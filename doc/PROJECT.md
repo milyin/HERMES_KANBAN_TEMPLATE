@@ -14,7 +14,7 @@ Setup checks for `developer.md`, `reviewer.md`, `coordinator.md`, `architect.md`
 
 Hermes reads each role’s committed prompt. For example, ask the Reviewer to remember a project-specific regression check. The Reviewer uses `hermes_workprompt` to read its own instructions and commit the edit. You can also edit the file and commit it yourself. From the installation directory, inspect its history with `git -C .hermes-kanban-project-workflow log -p -- reviewer.md`. Push subsequent role edits when you want to share them. Template updates preserve the project workflow prompts repository.
 
-The base profiles, managed skills and card workflow belong to the template. The deployment makes its tracked source files and their directories read-only during normal use. The operator's updater temporarily opens the directories for a fast-forward. Git metadata remains available to the updater. File modes protect against ordinary writes. The operating-system owner can change them. To promote a project adaptation into the shared workflow, review it in a separate development checkout of the template and distribute it through the usual update.
+The base profiles, managed skills and card workflow belong to the template. The deployment makes its tracked source files and their directories read-only during normal use. The updater opens the checkout for Git operations and leaves conflicts editable for the operator. File modes protect against ordinary writes. Use the installation branch to review and publish changes to managed workflow files.
 
 ### Edit project settings
 
@@ -156,7 +156,16 @@ From the installation root, run:
 ./update.sh
 ```
 
-The root launcher calls the template’s `update.sh`, which fast-forwards its current branch from the configured upstream and applies the managed files to the bound workspace. The update also installs or refreshes `session.sh` alongside `env.sh` and `update.sh` in the installation directory. To apply an already selected template revision directly, run `./install.sh update ../.hermes-kanban-project-workspace` from the template checkout.
+The updater copies edits to installed workflow helpers, managed profile instructions, skills and role plugins back to their source paths on a `hermes-local/<installation-name>` branch in `.hermes-kanban-workflow/`. It fetches the original upstream branch and merges it into the installation branch. The runtime refresh uses the resulting commit. The installation branch stays checked out so you can review and push its commits.
+
+If Git reports conflicts, the updater stops before refreshing the runtime. In `.hermes-kanban-workflow/`, use `git status` to identify the conflicting files, resolve them, stage the resolutions and commit the merge. Then run `./update.sh` again from the installation directory.
+
+From the installation directory, review the branch and push it when you want to open a pull request against the shared workflow branch. The example uses the standard `origin` remote.
+
+```sh
+git -C .hermes-kanban-workflow branch --show-current
+git -C .hermes-kanban-workflow push origin HEAD
+```
 
 `update` refreshes the installed workflow and distribution-owned role files. It preserves profile memory, local settings, credentials, the project registry, checkouts, and card history. Use `init` to create missing profiles or register added folders.
 
