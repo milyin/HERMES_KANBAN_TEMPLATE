@@ -41,16 +41,18 @@ deployed_workspace() {
 }
 
 main() {
-    local root= template workspace
+    local root= template workspace create_pr=false
     while (( $# )); do
         case $1 in
             --deployment-root)
                 [[ $# -ge 2 && -n $2 ]] || fail "--deployment-root requires a directory."
                 root=$2
                 shift 2 ;;
+            --create-pr) create_pr=true; shift ;;
             -h|--help)
-                printf 'Usage: update.sh [--deployment-root DIRECTORY]\n'
+                printf 'Usage: update.sh [--deployment-root DIRECTORY] [--create-pr]\n'
                 printf 'Merge upstream template changes and refresh the installed Hermes workflow.\n'
+                printf 'Use --create-pr to publish the merged local changes for review on GitHub.\n'
                 return ;;
             *) fail "Unknown option: $1" ;;
         esac
@@ -65,7 +67,10 @@ main() {
     fi
     require_clean_template
     workspace=$(deployed_workspace "$root")
-    exec python3 -B "$template/scripts/template_update.py" "$template" "$workspace"
+    if [[ $create_pr == true ]]; then
+        set -- --create-pr
+    fi
+    exec python3 -B "$template/scripts/template_update.py" "$template" "$workspace" "$@"
 }
 
 main "$@"

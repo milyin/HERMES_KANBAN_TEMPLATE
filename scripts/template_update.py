@@ -1,16 +1,18 @@
 """Merge published template changes and local runtime edits before refreshing Hermes."""
 # Copyright (c) 2026
 
+import argparse
 import fcntl
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
 
-from project import deployment_home, workspace_from_home
+from project import deployment_home, github_repo, workspace_from_home
 from template_guard import protect, protect_if_deployed, tracked_paths
 
 
@@ -120,7 +122,59 @@ def verify_runtime_capture(template, home):
                              "updated template before refreshing Hermes.")
 
 
-def run_update(template, workspace, home, *, legacy_entry):
+def publish_pull_request(template, upstream, installed, remote, source, branch):
+    diff = git(template, "diff", "--quiet", "--no-ext-diff", "--no-textconv", upstream, installed, "--", check=False)
+    if diff.returncode == 0:
+        print("No local workflow changes to publish.")
+        return
+    if diff.returncode != 1:
+        diff.check_returncode()
+
+    fetch_url = git(template, "remote", "get-url", remote).stdout.strip()
+    push_urls = git(template, "remote", "get-url", "--push", "--all", remote).stdout.splitlines()
+    urls = (fetch_url, *push_urls)
+    if not push_urls or any(not url.lower().startswith(("https://github.com/", "ssh://git@github.com/", "git@github.com:"))
+                            for url in urls):
+        raise ValueError("--create-pr requires a GitHub template remote.")
+    repository = github_repo(fetch_url)
+    if any(github_repo(url) != repository for url in push_urls):
+        raise ValueError("--create-pr requires matching GitHub fetch and push repositories.")
+    if not shutil.which("gh"):
+        raise ValueError("Install and sign in to the GitHub CLI (gh) to use --create-pr.")
+
+    base = source.removeprefix("refs/heads/")
+    if base == branch:
+        raise ValueError("--create-pr requires a different upstream and installation branch.")
+    options = ["--repo", f"github.com/{repository}", "--head", branch, "--base", base]
+    env = {**os.environ, "GH_PROMPT_DISABLED": "1"}
+
+    def gh(*args, body=None):
+        return subprocess.run(
+            ["gh", "pr", *args, *options], cwd=template, env=env, text=True,
+            capture_output=True, check=True, input=body,
+        ).stdout.strip()
+
+    def find_open_pr():
+        pull_requests = json.loads(gh("list", "--state", "open", "--json",
+                                     "url,baseRefName,headRefName,isCrossRepository"))
+        return next((pr["url"] for pr in pull_requests
+                     if pr["headRefName"] == branch and pr["baseRefName"] == base and not pr["isCrossRepository"]), None)
+
+    url = find_open_pr()
+    git(template, "push", "--no-follow-tags", "--", remote, f"{installed}:refs/heads/{branch}")
+    if url is None:
+        try:
+            url = gh("create", "--title", "Backport local Hermes Kanban workflow changes", "--body-file", "-",
+                     body="Bring the local managed workflow changes captured by ./update.sh into the shared template.")
+        except subprocess.CalledProcessError:
+            # GitHub may have created the PR before the CLI reported an error.
+            url = find_open_pr()
+            if url is None:
+                raise
+    print(f"Workflow pull request: {url}")
+
+
+def run_update(template, workspace, home, *, legacy_entry, create_pr=False):
     from runtime_sources import capture_runtime
 
     require_clean(template)
@@ -180,11 +234,18 @@ def run_update(template, workspace, home, *, legacy_entry):
     if revision(template) != installed:
         raise ValueError("The template changed while the installed Hermes workflow was refreshing.")
     git(template, "update-ref", "--stdin", data=f"update {SOURCE_REF} {installed}\ndelete {PENDING_REF} {installed}\n")
-    print(f"Installed template revision {installed[:12]} on {branch}.")
+    print(f"Installed template revision {installed[:12]} on {branch}.", flush=True)
+    if create_pr:
+        try:
+            publish_pull_request(template, upstream, installed, remote, source, branch)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            detail = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error)
+            print(f"Pull request creation failed after refreshing Hermes. {detail}", file=sys.stderr)
+            return 1
     return 0
 
 
-def update(template, workspace, *, legacy_entry=False):
+def update(template, workspace, *, legacy_entry=False, create_pr=False):
     template, workspace = Path(template).resolve(), Path(workspace).resolve()
     try:
         if Path(git(template, "rev-parse", "--show-toplevel").stdout.strip()).resolve() != template:
@@ -195,7 +256,7 @@ def update(template, workspace, *, legacy_entry=False):
         lock = git_path(template, "hermes-template-update.lock")
         with lock.open("a") as lease:
             fcntl.flock(lease, fcntl.LOCK_EX)
-            return run_update(template, workspace, home, legacy_entry=legacy_entry)
+            return run_update(template, workspace, home, legacy_entry=legacy_entry, create_pr=create_pr)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         if isinstance(error, subprocess.CalledProcessError) and error.stderr:
             detail = error.stderr.strip()
@@ -206,4 +267,9 @@ def update(template, workspace, *, legacy_entry=False):
 
 
 if __name__ == "__main__":
-    raise SystemExit(update(*sys.argv[1:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("template", type=Path)
+    parser.add_argument("workspace", type=Path)
+    parser.add_argument("--create-pr", action="store_true")
+    args = parser.parse_args()
+    raise SystemExit(update(args.template, args.workspace, create_pr=args.create_pr))

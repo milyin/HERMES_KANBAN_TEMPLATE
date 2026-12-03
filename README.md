@@ -30,7 +30,7 @@ Interactive setup can guide you through registering a GitHub App, configuring an
 
 Project setup schedules the Coordinator every 15 minutes and the Architect daily at 09:00 in the deployment’s timezone. After authentication, run `hermes gateway run` from the project shell to process the schedules. Use `hermes -p default cron list` to see the jobs and their IDs.
 
-Run `./update.sh` from the installation directory. The updater commits local edits to managed workflow files on an installation branch in `.hermes-kanban-workflow/`, merges the upstream branch, and installs the result. If Git reports a conflict, resolve it before running the updater again. You can push the installation branch to open a pull request. From the same directory, run `./session.sh CARD_ID` to open a live or saved Codex session. Pass `--board BOARD` to override the bound board.
+Run `./update.sh` from the installation directory. The updater commits local edits to managed workflow files on an installation branch in `.hermes-kanban-workflow/`, merges the upstream branch, and installs the result. If Git reports a conflict, resolve it before running the updater again. Use `./update.sh --create-pr` to push the installation branch and open a pull request for its changes. From the same directory, run `./session.sh CARD_ID` to open a live or saved Codex session. Pass `--board BOARD` to override the bound board.
 
 Edit `codex-sandbox.json` and `github-app.json` in the installed `.hermes-kanban-project-workflow/` checkout. Hermes reads the current settings directly, and commits record their history. Sandbox edits take effect when the next worker launches. Project memory stays in `.hermes-local/`.
 
