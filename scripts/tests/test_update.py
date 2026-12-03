@@ -293,6 +293,26 @@ class TemplateUpdateTest(unittest.TestCase):
         self.assertEqual(installed, self.git(self.template, "rev-parse", "refs/hermes/runtime-source"))
         self.assertEqual("", self.git(self.template, "for-each-ref", "refs/hermes/runtime-update-pending"))
 
+    def test_installer_preflight_refuses_to_refresh_uncaptured_runtime_changes(self):
+        runtime = self.runtime(self.template)
+        (runtime / "managed-source").write_text("extra local edit\n")
+        target = self.next_release()
+        self.git(self.template, "fetch", "origin")
+        self.git(self.template, "update-ref", "refs/hermes/runtime-source", self.old)
+        self.git(self.template, "update-ref", "refs/hermes/runtime-update-pending", target)
+
+        result = subprocess.run(
+            [sys.executable, "-B", "-c",
+             "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+             "from template_update import verify_runtime_capture; verify_runtime_capture(*map(Path, sys.argv[2:]))",
+             str(self.template / "scripts"), str(self.template), str(runtime)],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("uncaptured changes", result.stderr)
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual("extra local edit\n", (runtime / "managed-source").read_text())
+
     def test_legacy_fast_forward_capture_uses_original_head_as_its_parent(self):
         runtime = self.runtime(self.template)
         (runtime / "managed-source").write_text("old-runtime operator edit\n")

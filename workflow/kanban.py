@@ -46,6 +46,8 @@ PROXY_DENIAL = re.compile(
 
 
 def hermes_home():
+    if SOURCE.name == "code" and SOURCE.parent.name == "kanban-workflow":
+        return SOURCE.parent.parent
     if SOURCE.name == "kanban-workflow":
         return SOURCE.parent
     configured = os.environ.get("HERMES_KANBAN_HOME") or os.environ.get("HERMES_HOME")
@@ -162,6 +164,15 @@ def cmd_install(args):
         if not shutil.which(executable):
             raise WorkflowError(f"Install {executable} before installing the workflow")
     home = hermes_home()
+    installer_modules = SOURCE.parent / "scripts"
+    if not (installer_modules / "runtime_packages.py").is_file():
+        raise WorkflowError("Run install.sh from the workflow template checkout")
+    sys.path.insert(0, str(installer_modules))
+    try:
+        from runtime_packages import ROLES, deploy, prepare
+    finally:
+        sys.path.pop(0)
+    packages = prepare(SOURCE.parent, home)
     destination = home / "kanban-workflow"
     launcher = shlex.join([sys.executable, str(destination / "kanban.py")])
     env = {**os.environ, "HERMES_HOME": str(home)}
@@ -173,24 +184,14 @@ def cmd_install(args):
             write_file(codex_config, 'default_permissions = ":workspace"\n')
         if not (destination / CODEX_MODEL_FILE).exists():
             write_file(destination / CODEX_MODEL_FILE, args.codex_model.strip() + "\n")
-    for name in ("codex_session.py", "repository.py", "kanban.py", "github_app.py",
-                 "roles.py", "role_evidence.py", "publication.py", "wiki_reports.py", "references.py", "components.py",
-                 "worker_sandbox.py"):
-        write_file(destination / name, (SOURCE / name).read_text())
-    write_file(destination / "workprompts.py", (SOURCE.parent / "scripts" / "workprompts.py").read_text())
-
     profiles = {
-        "developer": ("Runs Codex for Kanban development tasks.", args.developer_model, args.provider),
-        "reviewer": ("Independently reviews Kanban deliverables.", args.reviewer_model,
-                     args.reviewer_provider or args.provider),
-        "coordinator": ("Coordinates the existing project backlog and releases.",
-                        args.coordinator_model or args.developer_model, args.provider),
-        "architect": ("Sets technical direction and reports to the operator.",
-                      args.architect_model or args.reviewer_model, args.provider),
+        "developer": (args.developer_model, args.provider),
+        "reviewer": (args.reviewer_model, args.reviewer_provider or args.provider),
+        "coordinator": (args.coordinator_model or args.developer_model, args.provider),
+        "architect": (args.architect_model or args.reviewer_model, args.provider),
     }
-    needs_lock = []
-    configured_workprompts = (destination / "workprompts-root").exists()
-    for profile, (description, model, provider) in profiles.items():
+    existing_profiles = set()
+    for profile, description in ROLES.items():
         directory = destination / "profiles" / profile
         write_file(directory / "distribution.yaml", (
             f"name: {profile}\nversion: 1.0.0\ndescription: {description}\n"
@@ -198,12 +199,17 @@ def cmd_install(args):
         ))
         text = (SOURCE / f"{profile}.md").read_text().replace("@LAUNCHER@", launcher)
         write_file(directory / "SOUL.md", text)
-        profile_home = home / "profiles" / profile
-        existed = (profile_home / "config.yaml").is_file()
+        if (home / "profiles" / profile / "config.yaml").is_file():
+            existing_profiles.add(profile)
         command(["hermes", "profile", "install", str(directory), "--force", "--yes"], env=env)
+
+    deploy(packages)
+    needs_lock = []
+    configured_workprompts = (destination / "workprompts-root").exists()
+    for profile, (model, provider) in profiles.items():
+        profile_home = home / "profiles" / profile
+        existed = profile in existing_profiles
         skill = f"hermes-kanban-{profile}"
-        template_skill = SOURCE / "skills" / profile / "SKILL.md"
-        write_file(profile_home / "skills" / skill / "SKILL.md", template_skill.read_text())
         if not managed_skill_locked(profile_home, skill):
             needs_lock.append((profile, profile_home, skill))
         profile_cli = ["hermes", "-p", profile]
