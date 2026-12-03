@@ -68,7 +68,7 @@ class WorkspaceSetupTest(unittest.TestCase):
         with patch.dict(os.environ, self.env), patch("builtins.input", side_effect=answers) as prompts:
             with redirect_stdout(out), redirect_stderr(err):
                 destination = workspace_setup.clone_workspace(
-                    self.parent, URL, install.select_download_ref, ask=install.ask,
+                    self.parent, URL, install.select_download_ref,
                 )
         return prompts, destination, out.getvalue(), err.getvalue()
 
@@ -86,9 +86,9 @@ class WorkspaceSetupTest(unittest.TestCase):
 
     def test_clones_workspace_and_checks_out_the_confirmed_feature_branch(self):
         self.push_origin(feature=True)
-        prompts, install_call, _, _ = self.run_wizard((REPO, "", "project/definition"), managed=False)
-        workspace = self.parent / "Project_Workspace"
-        self.assertIn(f"Project workspace destination [{workspace}]", prompts.call_args_list[-2].args[0])
+        prompts, install_call, _, _ = self.run_wizard((REPO, "project/definition"), managed=False)
+        workspace = self.parent / project.WORKSPACE_NAME
+        self.assertEqual(2, prompts.call_count)
         self.assertIn("Git branch to check out [main]", prompts.call_args_list[-1].args[0])
         self.assertEqual("project/definition", git(workspace, "branch", "--show-current"))
         self.assertEqual(FEATURE, git(workspace, "rev-parse", "--symbolic-full-name", "@{upstream}"))
@@ -98,27 +98,27 @@ class WorkspaceSetupTest(unittest.TestCase):
 
     def test_clones_plain_default_branch_without_scaffolding(self):
         self.push_origin()
-        prompts, install_call, _, _ = self.run_wizard(("clone", URL, "", ""))
+        prompts, install_call, _, _ = self.run_wizard(("clone", URL, ""))
         self.assertIn("Git branch to check out [main]", prompts.call_args_list[-1].args[0])
-        workspace = self.parent / "Project_Workspace"
+        workspace = self.parent / project.WORKSPACE_NAME
         self.assertEqual("main", git(workspace, "branch", "--show-current"))
         self.assertEqual("", git(workspace, "ls-files"))
         install_call.assert_called_once_with(workspace, None, "init", False, False, None, workprompts=None)
 
     def test_clones_empty_repository_without_branch_prompt(self):
-        prompts, install_call, output, _ = self.run_wizard((REPO, ""))
-        workspace = self.parent / "Project_Workspace"
-        self.assertEqual(2, prompts.call_count)
+        prompts, install_call, output, _ = self.run_wizard((REPO,))
+        workspace = self.parent / project.WORKSPACE_NAME
+        self.assertEqual(1, prompts.call_count)
         self.assertIn("has no branches yet", output)
         self.assertTrue((workspace / ".git").is_dir())
         install_call.assert_called_once_with(workspace, None, "init", False, False, None, workprompts=None)
 
-    def test_explicit_download_destination_reuses_empty_directory_and_allows_feature_choice(self):
+    def test_fixed_workspace_reuses_empty_directory_and_allows_feature_choice(self):
         self.push_origin(feature=True)
-        workspace = self.parent / "Alternate Workspace"
+        workspace = self.parent / project.WORKSPACE_NAME
         workspace.mkdir(mode=0o700)
 
-        prompts, install_call, _, _ = self.run_wizard((REPO, workspace.name, "project/definition"))
+        prompts, install_call, _, _ = self.run_wizard((REPO, "project/definition"))
 
         self.assertIn("Git branch to check out [main]", prompts.call_args_list[-1].args[0])
         self.assertEqual("project/definition", git(workspace, "branch", "--show-current"))
@@ -127,7 +127,7 @@ class WorkspaceSetupTest(unittest.TestCase):
 
     def test_matching_download_reuses_dirty_single_branch_checkout_and_fetches_new_default(self):
         source = self.push_origin(feature=True)
-        workspace = self.parent / "Project_Workspace"
+        workspace = self.parent / project.WORKSPACE_NAME
         with patch.dict(os.environ, self.env):
             git(self.parent, "clone", "--single-branch", "--branch", "main", URL, str(workspace))
         (workspace / "unfinished.txt").write_text("unfinished local work\n")
@@ -138,7 +138,7 @@ class WorkspaceSetupTest(unittest.TestCase):
         git(source, "push", str(self.bare), "main")
         git(self.bare, "symbolic-ref", "HEAD", "refs/heads/project/definition")
 
-        prompts, destination, output, _ = self.run_download(("", ""))
+        prompts, destination, output, _ = self.run_download(("",))
 
         self.assertEqual(workspace, destination)
         self.assertIn(f"Fetching origin branches in the existing checkout at {workspace}", output)
@@ -151,7 +151,7 @@ class WorkspaceSetupTest(unittest.TestCase):
 
     def test_clean_matching_checkout_can_switch_to_a_feature_without_ignore_rules(self):
         source = self.push_origin(feature=True)
-        workspace = self.parent / "Project_Workspace"
+        workspace = self.parent / project.WORKSPACE_NAME
         with patch.dict(os.environ, self.env):
             git(self.parent, "clone", "--single-branch", "--branch", "main", URL, str(workspace))
         git(workspace, "update-ref", "refs/remotes/origin/obsolete", "HEAD")
@@ -160,7 +160,7 @@ class WorkspaceSetupTest(unittest.TestCase):
         main_head = git(workspace, "rev-parse", "HEAD")
         self.assertFalse((workspace / ".gitignore").exists())
 
-        _, destination, output, _ = self.run_download(("", "project/definition"))
+        _, destination, output, _ = self.run_download(("project/definition",))
 
         self.assertEqual(workspace, destination)
         self.assertEqual("project/definition", git(workspace, "branch", "--show-current"), output)
@@ -172,12 +172,11 @@ class WorkspaceSetupTest(unittest.TestCase):
 
     def test_existing_feature_is_fast_forwarded_without_discarding_divergent_work(self):
         source = self.push_origin(feature=True)
-        checkout_name = "Project_Workspace"
-        workspace = self.parent / checkout_name
+        workspace = self.parent / project.WORKSPACE_NAME
         with patch.dict(os.environ, self.env):
             git(self.parent, "clone", "--single-branch", "--branch", "main", URL, str(workspace))
         git(workspace, "switch", "-c", "project/definition")
-        _, destination, _, _ = self.run_download(("", "project/definition"))
+        _, destination, _, _ = self.run_download(("project/definition",))
         self.assertEqual(workspace, destination)
         self.assertEqual(git(source, "rev-parse", "HEAD"), git(workspace, "rev-parse", "HEAD"))
 
@@ -191,7 +190,7 @@ class WorkspaceSetupTest(unittest.TestCase):
         git(source, "commit", "-am", "Advance the remote feature")
         git(source, "push", str(self.bare), "project/definition")
 
-        _, destination, output, _ = self.run_download(("", "project/definition"))
+        _, destination, output, _ = self.run_download(("project/definition",))
         self.assertEqual(workspace, destination)
 
         self.assertIn("has commits outside its fetched origin branch", output)
@@ -209,41 +208,42 @@ class WorkspaceSetupTest(unittest.TestCase):
         git(source, "add", "local-settings")
         git(source, "commit", "-m", "Track settings in the feature branch")
         git(source, "push", str(self.bare), "project/definition")
-        workspace = self.parent / "Project_Workspace"
+        workspace = self.parent / project.WORKSPACE_NAME
         with patch.dict(os.environ, self.env):
             git(self.parent, "clone", "--single-branch", "--branch", "main", URL, str(workspace))
         (workspace / "local-settings").write_text("user settings")
         self.assertEqual("", git(workspace, "status", "--porcelain"))
 
-        _, destination, output, _ = self.run_download(("", "project/definition"))
+        _, destination, output, _ = self.run_download(("project/definition",))
         self.assertEqual(workspace, destination)
 
         self.assertIn("would be overwritten", output)
         self.assertEqual("main", git(workspace, "branch", "--show-current"))
         self.assertEqual("user settings", (workspace / "local-settings").read_text())
 
-    def test_other_repository_and_nonempty_directory_are_never_overwritten(self):
+    def test_occupied_fixed_workspace_is_never_overwritten(self):
         self.push_origin(feature=True)
-        foreign = self.parent / "Project_Workspace"
-        checkout(foreign, "https://github.com/Other/Project_Workspace.git")
-        foreign_head = git(foreign, "rev-parse", "HEAD")
-        occupied = self.parent / "occupied"
-        occupied.mkdir()
-        (occupied / "keep").write_text("preserved")
-
-        prompts, destination, _, error = self.run_download((foreign.name, occupied.name, "nested/workspace", "", ""))
-
-        self.assertIn(f"Project workspace destination [{self.parent / 'Project_Workspace-2'}]",
-                      prompts.call_args_list[0].args[0])
-        self.assertIn("occupied by a different checkout or files", error)
-        self.assertIn(f"directly under {self.parent}", error)
-        self.assertEqual(foreign_head, git(foreign, "rev-parse", "HEAD"))
-        self.assertEqual("preserved", (occupied / "keep").read_text())
-        self.assertEqual(self.parent / "Project_Workspace-2", destination)
+        workspace = self.parent / project.WORKSPACE_NAME
+        for mode in ("files", "other Git repository"):
+            with self.subTest(mode=mode):
+                if mode == "files":
+                    workspace.mkdir()
+                    (workspace / "keep").write_text("preserved")
+                else:
+                    (workspace / "keep").unlink()
+                    checkout(workspace, "https://github.com/Other/Project_Workspace.git")
+                with self.assertRaisesRegex(ValueError, "occupied by a different checkout or files"):
+                    self.run_download(())
+                if mode == "files":
+                    self.assertEqual("preserved", (workspace / "keep").read_text())
+                else:
+                    self.assertEqual("https://github.com/Other/Project_Workspace.git",
+                                     git(workspace, "config", "remote.origin.url"))
+                self.assertEqual([workspace], list(self.parent.glob(f"{project.WORKSPACE_NAME}*")))
 
     def test_declined_matching_checkout_is_excluded_before_download_inspects_it(self):
         self.push_origin(feature=True)
-        declined = self.parent / "Project_Workspace"
+        declined = self.parent / "Unbound Project Checkout"
         with patch.dict(os.environ, self.env):
             git(self.parent, "clone", "--branch", "project/definition", URL, str(declined))
         (declined / "AGENTS.md").write_text("operator's unfinished text")
@@ -252,16 +252,45 @@ class WorkspaceSetupTest(unittest.TestCase):
 
         with patch.object(workspace_setup, "validate_download_checkout",
                           wraps=workspace_setup.validate_download_checkout) as inspect:
-            prompts, install_call, _, error = self.run_wizard(("no", REPO, declined.name, "", ""))
+            prompts, install_call, _, error = self.run_wizard(("no", REPO, ""))
 
         self.assertTrue(all(call.args[0] != declined for call in inspect.call_args_list))
-        self.assertIn("Choose a different destination", error)
-        self.assertIn(f"Project workspace destination [{self.parent / 'Project_Workspace-2'}]",
-                      prompts.call_args_list[2].args[0])
+        self.assertEqual("", error)
+        self.assertIn("Git branch to check out", prompts.call_args_list[2].args[0])
         self.assertEqual(original_refs, git(declined, "for-each-ref"))
         self.assertFalse((declined / ".git" / "FETCH_HEAD").exists())
         self.assertEqual("operator's unfinished text", (declined / "AGENTS.md").read_text())
-        self.assertEqual(self.parent / "Project_Workspace-2", install_call.call_args.args[0])
+        self.assertEqual(self.parent / project.WORKSPACE_NAME, install_call.call_args.args[0])
+
+    def test_linked_source_import_has_its_own_git_directory_and_preserves_branch(self):
+        source = self.push_origin(feature=True)
+        linked = self.root / "linked checkout"
+        git(source, "worktree", "add", "-b", "local-feature", str(linked), "HEAD")
+        original = git(linked, "rev-parse", "HEAD")
+        (linked / "AGENTS.md").write_text("Uncommitted work in the linked checkout.\n")
+        with redirect_stdout(StringIO()):
+            destination = workspace_setup.import_workspace(self.parent, linked)
+        self.assertEqual(self.parent / project.WORKSPACE_NAME, destination)
+        self.assertEqual("local-feature", git(destination, "branch", "--show-current"))
+        self.assertEqual(original, git(destination, "rev-parse", "HEAD"))
+        self.assertEqual("Guidance on this branch.\n", (destination / "AGENTS.md").read_text())
+        self.assertEqual("Uncommitted work in the linked checkout.\n", (linked / "AGENTS.md").read_text())
+        self.assertEqual(str(destination / ".git"),
+                         git(destination, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        self.assertEqual(str(source / ".git"),
+                         git(linked, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+
+    def test_declined_fixed_workspace_is_not_refetched_or_replaced(self):
+        self.push_origin()
+        workspace = self.parent / project.WORKSPACE_NAME
+        with patch.dict(os.environ, self.env):
+            git(self.parent, "clone", URL, str(workspace))
+        original = git(workspace, "rev-parse", "HEAD")
+        _, install_call, _, error = self.run_wizard(("no", REPO), status=1)
+        self.assertIn("already contains a checkout", error)
+        self.assertFalse((workspace / ".git/FETCH_HEAD").exists())
+        self.assertEqual(original, git(workspace, "rev-parse", "HEAD"))
+        install_call.assert_not_called()
 
     def test_missing_trusted_ref_is_fetched_without_switching_workspace_checkout(self):
         self.push_origin(feature=True)
@@ -364,7 +393,7 @@ class WorkspaceSetupTest(unittest.TestCase):
 
         prompts, install_call, output, _ = self.run_wizard(("create", REPO, "", "yes"), gh=gh)
         self.assertIn("The initial empty commit gives Git a starting point", output)
-        workspace = self.parent / "Project_Workspace"
+        workspace = self.parent / project.WORKSPACE_NAME
         self.assertIn(f"Create private GitHub repository {REPO}", prompts.call_args_list[-1].args[0])
         self.assertEqual([[
             "gh", "repo", "create", REPO, "--private", "--source", str(workspace), "--remote", "origin", "--push",
@@ -384,7 +413,7 @@ class WorkspaceSetupTest(unittest.TestCase):
 
         _, install_call, _, error = self.run_wizard(("create", REPO, "", "yes"), status=1, gh=gh)
         self.assertIn(f"already bound to {existing}", error)
-        self.assertFalse((self.parent / "Project_Workspace").exists())
+        self.assertFalse((self.parent / project.WORKSPACE_NAME).exists())
         self.assertEqual("", git(self.bare, "for-each-ref"))
         install_call.assert_not_called()
 

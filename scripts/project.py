@@ -15,6 +15,7 @@ import tempfile
 
 MANIFEST_FILE = "hermes-project.json"
 HOME_NAME = ".hermes-local"
+WORKSPACE_NAME = ".hermes-kanban-project-workspace"
 PROJECT_REF_FILE = Path("kanban-workflow/project-ref")
 PROJECT_SOURCE_FILE = Path("kanban-workflow/project-source")
 PROJECT_ADOPTION_FILE = Path("kanban-workflow/project-adoption.json")
@@ -547,7 +548,16 @@ def register_workspace(workspace):
         pin = home / PROJECT_REF_FILE
         if pin.exists() or pin.is_symlink():
             raise ValueError(f"Hermes runtime {home} already uses a trusted project manifest")
-        name = " ".join(workspace.name.split()) or "Repository"
+        project_name = workspace.name
+        if project_name == WORKSPACE_NAME:
+            origin = run_git(workspace, "config", "--local", "--get", "remote.origin.url")
+            github = GITHUB_REPO.fullmatch(origin.stdout.strip())
+            if github:
+                project_name = github[1].split("/")[-1].removesuffix(".git")
+            else:
+                source = run_git(workspace, "config", "--local", "--get", "hermes.workspaceSourceName")
+                project_name = source.stdout.strip() or workspace.parent.name
+        name = " ".join(project_name.split()) or "Repository"
         if name.startswith("-"):
             name = f"Repository {name}"
         slug = re.sub(r"[^a-z0-9_-]+", "-", name.lower()).strip("-_")[:64] or "repository"

@@ -12,7 +12,8 @@ import unicodedata
 from urllib.parse import unquote, urlsplit
 
 from project import (
-    HOME_NAME, deployment_home, github_repo, run_git, require_dedicated_install_parent, validate_git_workspace,
+    HOME_NAME, WORKSPACE_NAME, deployment_home, github_repo, run_git, require_dedicated_install_parent,
+    validate_git_workspace,
 )
 
 
@@ -41,12 +42,13 @@ def github_repository_name(value):
     return without_git_suffix(value)
 
 
-def destination_for(parent, remote):
-    github_repo(remote)
-    destination = parent / without_git_suffix(remote).rsplit("/", 1)[1]
-    if destination_key(destination.name) in DEPLOYMENT_NAMES or destination.exists() or destination.is_symlink():
-        raise ValueError(f"The destination {destination} is taken. Select the existing checkout or choose another repository.")
-    require_dedicated_install_parent(deployment_home(destination, external=True))
+def workspace_destination(parent):
+    parent = Path(parent).resolve(strict=True)
+    require_dedicated_install_parent(parent / HOME_NAME)
+    destination = parent / WORKSPACE_NAME
+    if destination.is_symlink() or destination.exists() and not destination.is_dir():
+        raise ValueError(f"The workspace destination {destination} is occupied.")
+    deployment_home(destination, external=True)
     return destination
 
 
@@ -129,19 +131,6 @@ def validate_workprompts_checkout(checkout, source):
         raise ValueError(f"{checkout} must have origin {source}")
 
 
-def download_destination(parent, value, excluded):
-    path = Path(value).expanduser()
-    path = Path(os.path.abspath(parent / path))
-    if path.parent.resolve() != parent:
-        raise ValueError(f"Choose a destination directly under {parent}.")
-    destination = parent / path.name
-    if destination_key(destination.name) in excluded:
-        raise ValueError(f"Choose a different destination from {destination}.")
-    if destination.is_symlink() or destination.exists() and not destination.is_dir():
-        raise ValueError(f"The destination {destination} is taken.")
-    return destination
-
-
 def validate_download_checkout(checkout, url):
     validate_git_workspace(checkout)
     origin = run_git(checkout, "config", "--local", "--get", "remote.origin.url")
@@ -159,32 +148,6 @@ def destination_state(destination, url):
     except ValueError as error:
         raise ValueError(f"The destination {destination} is occupied by a different checkout or files.") from error
     return "checkout"
-
-
-def choose_download_destination(parent, url, ask, excluded, *, default, label, validate=None):
-    # Reserve exclusions by name before inspecting any candidate or its Git
-    # metadata. This also covers case-insensitive filesystems.
-    exclusions = {destination_key(Path(path).name) for path in excluded}
-    exclusions.add(destination_key(HOME_NAME))
-    def available(value):
-        destination = download_destination(parent, value, exclusions)
-        if validate is not None:
-            validate(destination)
-        return destination, destination_state(destination, url)
-
-    basename = default.name
-    try:
-        available(default)
-    except ValueError:
-        number = 2
-        while True:
-            suggestion = parent / f"{basename}-{number}"
-            if (destination_key(suggestion.name) not in exclusions and not suggestion.is_symlink()
-                    and not suggestion.exists()):
-                default = suggestion
-                break
-            number += 1
-    return ask(label, default, available) if ask else available(default)
 
 
 def fast_forwardable(checkout, local, remote):
@@ -272,15 +235,11 @@ def publish_download(checkout, destination, empty):
                 pass
 
 
-def clone_workspace(parent, url, select_ref, *, ask=None, excluded=()):
+def clone_workspace(parent, url, select_ref):
     repo = github_repo(url)
-    parent = Path(parent).resolve(strict=True)
-    require_dedicated_install_parent(parent / HOME_NAME)
-    default = parent / without_git_suffix(url).rsplit("/", 1)[1]
-    reserved = (*excluded, *DEPLOYMENT_NAMES)
-    destination, state = choose_download_destination(parent, url, ask, reserved, default=default,
-                                                     label="Project workspace destination")
-    deployment_home(destination, external=True)
+    destination = workspace_destination(parent)
+    state = destination_state(destination, url)
+    parent = destination.parent
     if state == "checkout":
         print(f"Fetching origin branches in the existing checkout at {destination}. Local work is preserved.")
         validate_download_checkout(destination, url)
@@ -302,6 +261,55 @@ def clone_workspace(parent, url, select_ref, *, ask=None, excluded=()):
         checkout = Path(temporary) / "repository"
         subprocess.run(["git", "clone", "--no-checkout", "--", url, str(checkout)], check=True)
         checkout_download_branch(checkout, destination, select_ref, fresh=True)
+        deployment_home(destination, external=True)
+        publish_download(checkout, destination, empty)
+    return destination
+
+
+def import_workspace(parent, source):
+    destination = workspace_destination(parent)
+    source = Path(source).resolve(strict=True)
+    validate_git_workspace(source)
+    if source == destination:
+        return destination
+    if source.is_relative_to(destination) or destination.is_relative_to(source):
+        raise ValueError("Choose a local Git workspace separate from the installation checkout.")
+    uri = source.as_uri()
+    if destination.exists() and any(destination.iterdir()):
+        validate_git_workspace(destination)
+        recorded = run_git(destination, "config", "--local", "--get", "hermes.workspaceSource")
+        if recorded.returncode or recorded.stdout.rstrip("\n") != uri:
+            raise ValueError(f"The workspace destination {destination} already contains a different checkout.")
+        return destination
+    empty = destination.lstat() if destination.exists() else None
+    print(f"Importing committed work into {destination}. Uncommitted changes stay at {source}.")
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".workspace-") as temporary:
+        checkout = Path(temporary) / "repository"
+
+        def git(directory, *args):
+            subprocess.run(["git", "-C", str(directory), *map(str, args)], check=True)
+
+        git(destination.parent, "-c", "core.hooksPath=/dev/null", "clone", "--no-local",
+            "--origin", "workspace-source", "--", uri, checkout)
+        git(checkout, "remote", "remove", "workspace-source")
+        origin = run_git(source, "config", "--local", "--get", "remote.origin.url")
+        if origin.returncode == 0:
+            url = origin.stdout.rstrip("\n")
+            local_origin = source / url
+            if ":" not in url and local_origin.is_dir():
+                url = str(local_origin.resolve())
+            git(checkout, "remote", "add", "--", "origin", url)
+            git(checkout, "fetch", "--no-tags", "--no-recurse-submodules", "--", uri,
+                "+refs/remotes/origin/*:refs/remotes/origin/*")
+            default = run_git(source, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+            if default.returncode == 0:
+                git(checkout, "symbolic-ref", "refs/remotes/origin/HEAD", default.stdout.strip())
+            branch = run_git(source, "symbolic-ref", "--quiet", "--short", "HEAD")
+            upstream = run_git(source, "rev-parse", "--symbolic-full-name", "@{upstream}")
+            if branch.returncode == 0 and upstream.returncode == 0 and upstream.stdout.startswith(ORIGIN_REFS):
+                git(checkout, "branch", "--set-upstream-to", upstream.stdout.strip(), branch.stdout.strip())
+        git(checkout, "config", "--local", "hermes.workspaceSource", uri)
+        git(checkout, "config", "--local", "hermes.workspaceSourceName", source.name)
         deployment_home(destination, external=True)
         publish_download(checkout, destination, empty)
     return destination
@@ -334,14 +342,18 @@ def seed_workspace(checkout):
 def create_workspace(parent, repo, visibility):
     if visibility not in ("private", "public"):
         raise ValueError("Enter private or public.")
-    destination = destination_for(parent, repo)
+    github_repo(repo)
+    destination = workspace_destination(parent)
+    if destination.exists() and any(destination.iterdir()):
+        raise ValueError(f"The workspace destination {destination} is occupied.")
+    empty = destination.lstat() if destination.exists() else None
     if not shutil.which("gh"):
         raise ValueError("Install and sign in to the GitHub CLI (gh) before creating a workspace repository.")
-    with tempfile.TemporaryDirectory(dir=parent, prefix=".workspace-") as temporary:
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".workspace-") as temporary:
         checkout = Path(temporary) / "repository"
         seed_workspace(checkout)
-        destination_for(parent, repo)
-        checkout.rename(destination)
+        deployment_home(destination, external=True)
+        publish_download(checkout, destination, empty)
 
     env = dict(os.environ, GH_HOST="github.com", GH_PROMPT_DISABLED="1")
     result = subprocess.run(

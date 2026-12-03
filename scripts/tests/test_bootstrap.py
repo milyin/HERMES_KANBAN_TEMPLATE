@@ -113,7 +113,7 @@ class BootstrapTest(unittest.TestCase):
         self.assertIn(".hermes-local/ directory stores the runtime and state", output)
         self.assertIn(".hermes-kanban-workflow/ holds the workflow managed by the installer.", output)
         self.assertIn(".hermes-kanban-project-workflow/ holds this project’s editable role prompts.", output)
-        self.assertIn("The project workspace is the Git checkout that supplies card worktrees.", output)
+        self.assertIn(".hermes-kanban-project-workspace/ holds the project workspace that supplies card worktrees.", output)
         self.assertIn(f"absolute path or a path relative to {self.area}", output)
         self.assertIn(f"Using {parent} as the local Hermes instance root.", output)
         self.assertNotIn(f"Using {self.area} as the local Hermes instance root.", output)

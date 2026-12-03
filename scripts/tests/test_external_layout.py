@@ -94,8 +94,8 @@ class ExternalLayoutTest(unittest.TestCase):
         self.assertTrue((self.home / "kanban" / "boards" / self.policy["board"] / "kanban.db").is_file())
         self.assertFalse((self.workspace / ".hermes-local").exists())
 
-    def setup_plain_workspace(self):
-        workspace = self.parent / "Plain Git Repository"
+    def setup_plain_workspace(self, name="Plain Git Repository"):
+        workspace = self.parent / name
         checkout(workspace, "example/plain")
         git(workspace, "remote", "remove", "origin")
         (workspace / "AGENTS.md").write_text("# Repository guide\n\nRun the ordinary project tests.\n")
@@ -137,12 +137,14 @@ class ExternalLayoutTest(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("TEST_HERMES_PROJECT_CLI") == "1", "requires installed Hermes CLI")
     def test_native_plain_board_uses_repository_for_worktree_card(self):
-        workspace = self.setup_plain_workspace()
+        workspace = self.setup_plain_workspace(project.WORKSPACE_NAME)
+        git(workspace, "remote", "add", "origin", "git@github.com:example/Widget.git")
         profile = self.home / "profiles" / "architect"
         profile.mkdir(parents=True)
         for directory in (self.home, profile):
             (directory / "config.yaml").write_text("security:\n  allow_lazy_installs: false\n")
         project_id = project.register_workspace(workspace)
+        self.assertEqual("Widget", project.plain_workspace(workspace)["name"])
         self.assertEqual(project_id, project.verify_workspace_registration(workspace))
         card = json.loads(project.hermes(
             workspace, "kanban", "--board", "default", "create", "--json", "--triage",

@@ -140,7 +140,7 @@ main() {
         '  The .hermes-local/ directory stores the runtime and state.' \
         '  .hermes-kanban-workflow/ holds the workflow managed by the installer.' \
         '  .hermes-kanban-project-workflow/ holds this project’s editable role prompts.' \
-        '  The project workspace is the Git checkout that supplies card worktrees.' >&2
+        '  .hermes-kanban-project-workspace/ holds the project workspace that supplies card worktrees.' >&2
     while [[ -z $parent ]]; do
         printf 'Choose a dedicated installation directory, for example ~/HERMES_DEV/HERMES_KANBAN_PREBINDGEN.\n' >&2
         printf 'Enter an absolute path or a path relative to %s.\n' "$(pwd -P)" >&2

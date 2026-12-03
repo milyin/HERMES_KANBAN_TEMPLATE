@@ -1,6 +1,6 @@
 # Hermes Kanban Workflow setup
 
-Select an ordinary Git repository as the **project workspace**. Hermes uses that checkout for native card worktrees. Choose a Git repository as the source for **project workflow prompts**, or initialize one locally. Its installed path is always `.hermes-kanban-project-workflow/`. The shared template is cloned into `.hermes-kanban-workflow/`. The deployed template holds the shared workflow and stays read-only during card work. Follow the [project deployment guide](doc/PROJECT.md) for initialization, registration and upgrades. Configure the [host GitHub App](doc/GITHUB_APP.md) for PR and report publication.
+Select an ordinary Git repository as the **project workspace**. The installer places it in `.hermes-kanban-project-workspace/` under the installation root. Hermes uses that checkout for native card worktrees. Choose a Git repository as the source for **project workflow prompts**, or initialize one locally. Its installed path is always `.hermes-kanban-project-workflow/`. The shared template is cloned into `.hermes-kanban-workflow/`. The deployed template holds the shared workflow and stays read-only during card work. Follow the [project deployment guide](doc/PROJECT.md) for initialization, registration and upgrades. Configure the [host GitHub App](doc/GITHUB_APP.md) for PR and report publication.
 
 For the guided GitHub project setup, start the harness installer in an interactive terminal:
 

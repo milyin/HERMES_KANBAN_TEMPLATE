@@ -19,7 +19,7 @@ from hermes_dashboard import parse_port, read_dashboard_settings, ssh_defaults
 
 
 from project import (
-    HOME_NAME, PLAIN_REPOSITORY_FILE, PROJECT_REF_FILE, PROJECT_SOURCE_FILE, approved_file, approved_manifest,
+    HOME_NAME, PLAIN_REPOSITORY_FILE, WORKSPACE_NAME, PROJECT_REF_FILE, PROJECT_SOURCE_FILE, approved_file, approved_manifest,
     approved_ref,
     bind_workspace, bound_workspace, default_workspace, deployment_home, environment, github_repo, hermes,
     installation_lock, migrate_workspace, plain_workspace, prepare_repositories, register, register_workspace,
@@ -30,8 +30,9 @@ from template_guard import protect_if_deployed
 from workprompts import initialize as initialize_workprompts, prompt_commit, read_prompt, register as register_workprompts
 from workprompts import recorded_repository, registered_repository
 from workspace_setup import (
-    DEPLOYMENT_NAMES, ORIGIN_REFS, WORKPROMPTS_NAME, clone_workspace, clone_workprompts, create_workspace,
-    destination_key, github_clone_url, github_repository_name, validate_workprompts_checkout, workprompts_destination,
+    DEPLOYMENT_NAMES, ORIGIN_REFS, TEMPLATE_NAME, WORKPROMPTS_NAME, clone_workspace, clone_workprompts, create_workspace,
+    destination_key, github_clone_url, github_repository_name, import_workspace, validate_workprompts_checkout,
+    workprompts_destination,
     workprompts_request, workprompts_source,
 )
 
@@ -600,15 +601,8 @@ def select_download_ref(checkout, destination, *, interactive=True, prompt="Git 
     return ask(prompt, default.removeprefix(ORIGIN_REFS), branch_ref)
 
 
-def create_project(parent, excluded):
-    def repository_name(value):
-        repo = github_repository_name(value)
-        basename = destination_key(repo.split("/", 1)[1])
-        if any(path.parent == parent and destination_key(path.name) == basename for path in excluded):
-            raise ValueError("Choose a repository name separate from the project workflow prompts checkout.")
-        return repo
-
-    repo = ask("New GitHub repository for the project workspace (owner/repo)", "", repository_name)
+def create_project(parent):
+    repo = ask("New GitHub repository for the project workspace (owner/repo)", "", github_repository_name)
 
     def visibility_choice(value):
         value = value.lower()
@@ -634,6 +628,7 @@ def conventional_prompts_checkout(path):
 
 def select_project(requested_workprompts=None):
     parent = TEMPLATE.parent
+    destination = parent / WORKSPACE_NAME
     install_parent = os.environ.get("HERMES_INSTALL_PARENT")
     if install_parent and Path(install_parent).resolve(strict=True) != parent:
         raise ValueError(f"HERMES_INSTALL_PARENT must match the template's parent directory {parent}")
@@ -643,7 +638,7 @@ def select_project(requested_workprompts=None):
             f"For a new project alongside this template, {parent} is the local Hermes instance root.\n"
             "Its .hermes-local/ directory stores the runtime and state.\n"
             f"  {TEMPLATE.name}/ holds the workflow, profiles, and skills shared across projects.\n"
-            "The project workspace supplies the code and any AGENTS.md instructions for card worktrees.\n"
+            f"  {WORKSPACE_NAME}/ supplies code and any AGENTS.md instructions for card worktrees.\n"
             "The project workflow prompts checkout holds Git-tracked instructions for each role.\n",
             flush=True,
         )
@@ -686,7 +681,7 @@ def select_project(requested_workprompts=None):
             return False
         raise ValueError("Enter yes or no.")
 
-    for path in sorted(candidates, key=lambda path: path != binding):
+    for path in sorted(candidates, key=lambda path: (path != binding, path != destination)):
         if ask(f"Use the detected project workspace at {path} (yes/no)", "yes", yes_or_no):
             return path
 
@@ -726,8 +721,6 @@ def select_project(requested_workprompts=None):
         if declined is not None:
             raise ValueError(f"You declined {declined}. Choose a different checkout or a GitHub repository.")
         validate_git_workspace(path)
-        if install_parent and path.parent != parent:
-            raise ValueError(f"Choose a workspace checkout directly under {parent}.")
         if path == TEMPLATE and not template_project:
             raise ValueError("Choose a separate project workspace checkout.")
         return path
@@ -738,13 +731,14 @@ def select_project(requested_workprompts=None):
         choices += ", or standalone"
     workspace = ask(f"Project workspace ({choices})", default, workspace_choice)
     if workspace == "create":
-        return create_project(parent, reserved_prompts)
+        return create_project(parent)
     if isinstance(workspace, str):
         url = workspace
         if workspace == "clone":
             url = ask("GitHub repository for the project workspace (owner/repo or clone URL)", "", github_clone_url)
-        return clone_workspace(parent, url, select_download_ref, ask=ask,
-                               excluded=set(candidates) | {TEMPLATE} | reserved_discovery)
+        if destination in candidates:
+            raise ValueError(f"The workspace destination {destination} already contains a checkout.")
+        return clone_workspace(parent, url, select_download_ref)
     return workspace
 
 
@@ -793,6 +787,14 @@ def main(argv=None):
         if workspace != TEMPLATE and destination_key(workspace.name) in DEPLOYMENT_NAMES:
             raise ValueError(f"{workspace} is reserved for the Hermes installation. Choose a separate project workspace.")
         home = deployment_home(workspace)
+        if args.mode in (None, "init") and workspace != TEMPLATE:
+            fixed_root = TEMPLATE.name == TEMPLATE_NAME or bool(os.environ.get("HERMES_INSTALL_PARENT"))
+            parent = TEMPLATE.parent if fixed_root or wizard else workspace.parent
+            registered = (bound_workspace(home) == workspace or (home / PLAIN_REPOSITORY_FILE).is_file()
+                          or (home / PROJECT_REF_FILE).is_file())
+            if not registered or fixed_root and home != parent / HOME_NAME:
+                workspace = import_workspace(parent, workspace)
+                home = deployment_home(workspace)
         if args.mode == "migrate":
             check_managed_runtime(workspace, manifest=None)
             with installation_lock(workspace):

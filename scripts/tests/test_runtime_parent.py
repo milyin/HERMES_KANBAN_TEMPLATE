@@ -45,6 +45,7 @@ class RuntimeParentTest(unittest.TestCase):
         prereqs.assert_not_called()
         self.assertFalse((self.home / ".hermes-local").exists())
         self.assertFalse((workspace / ".hermes-local").exists())
+        self.assertFalse((self.home / project.WORKSPACE_NAME).exists())
 
     def test_clone_and_create_refuse_before_running_git_or_github(self):
         with patch.object(workspace_setup.subprocess, "run") as run:
@@ -58,7 +59,7 @@ class RuntimeParentTest(unittest.TestCase):
     def test_nested_runtime_and_legacy_standalone_remain_available(self):
         parent = self.home / "dedicated parent"
         parent.mkdir()
-        self.assertEqual(parent / "workspace", workspace_setup.destination_for(parent, "example/workspace"))
+        self.assertEqual(parent / project.WORKSPACE_NAME, workspace_setup.workspace_destination(parent))
         template = self.home / "template"
         template.mkdir()
         with patch.object(install, "check_prerequisites", side_effect=RuntimeError("next setup step")) as prereqs:

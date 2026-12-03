@@ -57,6 +57,7 @@ class InstallerWizardTest(unittest.TestCase):
         self.template = root / "template"
         self.template.mkdir()
         self.workspace = root / "workspace"
+        self.installed_workspace = root / project.WORKSPACE_NAME
         checkout(self.workspace, "git@github.com:example/workspace.git")
         git(self.workspace, "update-ref", "refs/remotes/origin/main", "HEAD")
         git(self.workspace, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
@@ -98,19 +99,19 @@ class InstallerWizardTest(unittest.TestCase):
             prompt, install_call, output = self.run_installer([], ("",))
         self.assertIn(f"{self.workspace} (yes/no) [yes]", prompt.call_args.args[0])
         self.assertEqual(1, prompt.call_count)
-        self.assertIn("The project workspace supplies the code and any AGENTS.md instructions for card worktrees.", output)
-        self.assertIn(f"Project workspace for card worktrees is {self.workspace}.", output)
+        self.assertIn(f"{project.WORKSPACE_NAME}/ supplies code and any AGENTS.md instructions for card worktrees.", output)
+        self.assertIn(f"Project workspace for card worktrees is {self.installed_workspace}.", output)
         self.assertIn(f"{self.template.parent} is the local Hermes instance root", output)
         self.assertIn(".hermes-local/ directory stores the runtime and state", output)
         self.assertIn(f"{self.template.name}/ holds the workflow, profiles, and skills shared across projects", output)
-        install_call.assert_called_once_with(self.workspace, None, "init", False, False, None, workprompts=None)
+        install_call.assert_called_once_with(self.installed_workspace, None, "init", False, False, None, workprompts=None)
 
     def test_bootstrap_handoff_skips_intro_and_still_offers_detected_path(self):
         prompt, install_call, output = self.run_installer([], ("",), managed=True)
         self.assertNotIn("Hermes Kanban Workflow setup", output)
         self.assertNotIn("stores the runtime and state", output)
         self.assertIn(f"{self.workspace} (yes/no) [yes]", prompt.call_args.args[0])
-        install_call.assert_called_once_with(self.workspace, None, "init", False, False, None, workprompts=None)
+        install_call.assert_called_once_with(self.installed_workspace, None, "init", False, False, None, workprompts=None)
 
     def test_default_and_registered_workprompts_are_excluded_from_source_discovery(self):
         parent = self.workspace.parent
@@ -145,7 +146,7 @@ class InstallerWizardTest(unittest.TestCase):
         self.workspace.rename(named)
         prompt, install_call, _ = self.run_installer([], ("yes",))
         self.assertIn(f"{named} (yes/no)", prompt.call_args.args[0])
-        install_call.assert_called_once_with(named, None, "init", False, False, None, workprompts=None)
+        install_call.assert_called_once_with(self.installed_workspace, None, "init", False, False, None, workprompts=None)
 
     def test_orphan_conventionally_named_prompts_checkout_is_not_offered(self):
         prompts = self.workspace.parent / "old_source_prompts"
@@ -159,21 +160,22 @@ class InstallerWizardTest(unittest.TestCase):
         url = "git@github.com:example/prompts.git"
         prompt, install_call, _ = self.run_installer(["--workprompts", url], ("yes",))
         self.assertIn(str(self.workspace), prompt.call_args.args[0])
-        install_call.assert_called_once_with(self.workspace, None, "init", False, False, None, workprompts=url)
+        install_call.assert_called_once_with(self.installed_workspace, None, "init", False, False, None, workprompts=url)
 
     def test_explicit_workprompts_path_can_be_used_with_the_interactive_wizard(self):
         path = self.workspace.parent / "recorded-prompts"
         checkout(path, "https://github.com/example/recorded-prompts.git")
         prompt, install_call, _ = self.run_installer(["--workprompts", str(path)], ("yes",))
         self.assertIn(str(self.workspace), prompt.call_args.args[0])
-        install_call.assert_called_once_with(self.workspace, None, "init", False, False, None, workprompts=path)
+        install_call.assert_called_once_with(self.installed_workspace, None, "init", False, False, None, workprompts=path)
 
     def test_explicit_project_ref_keeps_bootstrap_in_interactive_wizard(self):
         with patch.object(install, "ensure_project_ref") as fetch:
             prompt, install_call, _ = self.run_installer(["--project-ref", self.ref], ("yes",), managed=True)
         self.assertIn(str(self.workspace), prompt.call_args.args[0])
-        fetch.assert_called_once_with(self.workspace, self.ref)
-        install_call.assert_called_once_with(self.workspace, MANIFEST, "init", False, False, self.ref, workprompts=None)
+        fetch.assert_called_once_with(self.installed_workspace, self.ref)
+        install_call.assert_called_once_with(self.installed_workspace, MANIFEST, "init", False, False, self.ref,
+                                             workprompts=None)
 
     def test_existing_manifest_deployment_keeps_its_pinned_ref_without_prompting(self):
         git(self.workspace, "update-ref", "refs/remotes/origin/main", self.ref)
@@ -199,11 +201,11 @@ class InstallerWizardTest(unittest.TestCase):
         case_alias = self.workspace.with_name(self.workspace.name.upper())
         if case_alias.exists():
             rejected.append(case_alias)
-        downloaded = self.workspace.parent / "downloaded"
-        def clone(parent, url, select_ref, *, ask, excluded):
+        downloaded = self.installed_workspace
+
+        def clone(parent, url, select_ref):
             self.assertEqual(self.workspace.parent, parent)
             self.assertEqual("https://github.com/Other/Project.git", url)
-            self.assertEqual({self.template, self.workspace, parent / "workprompts", parent / install.WORKPROMPTS_NAME}, excluded)
             git(parent, "clone", "--branch", "project/definition", str(self.workspace), str(downloaded))
             git(downloaded, "remote", "set-url", "origin", url)
             return downloaded
@@ -249,6 +251,14 @@ class InstallerWizardTest(unittest.TestCase):
                 prompt.assert_not_called()
                 install_call.assert_called_once_with(self.workspace, MANIFEST, mode, False, False, self.ref, workprompts=None)
 
+    def test_wizard_prefers_fixed_workspace_over_an_unrelated_earlier_sibling(self):
+        checkout(self.workspace.parent / ".earlier-checkout", "example/unrelated")
+        self.workspace.rename(self.installed_workspace)
+        prompt, install_call, _ = self.run_installer([], ("yes",), managed=True)
+        self.assertIn(f"{self.installed_workspace} (yes/no)", prompt.call_args.args[0])
+        install_call.assert_called_once_with(self.installed_workspace, None, "init", False, False, None,
+                                             workprompts=None)
+
     def test_explicit_init_only_uses_manifest_when_requested(self):
         git(self.workspace, "checkout", "project/definition")
         for options, manifest, ref in (
@@ -259,8 +269,44 @@ class InstallerWizardTest(unittest.TestCase):
                 prompt, install_call, _ = self.run_installer(["init", str(self.workspace), *options])
                 prompt.assert_not_called()
                 install_call.assert_called_once_with(
-                    self.workspace, manifest, "init", "--non-interactive" in options, False, ref, workprompts=None,
+                    self.installed_workspace, manifest, "init", "--non-interactive" in options, False, ref,
+                    workprompts=None,
                 )
+
+    def test_explicit_init_imports_the_selected_branch_and_preserves_local_changes_in_source(self):
+        git(self.workspace, "checkout", "project/definition")
+        (self.workspace / "AGENTS.md").write_text("Uncommitted source instructions.\n")
+        original = git(self.workspace, "rev-parse", "HEAD")
+        before = git(self.workspace, "status", "--porcelain")
+        _, install_call, output = self.run_installer(["init", str(self.workspace), "--non-interactive"], tty=False)
+        install_call.assert_called_once_with(self.installed_workspace, None, "init", True, False, None, workprompts=None)
+        self.assertIn(f"Uncommitted changes stay at {self.workspace}", output)
+        self.assertEqual("project/definition", git(self.installed_workspace, "branch", "--show-current"))
+        self.assertEqual(original, git(self.installed_workspace, "rev-parse", "HEAD"))
+        self.assertEqual("Approved project instructions.", (self.installed_workspace / "AGENTS.md").read_text().strip())
+        self.assertEqual(before, git(self.workspace, "status", "--porcelain"))
+        self.assertEqual(original, git(self.workspace, "rev-parse", "HEAD"))
+        self.assertNotEqual(git(self.workspace, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+                            git(self.installed_workspace, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+
+    def test_explicit_init_from_deployed_template_imports_external_source_without_reusing_its_home(self):
+        outside = self.workspace.parent / "outside"
+        outside.mkdir()
+        source = outside / "other-project"
+        self.workspace.rename(source)
+        with project.installation_lock(source, external=True) as home:
+            project.bind_workspace(source, home)
+            marker = home / project.PLAIN_REPOSITORY_FILE
+            marker.write_text(json.dumps({"slug": "other", "name": "Other", "board": "default"}))
+        original = marker.read_bytes()
+        hidden = self.template.with_name(install.TEMPLATE_NAME)
+        self.template.rename(hidden)
+        self.template = hidden
+        _, install_call, _ = self.run_installer(["init", str(source), "--non-interactive"], tty=False)
+        install_call.assert_called_once_with(self.installed_workspace, None, "init", True, False, None, workprompts=None)
+        self.assertEqual(original, marker.read_bytes())
+        self.assertEqual(project.bound_workspace(home), source)
+        self.assertFalse((outside / project.WORKSPACE_NAME).exists())
 
     def test_implicit_update_and_check_use_a_bound_plain_checkout(self):
         with project.installation_lock(self.workspace, external=True) as home:

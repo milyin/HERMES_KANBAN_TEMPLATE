@@ -2,13 +2,13 @@
 
 ## Use an ordinary repository
 
-Select the Git checkout that contains the code. The installer configures the board’s default working directory and the native project’s primary folder to that checkout. Hermes creates one linked worktree of the repository per worktree card, at `<repository>/.worktrees/<card-id>/`. The card checkout uses the source revision at the time Hermes creates it. A first commit is necessary for Git to create a worktree.
+Choose the Git repository that contains the code. Fresh installations place its checkout in `.hermes-kanban-project-workspace/` under the installation root. If you select a local source, setup imports its committed revision and leaves uncommitted changes in the source. The installer sets the board’s default working directory and the native project’s primary folder to the installed checkout. Hermes creates one linked worktree of the repository per worktree card, at `<repository>/.worktrees/<card-id>/`. The card checkout uses the source revision at the time Hermes creates it. A first commit is necessary for Git to create a worktree.
 
 Use the conventional `AGENTS.md` for repository guidance if you have it. The installer requires no harness-specific files and adds no policy or ignore rules to an existing checkout. Local work can proceed without an origin, GitHub credentials, or a component list. The Architect saves reports under `$HERMES_HOME/project-state/`. GitHub PR delivery requires a GitHub remote and the relevant authentication. An ordinary checkout alone grants no automated merge authority.
 
 ## Adapt the roles for this project
 
-The installer creates or clones the **project workflow prompts** repository at `.hermes-kanban-project-workflow/` in the installation directory. The shared template lives beside it at `.hermes-kanban-workflow/`. The board’s source repository has its own directory.
+The installer creates or clones the **project workflow prompts** repository at `.hermes-kanban-project-workflow/` in the installation directory. The shared template lives beside it at `.hermes-kanban-workflow/`. The board’s source repository is `.hermes-kanban-project-workspace/`.
 
 Setup creates a commit containing `developer.md`, `reviewer.md`, `coordinator.md`, and `architect.md`. For example, put the project's review criteria in `reviewer.md` and the Architect's project priorities in `architect.md`. Keep repository build instructions that apply to everyone in the source checkout's usual `AGENTS.md`.
 
@@ -54,7 +54,7 @@ The Architect returns the report as Markdown. The host runner saves it locally b
 
 ## Optional manifest-based projects
 
-Existing deployments with a pinned manifest keep their multi-repository workflow. For an explicit manifest installation, use `./install.sh init ../my-workspace --project-ref refs/remotes/origin/BRANCH`. In this mode the workspace is a separate project-definition repository and the selected ref supplies the governing documents. The following manifest settings apply to that mode.
+Existing deployments with a pinned manifest keep their multi-repository workflow. For an explicit manifest installation, use `./install.sh init ../.hermes-kanban-project-workspace --project-ref refs/remotes/origin/BRANCH`. In this mode the workspace is a separate project-definition repository and the selected ref supplies the governing documents. The following manifest settings apply to that mode.
 
 ### Adopt a trusted manifest on an existing board
 
@@ -63,10 +63,10 @@ Use `migrate` to adopt a project definition while keeping the existing Hermes pr
 Fetch the governing branch without switching the workspace checkout. Ensure Git ignores `/.worktrees/` and all manifest component directories from the workspace checkout. `.git/info/exclude` is suitable for local-only patterns. Run the migration with no active card claims, manual dispatch, or role operations. An idle gateway can stay running if it started with `kanban.dispatch_in_gateway=false`.
 
 ```sh
-git -C ../my-workspace fetch origin refs/heads/project-definition:refs/remotes/origin/project-definition
-./install.sh update ../my-workspace
-./install.sh migrate ../my-workspace --project-ref refs/remotes/origin/project-definition
-./install.sh check ../my-workspace
+git -C ../.hermes-kanban-project-workspace fetch origin refs/heads/project-definition:refs/remotes/origin/project-definition
+./install.sh update ../.hermes-kanban-project-workspace
+./install.sh migrate ../.hermes-kanban-project-workspace --project-ref refs/remotes/origin/project-definition
+./install.sh check ../.hermes-kanban-project-workspace
 ```
 
 Pass `--clone-components` to clone missing components from their configured source repositories. The installer verifies the origins of existing component checkouts. If adoption is interrupted, retry the same migration command. The installer continues using the original registration until it has registered the component folders and written the trusted ref and source pins.
@@ -125,11 +125,11 @@ Push the manifest, ignore patterns, and documents to the governing branch and fe
 
 ## Initialize and check
 
-For ordinary repository setup run the [guided installer](../INSTALLATION.md), or initialize explicitly from the template checkout. When setup finds a local Git checkout, it offers the path. Declining a checkout excludes it from further download choices. For downloads, confirm the destination and branch. Use `--non-interactive` for defaults on an explicit initialization.
+For ordinary repository setup run the [guided installer](../INSTALLATION.md), or initialize explicitly from the template checkout. When setup finds a local Git checkout, it offers the path. Declining a checkout excludes it from further download choices. For downloads, select the repository and branch. The local destination is `.hermes-kanban-project-workspace/`. Use `--non-interactive` for defaults on an explicit initialization.
 
 ```sh
-./install.sh init ../my-workspace
-./install.sh check ../my-workspace
+./install.sh init ../.hermes-kanban-project-workspace
+./install.sh check ../.hermes-kanban-project-workspace
 cd ..
 ./env.sh
 ```
@@ -161,7 +161,7 @@ From the installation root, run:
 ./update.sh
 ```
 
-The root launcher calls the template’s `update.sh`, which fast-forwards its current branch from the configured upstream and applies the managed files to the bound workspace. To apply an already selected template revision directly, run `./install.sh update ../my-workspace` from the template checkout.
+The root launcher calls the template’s `update.sh`, which fast-forwards its current branch from the configured upstream and applies the managed files to the bound workspace. To apply an already selected template revision directly, run `./install.sh update ../.hermes-kanban-project-workspace` from the template checkout.
 
 `update` refreshes the installed workflow and distribution-owned role files. It preserves profile memory, local settings, credentials, the project registry, checkouts, and card history. Use `init` to create missing profiles or register added folders.
 

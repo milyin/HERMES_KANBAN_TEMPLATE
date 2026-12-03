@@ -18,7 +18,7 @@ HERMES_KANBAN_PREBINDGEN/
 ├── update.sh                         refreshes the shared workflow
 ├── .hermes-kanban-workflow/           read-only base profiles, skills and card workflow
 ├── .hermes-kanban-project-workflow/   role prompts, worker sandbox and GitHub App settings
-├── prebindgen/                        project workspace used as the board source
+├── .hermes-kanban-project-workspace/  project workspace used as the board source
 │   └── .worktrees/<card-id>/           created when a worktree card runs
 └── .hermes-local/                     credentials, board, sessions and installed runtime
 ```
