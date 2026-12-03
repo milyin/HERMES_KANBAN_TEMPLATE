@@ -1,0 +1,1141 @@
+"""Scoped Hermes board operations and release gates."""
+# Copyright (c) 2026
+
+import argparse
+import base64
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+from urllib.parse import quote
+
+from websockets.exceptions import WebSocketException
+
+from codex_session import WorkflowError, app_server
+from kanban import (CARD_PATTERN, codex_env, emit, hermes_home, load, lock, references_db, save,
+                    workprompt_context, workprompt_repository, workprompt_snapshot, write_file)
+from references import add_references
+from repository import PR_PATTERN, command, git, github_repo
+from role_evidence import archive_done, preserve_artifacts, referenced_attachments
+
+
+TOOLSET = "hermes_kanban_role"
+WORKPROMPT_ACTIONS = {"workprompt-read", "workprompt-commit"}
+ROLE_PROFILES = {"architect", "coordinator", "developer", "reviewer"}
+ARCHITECT = {"project", "document", "list", "show", "github", "previous-report",
+             "comment", "create"}
+COORDINATOR = {"project", "document", "list", "show", "github", "attachments",
+               "comment", "assign", "edit", "link", "specify", "promote", "schedule", "unblock", "reopen-review",
+               "escalate", "clear-escalation", "quota", "dispatch", "publish", "ready", "draft", "retarget", "merge", "archive"}
+SHA = re.compile(r"[0-9a-f]{40}")
+MARKER = "NEEDS YOU: "
+AUTOMATION_SIGNATURE = re.compile(
+    r"(?:[—–-]\s*|(?:signed(?: off)?|reviewed) by:\s*)"
+    r"(?:Codex|Hermes(?: Agent)?|Automation|Automated Reviewer)(?:\s*\([^\r\n]+\))?",
+    re.IGNORECASE,
+)
+PR_FIELDS = ("author,baseRefName,headRefOid,isDraft,mergeable,mergeStateStatus,"
+             "mergeCommit,mergedAt,state,statusCheckRollup,url")
+
+
+def workspace():
+    from project import workspace_from_home
+
+    return workspace_from_home(hermes_home())
+
+
+def policy_and_revision():
+    from project import approved_manifest, github_repo as github_identity, plain_workspace, run_git
+
+    root = workspace()
+    metadata = plain_workspace(root)
+    if metadata is None:
+        manifest, revision = approved_manifest(root)
+    else:
+        revision = git(root, "rev-parse", "--verify", "HEAD^{commit}")
+        branch = run_git(root, "symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip()
+        origin = run_git(root, "config", "--local", "--get", "remote.origin.url").stdout.strip()
+        repository = {}
+        if origin:
+            try:
+                repository["url"] = github_identity(origin)
+            except ValueError:
+                pass  # Local repositories and non-GitHub remotes also support card worktrees.
+        if branch:
+            repository["base_branch"] = branch
+        guidance = git(root, "ls-tree", revision, "--", "AGENTS.md")
+        manifest = {**metadata, "mode": "repository", "workspace": repository,
+                    "authoritative_docs": ["AGENTS.md"] if guidance.startswith(("100644 blob ", "100755 blob ")) else []}
+    pinned = os.environ.get("HERMES_KANBAN_APPROVED_SHA")
+    if pinned and pinned != revision:
+        raise WorkflowError("The approved project revision changed during this role pass; reconcile on the next pass")
+    return manifest, revision
+
+
+def policy():
+    return policy_and_revision()[0]
+
+
+def kanban(*arguments, profile="default"):
+    from project import environment
+
+    return command(["hermes", "-p", profile, "kanban", "--board", policy()["board"], *arguments],
+                   env=environment(workspace()))
+
+
+def show(card):
+    return json.loads(kanban("show", "--json", "--", card))
+
+
+def card_id(value):
+    if not CARD_PATTERN.fullmatch(value):
+        raise argparse.ArgumentTypeError("Provide a Kanban card ID")
+    return value
+
+
+def installed_command(*args):
+    return [sys.executable, str(Path(__file__).with_name("kanban.py")), *args]
+
+
+def app_gh(repository, *args):
+    return command([sys.executable, str(Path(__file__).with_name("github_app.py")), "--config",
+                    str(hermes_home() / "kanban-workflow" / "github-app.json"), "gh", repository, *args])
+
+
+def gh_api(endpoint, *, paginate=False, key=None):
+    args = ["gh", "api", "--hostname", "github.com"]
+    if paginate:
+        args.extend(("--paginate", "--slurp"))
+    data = json.loads(command([*args, endpoint]))
+    if key:
+        return [item for page in data for item in page[key]] if paginate else data[key]
+    return [item for page in data for item in page] if paginate else data
+
+
+def repo_policy(manifest, repository, *, read_only=False):
+    for entry in [manifest["workspace"], *manifest.get("repositories", [])]:
+        if not entry.get("url"):
+            continue
+        if github_repo(entry["url"]) == repository.lower() or (
+            read_only and github_repo(entry.get("source_url", entry["url"])) == repository.lower()
+        ):
+            return entry
+    raise WorkflowError(f"{repository} is outside the approved project manifest")
+
+
+def pull_request(url):
+    match = PR_PATTERN.fullmatch(url)
+    if not match:
+        raise WorkflowError("Provide the full GitHub pull request URL")
+    repo, number = match.groups()
+    repository = repo.lower()
+    data = json.loads(command(["gh", "pr", "view", number, "-R", repository, "--json", PR_FIELDS]))
+    if data["url"].rstrip("/").lower() != url.rstrip("/").lower():
+        raise WorkflowError("GitHub returned a different pull request")
+    return repository, number, data
+
+
+def quota_windows(result, limit_id, checked_at, quota_policy="paced"):
+    buckets = result.get("rateLimitsByLimitId") or {}
+    limits = buckets.get(limit_id)
+    if not limits:
+        fallback = result.get("rateLimits")
+        if fallback and fallback.get("limitId", "codex") in (limit_id, None) and (
+            fallback.get("limitId") is not None or limit_id == "codex"
+        ):
+            limits = fallback
+    if not isinstance(limits, dict):
+        raise WorkflowError(f"Codex quota bucket {limit_id!r} is unavailable")
+    windows = []
+    for name in ("primary", "secondary"):
+        window = limits.get(name)
+        if window is None:
+            continue
+        if not isinstance(window, dict):
+            raise WorkflowError(f"Invalid Codex quota window {name}")
+        used, duration, reset = (window.get(key) for key in ("usedPercent", "windowDurationMins", "resetsAt"))
+        if any(type(value) not in (int, float) or not math.isfinite(value) for value in (used, duration, reset)):
+            raise WorkflowError(f"Codex quota window {name} has incomplete measurements")
+        if not (0 <= used <= 100 and duration > 0 and checked_at < reset <= checked_at + duration * 60 + 2):
+            raise WorkflowError(f"Codex quota window {name} is stale or invalid")
+        elapsed = max(0, 100 * (1 - (reset - checked_at) / (duration * 60)))
+        windows.append({"window": name, "used_percent": used, "elapsed_percent": round(elapsed, 2),
+                        "resets_at": reset, "admitted": (
+                            used < 100 and (quota_policy == "exhaustion" or used <= elapsed)
+                        )})
+    if not windows:
+        raise WorkflowError("Codex returned no applicable quota windows")
+    return {"admitted": all(window["admitted"] for window in windows), "windows": windows}
+
+
+def read_quota():
+    with tempfile.TemporaryDirectory(prefix="hermes-quota-") as directory:
+        path = Path(directory)
+        with (path / "lease").open("a") as lease:
+            with app_server(workspace(), codex_env(), path / "probe.log", lease_fd=lease.fileno()) as (client, _):
+                result = client.request("account/rateLimits/read", {}, timeout=20)
+    manifest = policy()
+    return quota_windows(result, manifest.get("quota_limit_id", "codex"), time.time(),
+                         manifest.get("quota_policy", "exhaustion"))
+
+
+def dispatcher(args):
+    with lock(hermes_home() / "kanban-workflow" / "dispatch.lock"):
+        if command(["hermes", "-p", "default", "config", "get", "kanban.dispatch_in_gateway", "--json"],
+                   env={**os.environ, "HERMES_HOME": str(hermes_home())}) != "false":
+            raise WorkflowError("Disable gateway Kanban dispatch and restart the gateway before quota-checked dispatch")
+        quota = read_quota()
+        if not quota["admitted"]:
+            return {"status": "paused", **quota}
+        return {"status": "dispatched", "dispatch": json.loads(kanban("dispatch", "--max", str(args.max), "--json"))}
+
+
+def completion_event(card):
+    return next((event for event in reversed(card["events"]) if event["kind"] == "completed"), None)
+
+
+def developer_handoff(card):
+    return next((run for run in sorted(card["runs"], key=lambda item: item["id"], reverse=True)
+                 if run.get("profile") == "developer" and run.get("outcome") in ("review", "review_requested")), {})
+
+
+def evidence_directory(manifest, card):
+    return hermes_home() / "kanban-workflow" / "cards" / manifest["board"] / card / "evidence"
+
+
+def latest_review(card, *, require_done=True):
+    if require_done and card["task"]["status"] != "done":
+        raise WorkflowError("The card must be Done after independent review")
+    completion = completion_event(card)
+    if not completion or completion.get("run_id") is None:
+        raise WorkflowError("The card has no recorded reviewer completion")
+    run = next((run for run in card["runs"] if run["id"] == completion["run_id"]), {})
+    if run.get("profile") != "reviewer" or run.get("outcome") != "completed":
+        raise WorkflowError("The latest completion did not come from an independent reviewer")
+    metadata = run.get("metadata") or {}
+    approved = metadata.get("approved_prs")
+    if not approved or not isinstance(approved, dict):
+        raise WorkflowError("Reviewer completion metadata must contain approved_prs with full head SHAs")
+    normalized = {}
+    for url, sha in approved.items():
+        if not PR_PATTERN.fullmatch(url) or not isinstance(sha, str) or not SHA.fullmatch(sha):
+            raise WorkflowError("The reviewer recorded an invalid PR identity or head SHA")
+        key = url.rstrip("/").lower()
+        if key in normalized:
+            raise WorkflowError("Reviewer completion recorded duplicate PR identities")
+        normalized[key] = (url, sha)
+    references = card["task"].get("body") or ""
+    if add_references(references, normalized) != references:
+        raise WorkflowError("The card References section does not link all reviewed pull requests")
+    return normalized
+
+
+def all_reviewed_prs(card, *, allow_stacked=False, require_done=True):
+    inputs = latest_review(card, require_done=require_done)
+    handoff = developer_handoff(card)
+    if not handoff:
+        raise WorkflowError("The developer handoff for this review is unavailable")
+    metadata = handoff.get("metadata") or {}
+    stack_evidence = [metadata, *metadata.get("components", []), *metadata.get("pull_requests", [])]
+    if not allow_stacked and any(
+        item.get("stack_parent") and not item.get("stack_retargeted") for item in stack_evidence
+    ):
+        raise WorkflowError("The dependent PR requires a new developer handoff and review against its final branch")
+    expected = {item["pr_url"].rstrip("/").lower(): item.get("head_sha")
+                for item in metadata.get("pull_requests", []) if item.get("pr_url")}
+    if metadata.get("pr_url"):
+        expected[metadata["pr_url"].rstrip("/").lower()] = metadata.get("head_sha")
+    if set(expected) != set(inputs):
+        raise WorkflowError("The reviewer did not record every pull request in the developer handoff")
+    if any(head and head != inputs[url][1] for url, head in expected.items()):
+        raise WorkflowError("The reviewed head differs from the verified developer handoff")
+    return inputs
+
+
+def automation_approval(review):
+    lines = (review.get("body") or "").strip().splitlines()
+    return bool(lines and AUTOMATION_SIGNATURE.fullmatch(lines[-1].strip().strip("*_`").strip()))
+
+
+def require_reviewed_base(card, url, pr):
+    metadata = developer_handoff(card).get("metadata") or {}
+    candidates = metadata.get("pull_requests") or [metadata]
+    tested = next((item.get("base_branch") for item in candidates
+                   if (item.get("pr_url") or "").rstrip("/").lower() == url.rstrip("/").lower()), None)
+    if tested and tested != pr["baseRefName"]:
+        raise WorkflowError("The live pull request base differs from the verified developer handoff")
+
+
+def exact_approval(reviews, operator, head):
+    decisive = [review for review in reviews
+                if (review.get("user") or {}).get("type") == "User"
+                and (review["user"].get("login") or "").casefold() == operator.casefold()
+                and review.get("state") in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
+                and not (review["state"] == "APPROVED" and automation_approval(review))
+                and review.get("submitted_at")]
+    latest = max(decisive, key=lambda review: (review["submitted_at"], review["id"]), default={})
+    return latest.get("state") == "APPROVED" and latest.get("commit_id") == head
+
+
+def require_head_checks(repository, pr, entry):
+    checks = pr["statusCheckRollup"]
+    if not checks:
+        raise WorkflowError(f"{pr['url']} has no verified live head check results")
+    if any((check.get("conclusion") or check.get("state")) not in {"SUCCESS", "NEUTRAL", "SKIPPED"}
+           for check in checks):
+        raise WorkflowError(f"{pr['url']} has incomplete or unsuccessful head checks")
+    required = set(entry.get("required_checks", []))
+    if not required:
+        return
+    endpoint = f"repos/{repository}/commits/{pr['headRefOid']}"
+    runs = gh_api(endpoint + "/check-runs?filter=latest&per_page=100", paginate=True, key="check_runs")
+    combined = gh_api(endpoint + "/status")
+    statuses = combined["statuses"] if combined.get("sha") == pr["headRefOid"] else []
+    successful = {check["name"] for check in runs
+                  if check["head_sha"] == pr["headRefOid"] and check["conclusion"] == "success"}
+    successful.update(check["context"] for check in statuses if check["state"] == "success")
+    outstanding = required - successful
+    if outstanding:
+        raise WorkflowError("Required checks absent or unsuccessful on the exact PR head: "
+                            + ", ".join(sorted(outstanding)))
+
+
+def inspect_release(manifest, target, head, *, merged):
+    repository, number, pr = pull_request(target)
+    entry = repo_policy(manifest, repository)
+    branch = entry.get("final_branch")
+    operator = manifest.get("operator")
+    approvers = {user.casefold() for user in entry.get("approvers", [])}
+    if not operator or (not merged and (not branch or operator.casefold() not in approvers)):
+        raise WorkflowError(f"No final-branch merge authority for the project operator is configured for {repository}")
+    if not branch:
+        branch = entry.get("base_branch") or gh_api(f"repos/{repository}")["default_branch"]
+    if pr["baseRefName"] != branch or pr["headRefOid"] != head:
+        raise WorkflowError(f"{target} does not match the reviewed head and intended final branch")
+    if pr["isDraft"] or pr["state"] != ("MERGED" if merged else "OPEN"):
+        raise WorkflowError(f"{target} is not {'merged' if merged else 'open and ready for review'}")
+    if (pr.get("author") or {}).get("login", "").casefold() == operator.casefold():
+        raise WorkflowError("The operator cannot independently approve their own pull request")
+    reviews = gh_api(f"repos/{repository}/pulls/{number}/reviews", paginate=True)
+    if not exact_approval(reviews, operator, head):
+        raise WorkflowError(f"{target} lacks a current formal approval from {operator} for {head}")
+    if merged:
+        merge_sha = (pr.get("mergeCommit") or {}).get("oid")
+        if not pr["mergedAt"] or not merge_sha or not SHA.fullmatch(merge_sha):
+            raise WorkflowError(f"{target} has no verified merge commit")
+        comparison = gh_api(f"repos/{repository}/compare/{merge_sha}...{quote(branch, safe='')}")
+        if comparison.get("status") not in {"ahead", "identical"}:
+            raise WorkflowError(f"The merge commit for {target} is absent from {branch}")
+    else:
+        if pr["mergeable"] != "MERGEABLE" or pr["mergeStateStatus"] != "CLEAN":
+            raise WorkflowError(f"{target} is not a clean, mergeable pull request")
+        require_head_checks(repository, pr, entry)
+    return repository, number, pr
+
+
+def release(args):
+    manifest = policy()
+    with lock(hermes_home() / "kanban-workflow" / "release.lock"):
+        card = show(args.card)
+        if args.action == "archive" and card["task"]["status"] == "archived":
+            return card["task"]
+        targets = all_reviewed_prs(card)
+        if args.action == "archive":
+            for url, head in targets.values():
+                _, _, pr = inspect_release(manifest, url, head, merged=True)
+                require_reviewed_base(card, url, pr)
+            latest = show(args.card)
+            if all_reviewed_prs(latest) != targets or completion_event(latest) != completion_event(card):
+                raise WorkflowError("The latest review changed while checking the archive")
+            metadata = developer_handoff(latest).get("metadata") or {}
+            receipts = metadata.get("artifact_receipts", [])
+            if metadata.get("artifacts"):
+                receipts = [*receipts, *referenced_attachments(kanban, hermes_home(), args.card,
+                                                               metadata["artifacts"])]
+            review_id = completion_event(latest)["run_id"]
+            review_run = next(run for run in latest["runs"] if run["id"] == review_id)
+            reviewer_metadata = review_run.get("metadata") or {}
+            reviewers_artifacts = [*reviewer_metadata.get("artifacts", []),
+                                   *reviewer_metadata.get("artifact_attachment_ids", [])]
+            if reviewers_artifacts:
+                receipts = [*receipts, *referenced_attachments(kanban, hermes_home(), args.card, reviewers_artifacts)]
+            db_path = references_db(SimpleNamespace(board=manifest["board"], card=args.card))
+            archive_done(db_path, hermes_home(), args.card, latest["task"]["body"], review_run,
+                         receipts, evidence_directory(manifest, args.card))
+            archived = show(args.card)["task"]
+            if archived["status"] != "archived":
+                raise WorkflowError("Archive was not confirmed by the board")
+            return archived
+        target = targets.get(args.url.rstrip("/").lower())
+        if target is None:
+            raise WorkflowError("The latest reviewer completion did not accept this PR")
+        url, head = target
+        if args.action == "ready":
+            for accepted_url, accepted_head in targets.values():
+                accepted_repo, _, accepted_pr = pull_request(accepted_url)
+                repo_policy(manifest, accepted_repo)
+                require_reviewed_base(card, accepted_url, accepted_pr)
+                if accepted_pr["headRefOid"] != accepted_head or accepted_pr["state"] not in {"OPEN", "MERGED"}:
+                    raise WorkflowError("A pull request no longer matches the complete accepted handoff")
+            repository, number, pr = pull_request(url)
+            repo_policy(manifest, repository)
+            if pr["headRefOid"] != head or pr["state"] != "OPEN":
+                raise WorkflowError("The live open PR does not match the reviewed head")
+            changed = pr["isDraft"]
+            if changed:
+                if all_reviewed_prs(show(args.card)) != targets:
+                    raise WorkflowError("The latest review changed during readiness verification")
+                app_gh(repository, "pr", "ready", number)
+            _, _, pr = pull_request(url)
+            if pr["isDraft"] or pr["headRefOid"] != head or pr["state"] != "OPEN":
+                raise WorkflowError("The intended revision is not confirmed ready on GitHub")
+            return {"status": "ready", "url": url, "head": head, "changed": changed}
+        repository, number, pr = inspect_release(manifest, url, head, merged=False)
+        require_reviewed_base(card, url, pr)
+        if all_reviewed_prs(show(args.card)) != targets:
+            raise WorkflowError("The latest review changed during merge verification")
+        app_gh(repository, "pr", "merge", number, f"--{args.method}", "--match-head-commit", head)
+        _, _, pr = inspect_release(manifest, url, head, merged=True)
+        return {"status": "merged", "url": url, "merge_sha": pr["mergeCommit"]["oid"]}
+
+
+def return_to_draft(args):
+    import github_app
+
+    home = hermes_home()
+    with lock(home / "kanban-workflow" / "release.lock"):
+        card = show(args.card)
+        if card["task"]["status"] in {"done", "archived"}:
+            raise WorkflowError("Reopen the completed card before converting its pull request to draft")
+        targets = latest_review(card, require_done=False)
+        found = targets.get(args.url.rstrip("/").lower())
+        if found is None:
+            raise WorkflowError("This pull request does not match the card's previously approved work")
+        url, head = found
+        repository, number, pr = pull_request(url)
+        repo_policy(policy(), repository)
+        if pr["state"] != "OPEN" or pr["headRefOid"] != head:
+            raise WorkflowError("The open PR head no longer matches the card's previously accepted head")
+        if pr["isDraft"]:
+            return {"status": "draft", "url": url, "head": head, "changed": False}
+        config = github_app.load_config()
+        token = github_app.installation_token(config, repository, required_permissions=("pull_requests",))
+        info = github_app.api(f"/repos/{repository}/pulls/{number}", token)
+        if ((info.get("user") or {}).get("login") != f"{config['slug']}[bot]"
+                or info["head"]["sha"] != head or info.get("state") != "open" or not info.get("node_id")):
+            raise WorkflowError("The live open PR does not match the App-authored, previously reviewed head")
+        mutation = ("mutation($id: ID!) { convertPullRequestToDraft(input:{pullRequestId:$id}) "
+                    "{ pullRequest { isDraft headRefOid } } }")
+        data = github_app.api("/graphql", token, {"query": mutation, "variables": {"id": info["node_id"]}})
+        _, _, pr = pull_request(url)
+        if data.get("errors") or not pr["isDraft"] or pr["headRefOid"] != head:
+            raise WorkflowError("GitHub did not confirm the intended PR as draft at the observed head")
+        return {"status": "draft", "url": url, "head": head, "changed": True}
+
+
+def retarget_draft(args):
+    import github_app
+    from kanban import verified_stack_base
+    from publication import branch_sha
+
+    manifest = policy()
+    root = hermes_home() / "kanban-workflow"
+    with lock(root / "dispatch.lock"), lock(root / "release.lock"):
+        card = show(args.card)
+        if card["task"]["status"] not in {"review", "blocked"}:
+            raise WorkflowError("Retargeting requires a settled stack in Review or Blocked")
+        handoff = developer_handoff(card)
+        latest_developer = max((run["id"] for run in card["runs"] if run.get("profile") == "developer"), default=None)
+        if handoff.get("id") != latest_developer:
+            raise WorkflowError("The published stack does not match the latest developer handoff")
+        metadata = handoff.get("metadata") or {}
+        components = metadata.get("pull_requests", [])
+        url = args.url.rstrip("/").lower()
+        component = next((item for item in components if (item.get("pr_url") or "").rstrip("/").lower() == url), {})
+        parent = component.get("stack_parent")
+        original = component.get("stack_base") or {}
+        head = component.get("head_sha") or ""
+        if (not parent or component.get("stack_retargeted") or not SHA.fullmatch(head)
+                or component.get("published_head_sha") != head):
+            raise WorkflowError("The current handoff has no exact published stacked revision for this pull request")
+        match = PR_PATTERN.fullmatch(url)
+        if not match:
+            raise WorkflowError("Provide the full stacked pull request URL")
+        repository, number = match.groups()
+        entry = repo_policy(manifest, repository)
+        final = entry.get("final_branch") or entry.get("base_branch")
+        if not final:
+            raise WorkflowError("The approved project has no intended final branch for this stack")
+        proof = verified_stack_base(SimpleNamespace(card=args.card, board=manifest["board"]), parent,
+                                    repository, merged=True)
+        if any(original.get(key) != proof[key] for key in ("card", "pr_url", "head_sha", "branch")):
+            raise WorkflowError("The merged predecessor differs from the original tested stack")
+        config = github_app.load_config()
+        token = github_app.installation_token(config, repository, required_permissions=("contents", "pull_requests"))
+        tip = branch_sha(repository, final, token)
+        compare = github_app.api(f"/repos/{repository}/compare/{proof['merge_sha']}...{tip}", token)
+        if compare.get("status") not in {"ahead", "identical"}:
+            raise WorkflowError("The predecessor merge is absent from the intended final branch")
+        endpoint = f"/repos/{repository}/pulls/{number}"
+        branch = f"kanban/{args.card}"
+
+        def verified_base():
+            pr = github_app.api(endpoint, token)
+            source, target, author = (pr.get(key) or {} for key in ("head", "base", "user"))
+            if (pr.get("state") != "open" or pr.get("draft") is not True
+                    or (pr.get("html_url") or "").rstrip("/").lower() != url
+                    or source.get("sha") != head or source.get("ref") != branch
+                    or str(author.get("login") or "").lower() != f"{config['slug']}[bot]"
+                    or str(author.get("type") or "").lower() != "bot"
+                    or any(str((ref.get("repo") or {}).get("full_name") or "").lower() != repository
+                           for ref in (source, target))):
+                raise WorkflowError("The live open draft does not match the App and exact saved child branch and head")
+            return target.get("ref")
+
+        base = verified_base()
+        if base not in {original["branch"], final}:
+            raise WorkflowError("The child draft already targets a different branch")
+        changed = base != final
+        if changed:
+            latest = show(args.card)
+            if latest["task"]["status"] != card["task"]["status"] or developer_handoff(latest) != handoff:
+                raise WorkflowError("The card or saved handoff changed during retarget verification")
+            github_app.api(endpoint, token, {"base": final}, method="PATCH")
+        if verified_base() != final:
+            raise WorkflowError("GitHub did not confirm the same child draft at its intended final base")
+        return {"status": "retargeted", "url": url, "head": head, "base": final, "changed": changed,
+                "card": show(args.card)["task"]}
+
+
+def escalate(args):
+    card = show(args.card)
+    title = card["task"]["title"]
+    if args.action == "clear-escalation":
+        if title.startswith(MARKER):
+            kanban("edit", args.card, "--title=" + title.removeprefix(MARKER))
+        return show(args.card)["task"]
+    if card["task"]["status"] not in {"triage", "todo", "ready", "scheduled", "blocked", "review"}:
+        raise WorkflowError("Escalation requires a settled, unfinished card")
+    message = (f"{MARKER}{args.question}\n\nRecommendation: {args.recommendation}"
+               f"\n\nAfter your reply: {args.after_reply}")
+    if card["task"]["status"] == "ready":
+        kanban("block", "--kind", "needs_input", "--", args.card)
+    if not title.startswith(MARKER):
+        kanban("edit", args.card, "--title=" + MARKER + title)
+    latest = show(args.card)
+    last_escalation = next((comment for comment in reversed(latest["comments"])
+                            if comment["author"] == "coordinator" and comment["body"].startswith(MARKER)), {})
+    if last_escalation.get("body") != message or not title.startswith(MARKER):
+        kanban("comment", "--author", "coordinator", "--", args.card, message)
+    updated = show(args.card)
+    if not updated["task"]["title"].startswith(MARKER):
+        raise WorkflowError("The escalation title was not confirmed by the board")
+    result = {"task": updated["task"], "blocked": updated["task"]["status"] == "blocked"}
+    if not result["blocked"]:
+        result["lane_detail"] = "Hermes cannot move this lane directly to Blocked. The operator question is recorded."
+    return result
+
+
+def create(args):
+    from project import verify_registration, verify_workspace_registration
+
+    settings = policy()
+    project_id = (verify_workspace_registration(workspace()) if settings.get("mode") == "repository"
+                  else verify_registration(workspace(), settings))
+    if not args.title.strip() or not args.body.strip() or not args.key.strip():
+        raise WorkflowError("Specify a title, an actionable body and a stable idempotency key")
+    flags = ["--project", project_id, "--triage", "--completion-contract", "local-only", "--created-by", "architect",
+             "--idempotency-key", args.key, "--priority", str(args.priority), "--body=" + args.body]
+    for parent in args.parent:
+        show(parent)
+        flags.extend(("--parent", parent))
+    new_card = json.loads(kanban("create", "--json", *flags, "--", args.title, profile="architect"))
+    details = show(new_card["id"])
+    if details["task"].get("project_id") != project_id:
+        raise WorkflowError("The card is not linked to the active Architect project")
+    if details["task"]["status"] == "triage" and details["task"]["assignee"] is not None:
+        raise WorkflowError("The new Triage card unexpectedly has an assignee")
+    if not set(args.parent).issubset(details["parents"]):
+        raise WorkflowError("The card does not have the requested dependencies")
+    return details["task"]
+
+
+def project_document(args):
+    manifest, revision = policy_and_revision()
+    if args.path not in manifest.get("authoritative_docs", []):
+        raise WorkflowError("The path is outside the approved authoritative document list")
+    from project import approved_file
+
+    return {"revision": revision, "path": args.path, "text": approved_file(workspace(), revision, args.path)}
+
+
+def github(args):
+    repository = github_repo(args.repository)
+    entry = repo_policy(policy(), repository, read_only=True)
+    endpoint = f"repos/{repository}"
+    if args.kind == "revision":
+        branch = args.ref or entry.get("base_branch") or gh_api(endpoint)["default_branch"]
+        data = gh_api(endpoint + "/commits/" + quote(branch, safe=""))
+        return {"sha": data["sha"], "url": data["html_url"]}
+    if args.kind in {"tree", "file"}:
+        if not args.ref or not SHA.fullmatch(args.ref):
+            raise WorkflowError("Resolve the repository revision and pass its full SHA with --ref")
+        suffix = args.path or ""
+        if suffix:
+            from project import relative_path
+
+            relative_path(suffix)
+        data = gh_api(endpoint + "/contents/" + quote(suffix) + "?ref=" + args.ref)
+        if args.kind == "tree" and isinstance(data, list):
+            return {"revision": args.ref, "path": suffix,
+                    "entries": [{key: item[key] for key in ("name", "path", "type", "sha")} for item in data]}
+        if args.kind != "file" or not suffix or not isinstance(data, dict) or data.get("type") != "file":
+            raise WorkflowError("The path does not match the requested GitHub directory or file")
+        if data.get("encoding") != "base64" or data["size"] > 96_000:
+            raise WorkflowError("The GitHub file is too large for role inspection")
+        return {"revision": args.ref, "path": suffix, "sha": data["sha"],
+                "text": base64.b64decode(data["content"]).decode("utf-8")}
+    if args.number is None:
+        if args.kind == "repository":
+            data = gh_api(endpoint)
+            return {key: data.get(key) for key in ("full_name", "html_url", "default_branch", "description")}
+        fields = ("number", "html_url", "title", "state", "draft", "updated_at")
+        endpoint += "/pulls" if args.kind == "pull" else "/issues"
+        return [{key: item.get(key) for key in fields} for item in gh_api(endpoint + f"?state=all&per_page=30&page={args.page}")]
+    if args.kind == "repository" or args.number < 1:
+        raise WorkflowError("A positive issue or pull request number is required")
+    if args.kind == "pull":
+        url = f"https://github.com/{repository}/pull/{args.number}"
+        data = json.loads(command(["gh", "pr", "view", url, "-R", repository, "--json",
+                                   PR_FIELDS + ",title,body,comments,reviews"]))
+        data["inline_comments"] = gh_api(endpoint + f"/pulls/{args.number}/comments?per_page=30&page={args.page}")
+        return data
+    return json.loads(command(["gh", "issue", "view", str(args.number), "-R", repository,
+                               "--json", "url,title,body,state,comments,closedAt,stateReason"]))
+
+
+def board_action(args):
+    action = args.action
+    if action == "list":
+        options = ["--archived"] if args.archived else []
+        if args.status:
+            options.extend(("--status", args.status))
+        return json.loads(kanban("list", "--json", *options))
+    if action == "show":
+        return show(args.card)
+    if action == "attachments":
+        return json.loads(kanban("attachments", "--json", "--", args.card))
+    if action == "comment":
+        kanban("comment", "--author", args.role, "--", args.card, args.text)
+        return show(args.card)["comments"][-1]
+    if action == "link":
+        kanban("link", "--", args.parent, args.card)
+        return show(args.card)["parents"]
+    if action == "assign":
+        if show(args.card)["task"]["status"] == "running":
+            raise WorkflowError("Wait for the current worker to settle before reassigning")
+        kanban("assign", "--", args.card, args.profile)
+    elif action == "edit":
+        fields = [f"--{name}={getattr(args, name)}" for name in ("title", "body", "priority")
+                  if getattr(args, name) is not None]
+        if not fields:
+            raise WorkflowError("Supply the card fields to edit")
+        kanban("edit", *fields, "--", args.card)
+    elif action == "unblock":
+        kanban("unblock", "--reason=" + args.reason, "--", args.card)
+        if show(args.card)["task"]["title"].startswith(MARKER):
+            args.action = "clear-escalation"
+            escalate(args)
+    elif action == "specify":
+        kanban("specify", "--", args.card)
+    elif action == "reopen-review":
+        if show(args.card)["task"]["status"] != "review":
+            raise WorkflowError("Reopen requires a settled Review card")
+        kanban("reopen-review", "--reason=" + args.reason, "--", args.card)
+        task = show(args.card)["task"]
+        if task["status"] not in {"ready", "todo"} or task["assignee"] != "developer":
+            raise WorkflowError("Hermes did not restore the card to its developer; verify routing before dispatch")
+        return task
+    else:
+        kanban(action, "--", args.card, args.reason)
+    return show(args.card)["task"]
+
+
+def publish_locked(args):
+    from publication import publish_candidates
+
+    manifest = policy()
+    card = show(args.card)
+    if card["task"]["status"] not in {"blocked", "ready", "review"}:
+        raise WorkflowError("Wait for the developer to park the candidate for publication")
+    run = next((run for run in sorted(card["runs"], key=lambda item: item["id"], reverse=True)
+                if run.get("profile") == "developer"), {})
+    if card["task"]["status"] != "review" and (run.get("id") != args.run_id or not run.get("ended_at")):
+        raise WorkflowError("The requested publication is not from the latest settled developer run")
+    directory = hermes_home() / "kanban-workflow" / "cards" / manifest["board"] / args.card
+    result = load(directory / "runs" / str(args.run_id) / "result.json")
+    if not result or result.get("status") not in {"awaiting_publication", "ready"}:
+        raise WorkflowError("The launcher has no verified publication candidate for this run")
+    metadata = result["metadata"]
+    if card["task"]["status"] == "review":
+        if (result["status"] != "ready" or card["task"]["assignee"] != "reviewer"
+                or run.get("outcome") != "review_requested"
+                or (run.get("metadata") or {}).get("pull_requests") != metadata.get("pull_requests")):
+            raise WorkflowError("The existing Review handoff does not match the saved publication")
+        return {"published": metadata["pull_requests"], "card": card["task"], "changed": False}
+    card_workspace = card["task"].get("workspace_path")
+    if not card_workspace or Path(metadata["workspace"]).resolve() != Path(card_workspace).resolve():
+        raise WorkflowError("The launcher result does not belong to this card workspace")
+    root = Path(card_workspace).resolve()
+    components = [component for component in metadata.get("components", []) if component.get("mode") == "pr"]
+    for component in components:
+        checkout = Path(component["checkout"])
+        if not checkout.is_absolute() or not checkout.resolve().is_relative_to(root):
+            raise WorkflowError(f"Component {component['name']} is outside the card workspace")
+        repo_policy(manifest, component["target"])
+        if (component.get("local_changes") or not SHA.fullmatch(component["head_sha"])
+                or not SHA.fullmatch(component["base_sha"])):
+            raise WorkflowError(f"Component {component['name']} has no complete clean candidate")
+    if not components:
+        raise WorkflowError("The handoff has no PR-bound components")
+    receipts = preserve_artifacts(kanban, hermes_home(), args.card, root, result.get("artifacts", []),
+                                  evidence_directory(manifest, args.card))
+    if result["status"] == "awaiting_publication":
+        options = {}
+        if any(component.get("stack_parent") for component in components):
+            from kanban import verified_stack_base
+
+            def stack_verifier(component):
+                received = verified_stack_base(
+                    SimpleNamespace(card=args.card, board=manifest["board"]),
+                    component["stack_parent"], component["target"],
+                    merged=bool(component.get("stack_retargeted")),
+                )
+                if received != component.get("stack_base"):
+                    raise WorkflowError("The live predecessor does not match the saved stack evidence")
+
+            options["stack_verifier"] = stack_verifier
+        published = publish_candidates(manifest, components, args.card, metadata["title"], **options)
+    else:
+        published = metadata["pull_requests"]
+    verified = json.loads(command(installed_command("handoff", args.card, args.run_id, "--board", manifest["board"])))
+    if verified.get("status") != "ready":
+        raise WorkflowError(verified.get("publication_problem")
+                            or "Draft publication could not be verified against the launcher handoff")
+    writeback = verified.get("references_writeback") or {}
+    if writeback.get("status") != "verified":
+        raise WorkflowError("Draft published; References writeback requires reconciliation: "
+                            + str(writeback.get("reason") or "no verification receipt"))
+    current = show(args.card)["task"]
+    if current["status"] == "blocked":
+        kanban("unblock", "--reason=Exact tested candidate verified on GitHub in draft", "--", args.card)
+        current = show(args.card)["task"]
+    if current["status"] == "ready" and current["assignee"] == "developer":
+        metadata = {**verified["metadata"], "artifact_receipts": receipts, "references_writeback": writeback}
+        summary = verified.get("summary") or "Published and verified the exact tested candidate as draft."
+        kanban("request-review", "--reviewer", "reviewer", "--summary=" + summary,
+               "--metadata=" + json.dumps(metadata), "--", args.card)
+        current = show(args.card)["task"]
+    if current["status"] != "review" or current["assignee"] != "reviewer":
+        raise WorkflowError("Draft verified but the board did not enter Review under the reviewer profile")
+    return {"published": published, "card": current, "references_writeback": writeback,
+            "changed": card["task"]["status"] != "review"}
+
+
+def publish(args):
+    with lock(hermes_home() / "kanban-workflow" / "dispatch.lock"):
+        return publish_locked(args)
+
+
+def previous_report():
+    reports = sorted(report_directory().glob("Architect-*.md"))
+    if reports:
+        return {"name": reports[-1].name, "report": reports[-1].read_text()}
+    return {}
+
+
+def report_directory(manifest=None):
+    slug = (manifest or policy())["slug"]
+    return hermes_home() / "project-state" / slug / "architect-reports"
+
+
+def report_destination(manifest):
+    repository = manifest["workspace"]
+    return {"repository": github_repo(repository["url"]), "branch": repository.get("base_branch"),
+            "path": manifest.get("report_path")}
+
+
+def architect_wiki_repository(home):
+    from github_app import private_file, read_project_config, valid_repo
+    from project_policy import recorded_repository
+
+    if recorded_repository(home) is not None:
+        return (read_project_config(home) or {}).get("wiki_repository")
+    path = home / "kanban-workflow" / "architect-wiki.json"
+    if not path.exists() and not path.is_symlink():
+        return None
+    if path.parent.resolve() != path.parent:
+        raise WorkflowError("Store Architect Wiki settings in the deployment's kanban-workflow directory")
+    try:
+        value = json.loads(private_file(path).read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        raise WorkflowError("Architect Wiki settings must be valid JSON") from None
+    if not isinstance(value, dict) or set(value) != {"repository"} or not valid_repo(value["repository"]):
+        raise WorkflowError("Set the Architect Wiki repository to a GitHub owner/repo name")
+    return value["repository"].lower()
+
+
+def publish_wiki_report(repository, name, content):
+    from wiki_reports import publish_report
+
+    config = hermes_home() / "kanban-workflow" / "github-app.json"
+    return publish_report(repository, name, content, config_path=config)
+
+
+def scheduled_revision_path(home, role):
+    return home / "kanban-workflow" / f"{role}-scheduled-revision.json"
+
+
+def scheduled_revision(home, role):
+    value = load(scheduled_revision_path(home, role))
+    if value is not None and (not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", value)):
+        raise WorkflowError(f"Invalid saved governing revision for the {role} scheduled pass")
+    return value
+
+
+def scheduled_chat(home, root, slug, role, revision, instructions, env):
+    state_path = home / "kanban-workflow" / f"{role}-scheduled-session.json"
+    state = load(state_path)
+    temporary_root = Path(tempfile.gettempdir()).resolve()
+    if state is None:
+        context = Path(tempfile.mkdtemp(prefix="hermes-role-context-", dir=temporary_root))
+        state = {"cwd": str(context), "title": f"{slug}-{role}-scheduled-{context.name.rsplit('-', 1)[-1]}"}
+        save(state_path, state)
+    else:
+        context = Path(state["cwd"])
+    if (context.parent != temporary_root or context.is_relative_to(root)
+            or not context.name.startswith("hermes-role-context-") or context.resolve() != context
+            or any((parent / ".git").exists() for parent in context.parents)):
+        raise WorkflowError("The scheduled role requires an isolated working directory outside Git checkouts")
+    context.mkdir(mode=0o700, exist_ok=True)
+    info = context.stat()
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700 or any(context.iterdir()):
+        raise WorkflowError("The scheduled role working directory must be private and empty")
+
+    pin_path = scheduled_revision_path(home, role)
+    pending = scheduled_revision(home, role)
+    if pending and pending != revision:
+        raise WorkflowError(f"The previous {role} pass did not confirm completion at {pending}. "
+                            f"Verify that it stopped before clearing {pin_path}")
+    save(pin_path, revision)
+    session = (["--resume", state["session_id"]] if state.get("session_id")
+               else ["--continue", state["title"], "--create-if-missing"])
+    env["TERMINAL_CWD"] = str(context)
+    # On a gateway resume --in and the explicit tool flags check the owner's frozen policy.
+    output = command(["hermes", "-p", role, "chat", *session, "--in", str(context),
+                      "--toolsets", TOOLSET, "--skills", f"hermes-kanban-{role}",
+                      "--oneshot", "--format", "stream-json", "-q", instructions],
+                     cwd=context, env=env, timeout=900)
+    final = None
+    for line in output.splitlines():
+        if line.startswith("{"):
+            event = json.loads(line)
+            if event.get("type") == "result":
+                final = event
+    if not final or final.get("exit_code") != 0 or not str(final.get("text") or "").strip():
+        raise WorkflowError(f"The {role} session returned no completed result")
+    if session_id := final.get("session_id"):
+        if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", session_id):
+            raise WorkflowError(f"The {role} session returned an invalid session ID")
+        save(state_path, {**state, "session_id": session_id})
+    pin_path.unlink()
+    return final["text"].strip() + "\n"
+
+
+def scheduled_run(role):
+    home = hermes_home()
+    root = workspace()
+    from project import approved_ref, environment
+
+    with lock(home / "kanban-workflow" / f"{role}.lock", blocking=False) as lease:
+        if lease is None:
+            raise WorkflowError(f"A {role} run is already active")
+        manifest, revision = policy_and_revision()
+        if manifest.get("mode") != "repository":
+            if github_repo(git(root, "remote", "get-url", "origin")) != github_repo(
+                manifest["workspace"].get("source_url", manifest["workspace"]["url"])
+            ):
+                raise WorkflowError("The workspace origin does not match the approved GitHub repository")
+            ref = approved_ref(root)
+            branch = ref.removeprefix("refs/remotes/origin/")
+            with lock(home / "kanban-workflow" / "project-fetch.lock"):
+                git(root, "fetch", "--no-tags", "--no-recurse-submodules", "origin",
+                    f"refs/heads/{branch}:{ref}")
+                manifest, revision = policy_and_revision()
+        wiki = architect_wiki_repository(home) if role == "architect" else None
+        if role == "coordinator":
+            try:
+                quota = read_quota()
+            except (WorkflowError, OSError, WebSocketException):
+                quota = {"windows": []}
+            if any(window["used_percent"] >= 100 for window in quota["windows"]):
+                return {"status": "paused", "summary": "Codex allowance is exhausted. New work will be checked on the next scheduled pass."}
+        instructions = {
+            "architect": ("Read the approved project documents, the latest report and the live board. "
+                          "Record actionable direction on verified cards and return the operator's complete Markdown report."),
+            "coordinator": ("Reconcile the current board and review every parked card. "
+                            "Route new work, resolve or escalate blockers, reconcile existing PRs and apply "
+                            "the quota-checked dispatch command to eligible work. Summarize actual changes and operator requests."),
+        }
+        env = {**environment(root, home=home), "HERMES_ENABLE_PROJECT_PLUGINS": "0",
+               "HERMES_KANBAN_APPROVED_SHA": revision}
+        for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME"):
+            env.pop(name, None)
+        content = scheduled_chat(home, root, manifest["slug"], role, revision, instructions[role], env)
+        if role == "coordinator":
+            if policy_and_revision()[1] != revision:
+                raise WorkflowError("The governing revision changed during the role pass; reconcile the board before rerunning")
+            return {"status": "reconciled", "summary": content}
+        name = f"Architect-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.md"
+        destination = report_directory(manifest) / name
+        plain = manifest.get("mode") == "repository"
+        if plain:
+            if not wiki and policy_and_revision()[1] != revision:
+                raise WorkflowError("Repository HEAD changed during planning. Reconcile the board before reporting.")
+            content = f"Repository revision `{revision}`\n\n" + content
+        else:
+            source_repo = manifest["workspace"]
+            repository = github_repo(source_repo.get("source_url", source_repo["url"]))
+            content = f"Approved workspace revision [`{revision}`](https://github.com/{repository}/commit/{revision})\n\n" + content
+        write_file(destination, content)
+        if plain and not wiki:
+            return {"status": "reported", "path": str(destination), "report": content}
+        try:
+            receipt = {"revision": revision}
+            if wiki:
+                data = content.encode("utf-8")
+                receipt.update(destination={"wiki_repository": wiki}, sha256=sha256(data).hexdigest())
+            else:
+                receipt["destination"] = report_destination(manifest)
+            save(destination.with_suffix(".json"), receipt)
+            if policy_and_revision()[1] != revision:
+                raise WorkflowError("The governing revision changed during the role pass. Verify the saved report before retrying publication")
+            if architect_wiki_repository(home) != wiki:
+                raise WorkflowError("The wiki destination changed during planning. Verify the saved report with the operator")
+            if wiki:
+                url = publish_wiki_report(wiki, name, data)
+            else:
+                from publication import publish_report
+
+                url = publish_report(manifest, revision, name, content)
+        except (WorkflowError, ValueError, OSError, RuntimeError) as exc:
+            return {"status": "publication_blocked", "report": str(destination), "reason": str(exc)}
+        return {"status": "published", "url": url, "report": content}
+
+
+def trusted_report_revision(saved, current):
+    revision = saved.get("revision")
+    if not isinstance(revision, str) or not SHA.fullmatch(revision) or git(workspace(), "merge-base", revision, current) != revision:
+        raise WorkflowError("The report does not come from a trusted ancestor of the approved project revision")
+    return revision
+
+
+def retry_report(name):
+    if not re.fullmatch(r"Architect-[0-9]{8}T[0-9]{6}Z\.md", name):
+        raise WorkflowError("Provide a saved Architect report name")
+
+    home = hermes_home()
+    with lock(home / "kanban-workflow" / "architect.lock", blocking=False) as lease:
+        if lease is None:
+            raise WorkflowError("An architect run is already active")
+        manifest, current = policy_and_revision()
+        directory = report_directory(manifest)
+        wiki = architect_wiki_repository(home)
+        if not wiki and manifest.get("mode") == "repository":
+            raise WorkflowError("Wiki publication is disabled. Saved reports are available locally in " + str(directory))
+        path = directory / name
+        receipt = path.with_suffix(".json")
+        if path.is_symlink() or receipt.is_symlink():
+            raise WorkflowError("Use the saved local Architect report and its regular publication receipt")
+        saved = load(receipt)
+        target = {"wiki_repository": wiki} if wiki else report_destination(manifest)
+        if not isinstance(saved, dict) or saved.get("destination") != target:
+            raise WorkflowError("The saved report has no publication receipt for the configured destination")
+        revision = trusted_report_revision(saved, current)
+        content = path.read_bytes()
+        if wiki:
+            if saved.get("sha256") != sha256(content).hexdigest():
+                raise WorkflowError("The saved report bytes do not match the publication receipt")
+            url = publish_wiki_report(wiki, name, content)
+        else:
+            from publication import publish_report
+
+            url = publish_report(manifest, revision, name, content)
+        return {"status": "published", "url": url}
+
+
+def positive(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("Provide a positive number")
+    return number
+
+
+def role_workprompt(args):
+    if args.role not in ROLE_PROFILES:
+        raise WorkflowError("Use the profile's own workprompt tool")
+    if args.action == "workprompt-read":
+        snapshot = workprompt_snapshot(args.role)
+        return {**snapshot, "context": workprompt_context(snapshot)}
+    data = json.load(sys.stdin)
+    if not isinstance(data, dict) or set(data) != {"content", "expected_revision"}:
+        raise WorkflowError("Supply the replacement text and the revision returned by read")
+    content, revision = data["content"], data["expected_revision"]
+    if not isinstance(content, str) or not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", revision):
+        raise WorkflowError("Supply the replacement text and the full revision returned by read")
+    repository = workprompt_repository()
+    if repository is None:
+        raise WorkflowError("No project workflow prompts repository is registered")
+    from workprompts import edit_prompt
+
+    commit = edit_prompt(repository, args.role, content, expected_commit=revision)
+    return {"status": "committed", "profile": args.role, "revision": commit}
+
+
+def parser():
+    cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    cli.add_argument("--role", choices=sorted(ROLE_PROFILES | {"operator"}), default="operator")
+    sub = cli.add_subparsers(dest="action", required=True)
+    for action in sorted(ARCHITECT | COORDINATOR | WORKPROMPT_ACTIONS | {"run", "retry-report"}):
+        p = sub.add_parser(action, allow_abbrev=False)
+        if action in {"show", "attachments", "comment", "assign", "edit", "link", "specify", "promote",
+                      "schedule", "unblock", "reopen-review", "escalate", "clear-escalation", "publish", "ready", "draft", "retarget", "merge", "archive"}:
+            p.add_argument("card", type=card_id)
+        if action == "list":
+            p.add_argument("--archived", action="store_true")
+            p.add_argument("--status", choices=("triage", "todo", "ready", "running", "blocked", "scheduled",
+                                                "review", "done", "archived"))
+        elif action == "document":
+            p.add_argument("path")
+        elif action == "github":
+            p.add_argument("repository")
+            p.add_argument("kind", choices=("repository", "issue", "pull", "revision", "tree", "file"))
+            p.add_argument("number", nargs="?", type=positive)
+            p.add_argument("--page", type=positive, default=1)
+            p.add_argument("--ref")
+            p.add_argument("--path")
+        elif action == "comment":
+            p.add_argument("text")
+        elif action == "assign":
+            p.add_argument("profile", choices=("developer", "reviewer", "none"))
+        elif action == "edit":
+            p.add_argument("--title")
+            p.add_argument("--body")
+            p.add_argument("--priority", type=int)
+        elif action == "link":
+            p.add_argument("parent", type=card_id)
+        elif action in {"promote", "schedule", "unblock", "reopen-review"}:
+            p.add_argument("reason")
+        elif action == "escalate":
+            p.add_argument("question")
+            p.add_argument("recommendation")
+            p.add_argument("after_reply")
+        elif action == "dispatch":
+            p.add_argument("--max", type=positive, default=1)
+        elif action == "publish":
+            p.add_argument("run_id", type=positive)
+        elif action in {"ready", "draft", "retarget", "merge"}:
+            p.add_argument("url")
+            if action == "merge":
+                p.add_argument("--method", choices=("merge", "squash", "rebase"), required=True)
+        elif action == "create":
+            p.add_argument("title")
+            p.add_argument("--body", required=True)
+            p.add_argument("--key", required=True)
+            p.add_argument("--priority", type=int, default=0)
+            p.add_argument("--parent", action="append", default=[], type=card_id)
+        elif action == "run":
+            p.add_argument("profile", choices=("architect", "coordinator"))
+        elif action == "retry-report":
+            p.add_argument("name")
+    return cli
+
+
+def perform(args):
+    action = args.action
+    if action in WORKPROMPT_ACTIONS:
+        return role_workprompt(args)
+    if args.role in {"developer", "reviewer"}:
+        raise WorkflowError(f"The {args.role} role cannot perform {action}")
+    allowed = {"architect": ARCHITECT, "coordinator": COORDINATOR}.get(args.role)
+    if allowed is not None and action not in allowed:
+        raise WorkflowError(f"The {args.role} role cannot perform {action}")
+    if action == "project":
+        manifest, revision = policy_and_revision()
+        return {"revision": revision, "manifest": manifest}
+    if action == "document":
+        return project_document(args)
+    if action == "github":
+        return github(args)
+    if action == "previous-report":
+        return previous_report()
+    if action == "create":
+        return create(args)
+    if action in {"escalate", "clear-escalation"}:
+        return escalate(args)
+    if action == "quota":
+        return read_quota()
+    if action == "dispatch":
+        return dispatcher(args)
+    if action == "publish":
+        return publish(args)
+    if action in {"ready", "merge", "archive"}:
+        return release(args)
+    if action == "draft":
+        return return_to_draft(args)
+    if action == "retarget":
+        return retarget_draft(args)
+    if action == "run":
+        return scheduled_run(args.profile)
+    if action == "retry-report":
+        return retry_report(args.name)
+    return board_action(args)
+
+
+def main():
+    args = parser().parse_args()
+    home = hermes_home()
+    os.environ.update(HERMES_HOME=str(home), HERMES_KANBAN_HOME=str(home))
+    try:
+        if args.role in {"architect", "coordinator"} and (revision := scheduled_revision(home, args.role)):
+            os.environ["HERMES_KANBAN_APPROVED_SHA"] = revision
+        result = perform(args)
+        if args.action == "run":
+            if result["status"] == "publication_blocked":
+                print(f"Architect report saved at {result['report']}. Publication blocked: {result['reason']}")
+                return 1
+            if result["status"] == "published":
+                print(result["report"].rstrip() + "\n\n[Published report](" + result["url"] + ")")
+            elif result["status"] == "reported":
+                print(result["report"].rstrip())
+            else:
+                print(result["summary"].rstrip())
+        else:
+            emit(result)
+    except (WorkflowError, ValueError, OSError, KeyError, RuntimeError, WebSocketException, sqlite3.Error) as exc:
+        emit({"status": "blocked", "reason": str(exc)})
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,377 @@
+# Copyright (c) 2026
+
+import errno
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+
+
+BOOTSTRAP = Path(__file__).resolve().parents[2] / "bootstrap.sh"
+ORIGIN = "https://github.com/milyin/hermes-kanban-workflow.git"
+OLD_ORIGIN = "git@github.com:milyin/HERMES_KANBAN_TEMPLATE.git"
+CURRENT = "project-aware-kanban"
+TEMPLATE = ".hermes-kanban-workflow"
+OLD_TEMPLATE = "HERMES_KANBAN_TEMPLATE"
+
+
+class BootstrapTest(unittest.TestCase):
+    def setUp(self):
+        area = tempfile.TemporaryDirectory()
+        self.addCleanup(area.cleanup)
+        self.area = Path(area.name).resolve()
+        self.remote = self.area / "remote"
+        self.remote.mkdir()
+        self.receipt = self.area / "receipt"
+        self.update_receipt = self.area / "update-receipt"
+        self.env = {
+            **os.environ,
+            "BOOTSTRAP_SCRIPT": str(BOOTSTRAP),
+            "BOOTSTRAP_RECEIPT": str(self.receipt),
+            "BOOTSTRAP_UPDATE_RECEIPT": str(self.update_receipt),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"url.{self.remote.as_uri()}.insteadOf",
+            "GIT_CONFIG_VALUE_0": ORIGIN,
+            "GIT_TERMINAL_PROMPT": "1",
+        }
+        self.git(self.remote, "init", "-b", CURRENT)
+        (self.remote / "install.sh").write_text(
+            "#!/usr/bin/env bash\nset -eu\n[[ -t 0 ]]\n"
+            "printf '%s\\n' \"$PWD\" \"$HERMES_INSTALL_PARENT\" \"$GIT_TERMINAL_PROMPT\" \"$@\" > \"$BOOTSTRAP_RECEIPT\"\n"
+        )
+        (self.remote / "update.sh").write_text(
+            '#!/usr/bin/env bash\nset -eu\n'
+            'printf "%s\\n" "$GIT_TERMINAL_PROMPT" "$@" > "$BOOTSTRAP_UPDATE_RECEIPT"\n'
+            'exit "${BOOTSTRAP_UPDATE_STATUS:-0}"\n'
+        )
+        (self.remote / ".gitignore").write_text("/.hermes-local/\n")
+        (self.remote / "version").write_text("first\n")
+        self.commit("First release")
+        self.git(self.remote, "branch", "main")
+
+    def git(self, checkout, *args):
+        return subprocess.check_output(
+            ["git", "-C", str(checkout), "-c", "user.name=Bootstrap Test",
+             "-c", "user.email=bootstrap@example.invalid", *args],
+            env=self.env, text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+
+    def commit(self, message):
+        self.git(self.remote, "add", "-A")
+        self.git(self.remote, "commit", "-m", message)
+
+    def run_bootstrap(self, *args, parent_input=None):
+        child, terminal = pty.fork()
+        if child == 0:
+            os.chdir(self.area)
+            os.execvpe("bash", ["bash", "-c", 'cat "$BOOTSTRAP_SCRIPT" | bash -s -- "$@"',
+                                "bootstrap-test", *map(str, args)], self.env)
+        output = bytearray()
+        responses = iter(parent_input if isinstance(parent_input, list) else
+                         [] if parent_input is None else [parent_input])
+        prompts_answered = 0
+        deadline = time.monotonic() + 15
+        try:
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([terminal], [], [], max(0, deadline - time.monotonic()))
+                if not ready:
+                    break
+                try:
+                    data = os.read(terminal, 4096)
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    data = b""
+                if not data:
+                    break
+                output.extend(data)
+                if output.count(b"Installation directory > ") > prompts_answered:
+                    prompts_answered += 1
+                    response = next(responses, None)
+                    if response is not None:
+                        os.write(terminal, f"{response}\n".encode())
+            else:
+                os.kill(child, signal.SIGKILL)
+            if time.monotonic() >= deadline:
+                try:
+                    os.kill(child, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        finally:
+            os.close(terminal)
+            _, status = os.waitpid(child, 0)
+        return os.waitstatus_to_exitcode(status), output.decode(errors="replace")
+
+    def test_pipe_prompts_and_hands_interactive_terminal_to_selected_parent(self):
+        parent = self.area / "a new parent"
+        alternate = self.area / "cdpath"
+        (alternate / parent.name).mkdir(parents=True)
+        self.env["CDPATH"] = str(alternate)
+        code, output = self.run_bootstrap(parent_input=parent.name)
+        self.assertEqual(code, 0, output)
+        self.assertIn("The directory you choose will be the root of this local Hermes instance.", output)
+        self.assertIn(".hermes-local/ directory stores the runtime and state", output)
+        self.assertIn(".hermes-kanban-workflow/ holds the workflow managed by the installer.", output)
+        self.assertIn("The workflow GitHub repository supplies role prompts and settings in .hermes-kanban-project-workflow/", output)
+        self.assertIn(".hermes-kanban-project-workspace/ supplies the Git worktrees for those cards.", output)
+        self.assertIn(f"absolute path or a path relative to {self.area}", output)
+        self.assertIn(f"Using {parent} as the local Hermes instance root.", output)
+        self.assertNotIn(f"Using {self.area} as the local Hermes instance root.", output)
+        checkout = parent / TEMPLATE
+        self.assertEqual(self.git(checkout, "branch", "--show-current"), CURRENT)
+        self.assertEqual(self.git(checkout, "config", "remote.origin.url"), ORIGIN)
+        self.assertEqual(self.receipt.read_text().splitlines(), [str(parent), str(parent), "1"])
+        self.assertFalse(list(parent.glob(".hermes-template.*")))
+
+    def test_explicit_parent_rejects_the_real_home_and_its_aliases_before_terminal_access(self):
+        home = Path.home()
+        alias = self.area / "home alias"
+        alias.symlink_to(home, target_is_directory=True)
+        for value in ("~", "~//", f"{home}/missing-bootstrap-parent/..", str(alias)):
+            with self.subTest(value=value):
+                result = subprocess.run(
+                    ["bash", "-s", "--", "--parent", value], input=BOOTSTRAP.read_bytes(),
+                    capture_output=True, env=self.env, start_new_session=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"The installation directory cannot be your home directory.", result.stderr)
+                self.assertFalse(self.receipt.exists())
+
+    def test_interactive_home_selection_reprompts_and_accepts_a_home_subfolder(self):
+        fake_home = self.area / "fixture-home"
+        fake_home.mkdir()
+        alias = self.area / "home alias"
+        alias.symlink_to(fake_home, target_is_directory=True)
+        # Override home discovery only in the child Python process so this
+        # regression test cannot write to the account's real home.
+        site = self.area / "python-fixture"
+        site.mkdir()
+        (site / "sitecustomize.py").write_text(
+            "import os\nfrom pathlib import Path\n"
+            "Path.home = classmethod(lambda cls: cls(os.environ['BOOTSTRAP_FIXTURE_HOME']))\n"
+        )
+        self.env.update(PYTHONPATH=str(site), BOOTSTRAP_FIXTURE_HOME=str(fake_home))
+        code, output = self.run_bootstrap(parent_input=[str(alias), "~/hermes-install"])
+        self.assertEqual(code, 0, output)
+        self.assertIn("The installation directory cannot be your home directory.", output)
+        self.assertEqual(output.count("Installation directory > "), 2)
+        chosen = fake_home / "hermes-install"
+        self.assertEqual(self.receipt.read_text().splitlines()[:2], [str(chosen), str(chosen)])
+        self.assertFalse((fake_home / TEMPLATE).exists())
+
+    def test_fast_forward_preserves_deployment_and_refuses_local_changes(self):
+        parent = self.area / "existing"
+        code, output = self.run_bootstrap("--parent", parent)
+        self.assertEqual(code, 0, output)
+        checkout = parent / TEMPLATE
+        state = checkout / ".hermes-local"
+        state.mkdir()
+        (state / "memory").write_bytes(b"existing state")
+        (self.remote / "version").write_text("second\n")
+        self.commit("Second release")
+        code, output = self.run_bootstrap("--parent", parent)
+        self.assertEqual(code, 0, output)
+        self.assertEqual((checkout / "version").read_text(), "second\n")
+        self.assertEqual((state / "memory").read_bytes(), b"existing state")
+
+        self.receipt.unlink()
+        (checkout / "version").write_text("local change\n")
+        code, output = self.run_bootstrap("--parent", parent)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("local changes", output)
+        self.assertEqual((checkout / "version").read_text(), "local change\n")
+        self.assertFalse(self.receipt.exists())
+
+    def bind_project(self, parent, *, manifest=False):
+        workspace = parent / "fixture-source"
+        workspace.mkdir()
+        settings = parent / ".hermes-local" / "kanban-workflow"
+        settings.mkdir(parents=True)
+        (settings / "workspace-root").write_text(f"{workspace}\n")
+        marker = "project-ref" if manifest else "plain-repository.json"
+        (settings / marker).write_text("refs/remotes/origin/main\n" if manifest else "{}\n")
+        return settings
+
+    def test_completed_managed_branch_uses_saved_upstream_before_the_installer(self):
+        parent = self.area / "completed managed deployment"
+        code, output = self.run_bootstrap("--parent", parent)
+        self.assertEqual(0, code, output)
+        self.assertFalse(self.update_receipt.exists())
+        self.bind_project(parent, manifest=True)
+        checkout = parent / TEMPLATE
+        branch = "hermes-local/completed-managed-deployment"
+        self.git(checkout, "switch", "-c", branch)
+        self.git(checkout, "commit", "--allow-empty", "-m", "Preserve local workflow edits")
+        head = self.git(checkout, "rev-parse", "HEAD")
+        self.git(checkout, "config", f"branch.{branch}.remote", "origin")
+        self.git(checkout, "config", f"branch.{branch}.merge", "refs/heads/main")
+        self.git(checkout, "config", "hermes.templateUpstream", json.dumps({
+            "remote": "origin", "source": f"refs/heads/{CURRENT}",
+            "tracking": f"refs/remotes/origin/{CURRENT}", "branch": branch,
+        }))
+
+        self.receipt.unlink()
+        code, output = self.run_bootstrap("--parent", parent)
+        self.assertEqual(0, code, output)
+        self.assertEqual(["0", "--deployment-root", str(parent)], self.update_receipt.read_text().splitlines())
+        self.assertEqual([str(parent), str(parent), "1"], self.receipt.read_text().splitlines())
+        self.assertEqual(head, self.git(checkout, "rev-parse", "HEAD"))
+
+        self.receipt.unlink()
+        self.update_receipt.unlink()
+        code, output = self.run_bootstrap("--parent", parent, "--ref", "main")
+        self.assertNotEqual(0, code, output)
+        self.assertIn(f"The existing template follows {CURRENT}", output)
+        self.assertFalse(self.update_receipt.exists())
+        self.assertFalse(self.receipt.exists())
+
+        self.env["BOOTSTRAP_UPDATE_STATUS"] = "17"
+        code, output = self.run_bootstrap("--parent", parent)
+        self.assertEqual(17, code, output)
+        self.assertTrue(self.update_receipt.is_file())
+        self.assertFalse(self.receipt.exists())
+
+    def test_completed_tracking_branch_delegates_but_pending_setup_fast_forwards(self):
+        parent = self.area / "bound tracking branch"
+        code, output = self.run_bootstrap("--parent", parent)
+        self.assertEqual(0, code, output)
+        settings = self.bind_project(parent)
+        (self.remote / "version").write_text("second\n")
+        self.commit("Second release")
+        checkout = parent / TEMPLATE
+        code, output = self.run_bootstrap("--parent", parent)
+        self.assertEqual(0, code, output)
+        self.assertEqual(["0", "--deployment-root", str(parent)], self.update_receipt.read_text().splitlines())
+        self.assertEqual("first\n", (checkout / "version").read_text())
+
+        self.update_receipt.unlink()
+        (settings / "fresh-install-pending").write_text("pending\n")
+        code, output = self.run_bootstrap("--parent", parent)
+        self.assertEqual(0, code, output)
+        self.assertFalse(self.update_receipt.exists())
+        self.assertEqual("second\n", (checkout / "version").read_text())
+
+    def test_fresh_bootstrap_leaves_the_previous_checkout_in_place(self):
+        parent = self.area / "previous installation"
+        previous = parent / OLD_TEMPLATE
+        parent.mkdir()
+        self.git(parent, "clone", "--branch", CURRENT, "--", ORIGIN, str(previous))
+        self.git(previous, "remote", "set-url", "origin", OLD_ORIGIN)
+        runtime = previous / ".hermes-local"
+        runtime.mkdir()
+        (runtime / "memory").write_bytes(b"existing state")
+        (self.remote / "version").write_text("renamed release\n")
+        self.commit("Rename workflow repository")
+
+        code, output = self.run_bootstrap("--parent", parent)
+
+        self.assertEqual(code, 0, output)
+        self.assertEqual("renamed release\n", (parent / TEMPLATE / "version").read_text())
+        self.assertEqual("first\n", (previous / "version").read_text())
+        self.assertEqual(b"existing state", (runtime / "memory").read_bytes())
+        self.assertEqual(OLD_ORIGIN, self.git(previous, "config", "--local", "--get", "remote.origin.url"))
+        self.assertEqual([str(parent), str(parent), "1"], self.receipt.read_text().splitlines())
+
+    def test_bound_old_installation_does_not_mix_with_the_hidden_layout(self):
+        parent = self.area / "bound old installation"
+        binding = parent / ".hermes-local" / "kanban-workflow" / "workspace-root"
+        binding.parent.mkdir(parents=True)
+        binding.write_text(f"{parent / 'existing source'}\n")
+        original = binding.read_bytes()
+        code, output = self.run_bootstrap("--parent", parent)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("An existing Hermes deployment is bound here", output)
+        self.assertEqual(original, binding.read_bytes())
+        self.assertFalse((parent / TEMPLATE).exists())
+        self.assertFalse(self.receipt.exists())
+
+    def test_unrelated_old_name_does_not_prevent_a_fresh_canonical_checkout(self):
+        parent = self.area / "with old name"
+        previous = parent / OLD_TEMPLATE
+        previous.mkdir(parents=True)
+        (previous / "keep").touch()
+
+        code, output = self.run_bootstrap("--parent", parent)
+
+        self.assertEqual(code, 0, output)
+        self.assertTrue((previous / "keep").is_file())
+        self.assertEqual(ORIGIN, self.git(parent / TEMPLATE, "config", "--local", "--get", "remote.origin.url"))
+
+    def test_refuses_local_commits_and_merge_over_ignored_files(self):
+        ahead = self.area / "ahead"
+        code, output = self.run_bootstrap("--parent", ahead)
+        self.assertEqual(code, 0, output)
+        ahead_checkout = ahead / TEMPLATE
+        self.git(ahead_checkout, "commit", "--allow-empty", "-m", "Local commit")
+        revision = self.git(ahead_checkout, "rev-parse", "HEAD")
+        code, output = self.run_bootstrap("--parent", ahead)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("local commits absent", output)
+        self.assertEqual(self.git(ahead_checkout, "rev-parse", "HEAD"), revision)
+
+        collision = self.area / "collision"
+        code, output = self.run_bootstrap("--parent", collision)
+        self.assertEqual(code, 0, output)
+        checkout = collision / TEMPLATE
+        state = checkout / ".hermes-local"
+        state.mkdir()
+        (state / "memory").write_bytes(b"existing state")
+        remote_state = self.remote / ".hermes-local"
+        remote_state.mkdir()
+        (remote_state / "memory").write_bytes(b"published file")
+        self.git(self.remote, "add", "-f", ".hermes-local/memory")
+        self.commit("Accidentally track a previously ignored file")
+        code, output = self.run_bootstrap("--parent", collision)
+        self.assertNotEqual(code, 0, output)
+        self.assertEqual((state / "memory").read_bytes(), b"existing state")
+
+    def test_existing_unrelated_path_and_failed_download_are_preserved(self):
+        parent = self.area / "existing"
+        occupied = parent / TEMPLATE
+        occupied.mkdir(parents=True)
+        (occupied / "keep").touch()
+        code, output = self.run_bootstrap("--parent", parent)
+        self.assertNotEqual(code, 0, output)
+        self.assertTrue((occupied / "keep").is_file())
+        self.assertFalse(self.receipt.exists())
+        missing = self.area / "missing"
+        code, output = self.run_bootstrap("--parent", missing, "--ref", "nonexistent")
+        self.assertNotEqual(code, 0, output)
+        self.assertFalse((missing / TEMPLATE).exists())
+        self.assertEqual(list(missing.iterdir()), [])
+
+    def test_explicit_governing_project_ref_is_forwarded_to_the_wizard(self):
+        parent = self.area / "with governing project"
+        ref = "refs/remotes/origin/project-definition"
+        options = ["--workspace-repo", "org/code", "--project-ref", ref, "--workflow-repo", "org/prompts",
+                   "--workspace-branch", "feature/code", "--workflow-branch", "release"]
+        code, output = self.run_bootstrap("--parent", parent, *options)
+        self.assertEqual(code, 0, output)
+        self.assertEqual([str(parent), str(parent), "1", *options], self.receipt.read_text().splitlines())
+
+    def test_explicit_main_and_no_terminal_behavior(self):
+        parent = self.area / "future"
+        code, output = self.run_bootstrap("--parent", parent, "--ref", "main")
+        self.assertEqual(code, 0, output)
+        self.assertIn(f"Using {parent} as the local Hermes instance root.", output)
+        self.assertEqual(self.git(parent / TEMPLATE, "branch", "--show-current"), "main")
+        unattended = self.area / "unattended"
+        result = subprocess.run(
+            ["bash", "-s", "--", "--parent", str(unattended)], input=BOOTSTRAP.read_bytes(),
+            capture_output=True, env=self.env, start_new_session=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"interactive terminal", result.stderr)
+        self.assertFalse(unattended.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

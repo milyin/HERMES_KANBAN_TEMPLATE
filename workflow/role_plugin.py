@@ -1,0 +1,129 @@
+"""Expose only the installed role's allowlisted project operations to Hermes."""
+# Copyright (c) 2026
+
+import json
+from pathlib import Path
+import subprocess
+
+
+NAME = "hermes_kanban_role"
+WORKPROMPT = "hermes_workprompt"
+PROFILES = {"architect", "coordinator", "developer", "reviewer"}
+COMMON = {
+    "project": "Read the board, repository settings, available instruction files and source commit.",
+    "document": "PATH from authoritative_docs.",
+    "list": "[--archived] [--status LANE].",
+    "show": "CARD.",
+    "github": "OWNER/REPO repository|issue|pull|revision|tree|file [NUMBER] [--page N] [--ref REF] [--path PATH]. Use revision first and its returned SHA for tree and file.",
+    "comment": "CARD TEXT.",
+}
+ROLE_ACTIONS = {
+    "architect": {
+        "previous-report": "Read the previous local Architect report.",
+        "create": "TITLE --body TEXT --key KEY [--priority N] [--parent CARD] (parent repeatable).",
+    },
+    "coordinator": {
+        "attachments": "CARD.",
+        "assign": "CARD developer|reviewer|none.",
+        "edit": "CARD [--title TEXT] [--body TEXT] [--priority N].",
+        "link": "CARD PARENT.",
+        "specify": "CARD. Resolve an existing Triage card through native specification.",
+        "promote": "CARD REASON.",
+        "schedule": "CARD REASON.",
+        "unblock": "CARD REASON.",
+        "reopen-review": "CARD REASON. Return a settled Review card to the existing developer.",
+        "escalate": "CARD QUESTION RECOMMENDATION AFTER_REPLY.",
+        "clear-escalation": "CARD.",
+        "quota": "Check the launcher account's current allowance.",
+        "dispatch": "[--max N]. Check quota and dispatch existing eligible work.",
+        "publish": "CARD RUN_ID. Publish the exact settled developer handoff as draft and route to Review.",
+        "ready": "CARD PR_URL. Promote an exact accepted draft.",
+        "draft": "CARD PR_URL. Return the App-authored PR of a reopened card to draft.",
+        "retarget": "CARD PR_URL. Move an exact stacked draft to its final base after verifying the predecessor merge.",
+        "merge": "CARD PR_URL --method merge|squash|rebase.",
+        "archive": "CARD. Verify all accepted PRs were merged before archiving.",
+    },
+}
+
+
+def register(context):
+    profile_home = Path(__file__).resolve().parents[2]
+    role = profile_home.name
+    if role not in PROFILES or profile_home.parent.name != "profiles":
+        raise RuntimeError("The workflow plugin must be installed inside a role profile")
+    home = profile_home.parents[1]
+    command = [str(home / "workflow-venv" / "bin" / "python"),
+               str(home / "kanban-workflow" / "roles.py"), "--role", role]
+    actions = COMMON | ROLE_ACTIONS[role] if role in ROLE_ACTIONS else {}
+
+    def invoke(action, arguments=(), *, data=None):
+        source = {"stdin": subprocess.DEVNULL} if data is None else {"input": json.dumps(data, ensure_ascii=False)}
+        try:
+            result = subprocess.run([*command, action, *arguments], cwd=home, **source,
+                                    capture_output=True, text=True, timeout=360)
+            return json.loads(result.stdout)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            return {"status": "blocked", "reason": "The workflow operation did not return valid JSON"}
+
+    def handle(args, **_):
+        action = args.get("action")
+        arguments = args.get("arguments", [])
+        if (not isinstance(action, str) or action not in actions or not isinstance(arguments, list)
+                or len(arguments) > 40 or any(not isinstance(value, str) for value in arguments)
+                or sum(len(value) for value in arguments) > 120_000):
+            return json.dumps({"status": "blocked", "reason": "Invalid action or arguments for this profile"})
+        return json.dumps(invoke(action, arguments), ensure_ascii=False)
+
+    def read_workprompt():
+        value = invoke("workprompt-read")
+        if not isinstance(value, dict):
+            return {"status": "blocked", "reason": "The workflow did not return a workprompt receipt"}
+        return value
+
+    def edit_workprompt(args, **_):
+        action = args.get("action")
+        if action == "read" and set(args) == {"action"}:
+            value = read_workprompt()
+            value.pop("context", None)
+        elif (action == "commit" and set(args) == {"action", "content", "expected_revision"}
+              and isinstance(args["content"], str) and isinstance(args["expected_revision"], str)):
+            value = invoke("workprompt-commit", data={key: args[key] for key in ("content", "expected_revision")})
+        else:
+            value = {"status": "blocked", "reason": "Read this profile's workprompt or supply its revision and replacement text"}
+        return json.dumps(value, ensure_ascii=False)
+
+    def load_workprompt(**_):
+        result = read_workprompt()
+        if result.get("status") == "blocked":
+            return {"action": "block", "message": f"Could not load the {role} project workprompt. {result['reason']}"}
+        if result.get("context"):
+            return {"context": result["context"]}
+        return None
+
+    workprompt = {"name": WORKPROMPT, "description": (
+        "Read or commit project adaptations for this profile. Use read to obtain the committed text and revision. "
+        "To commit an update, supply the replacement content and expected_revision. Managed role instructions "
+        "and permissions stay in force."
+    ), "parameters": {
+        "type": "object", "additionalProperties": False, "required": ["action"],
+        "properties": {"action": {"type": "string", "enum": ["read", "commit"]},
+                       "content": {"type": "string"}, "expected_revision": {"type": "string"}}}}
+    context.register_tool(name=WORKPROMPT, toolset=NAME, schema=workprompt, handler=edit_workprompt)
+    context.register_hook("pre_llm_call", load_workprompt)
+
+    if not actions:
+        return
+
+    description = "Run a scoped project operation. Supply each argument as its own string. " + " ".join(
+        f"{action}: {usage}" for action, usage in actions.items())
+    schema = {"name": NAME, "description": description, "parameters": {
+        "type": "object", "additionalProperties": False, "required": ["action"],
+        "properties": {"action": {"type": "string", "enum": list(actions)},
+                       "arguments": {"type": "array", "items": {"type": "string"}}}}}
+    def guard(tool_name="", **_):
+        if tool_name not in (NAME, WORKPROMPT):
+            return {"action": "block", "message": "Use the scoped Hermes project tool in this role profile."}
+        return None
+
+    context.register_tool(name=NAME, toolset=NAME, schema=schema, handler=handle)
+    context.register_hook("pre_tool_call", guard)

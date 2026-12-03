@@ -12,7 +12,8 @@ from codex_session import WorkflowError
 
 GITHUB_REPO = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
 PR_PATTERN = re.compile(rf"https://github\.com/({GITHUB_REPO})/pull/([1-9][0-9]*)/?", re.IGNORECASE)
-PR_FIELDS = "url,state,baseRefName,headRefName,headRefOid,headRepository,headRepositoryOwner,mergeable,statusCheckRollup"
+PR_FIELDS = ("url,state,baseRefName,headRefName,headRefOid,headRepository,headRepositoryOwner,"
+             "mergeable,mergeCommit,isDraft,statusCheckRollup")
 
 
 def command(args, *, cwd=None, env=None, timeout=90):
@@ -30,8 +31,8 @@ def command(args, *, cwd=None, env=None, timeout=90):
 
 
 def git(workspace, *args, timeout=90):
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
-    return command(["git", "-C", str(workspace), *args], env=env, timeout=timeout)
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1"}
+    return command(["git", "-c", "core.fsmonitor=false", "-C", str(workspace), *args], env=env, timeout=timeout)
 
 
 def remote_url(value):
@@ -85,9 +86,15 @@ def git_evidence(workspace):
     head = git(workspace, "rev-parse", "HEAD")
     remotes = git(workspace, "for-each-ref", "--format=%(refname)", "refs/remotes")
     unpublished = git(workspace, "rev-list", "--count", "HEAD", "--not", "--remotes") if remotes else None
+    if os.environ.get("HERMES_KANBAN_TASK"):
+        changes = git(workspace, "status", "--porcelain=v1", "--untracked-files=all").splitlines()
+    else:
+        from github_app import host_git_status
+
+        changes = host_git_status(workspace)
     return {
         "head_sha": head,
-        "local_changes": git(workspace, "status", "--porcelain=v1", "--untracked-files=all").splitlines(),
+        "local_changes": changes,
         "unpushed_commits": int(unpublished) if unpublished is not None else None,
     }
 
@@ -97,6 +104,87 @@ def git_root(workspace):
         return Path(git(workspace, "rev-parse", "--show-toplevel")).resolve()
     except WorkflowError:
         return None
+
+
+def verify_native_worktree(workspace, source, branch):
+    source = Path(source).resolve()
+    if workspace == source or git_root(workspace) != workspace or git_root(source) != source:
+        raise WorkflowError("Use the Hermes-created card worktree from this board's source checkout")
+    common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+    workspace_common = Path(git(workspace, *common)).resolve()
+    workspace_git = Path(git(workspace, "rev-parse", "--absolute-git-dir")).resolve()
+    if workspace_git == workspace_common or workspace_common != Path(git(source, *common)).resolve():
+        raise WorkflowError("The card worktree does not belong to this board's source checkout")
+    actual = git(workspace, "branch", "--show-current")
+    if not branch or actual != branch:
+        raise WorkflowError(f"The card worktree is on {actual or 'a detached HEAD'}. Expected the Hermes branch {branch}.")
+
+
+def native_origin(workspace):
+    if "origin" in git(workspace, "remote").splitlines():
+        return git(workspace, "config", "--local", "--get", "remote.origin.url")
+    return None
+
+
+def native_pr_base(workspace, repository):
+    try:
+        tracking = git(workspace, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+    except WorkflowError:
+        tracking = None
+    if tracking and tracking.startswith("refs/remotes/origin/"):
+        return tracking.removeprefix("refs/remotes/origin/")
+    info = json.loads(command(["gh", "repo", "view", repository, "--json", "defaultBranchRef"]))
+    branch = (info.get("defaultBranchRef") or {}).get("name")
+    if not branch:
+        raise WorkflowError("Specify the PR base branch in the card intake")
+    return branch
+
+
+def prepare_native_workspace(workspace, source, branch, intake, previous):
+    verify_native_worktree(workspace, source, branch)
+    if "components" in intake:
+        raise WorkflowError("Use one native card worktree for this single-repository board")
+    requested_repo, requested_branch, url = (intake.get(key) for key in ("repository", "branch", "pr"))
+    origin = native_origin(workspace)
+    if requested_repo and (not origin or remote_identity(requested_repo) != remote_identity(origin)):
+        raise WorkflowError("Use the board worktree's origin for a single-repository card")
+    publication = intake["deliverable"] == "pr"
+    if url and not publication:
+        raise WorkflowError("Select a PR deliverable to update an existing pull request")
+    if publication and not origin:
+        raise WorkflowError("Configure a GitHub origin on the source checkout or use a local-only deliverable")
+    target = github_repo(origin) if publication else None
+    if previous:
+        if (previous.get("workspace_mode") != "single-repository" or previous["cwd"] != str(workspace)
+                or previous["source_workspace"] != str(source) or previous["push_branch"] != branch
+                or previous["target"] != target):
+            raise WorkflowError("The saved session uses a different worktree, branch or deliverable")
+        known = previous.get("verified_pr") or previous["initial_pr"]
+        if url and (not known or url.rstrip("/").lower() != known.rstrip("/").lower()):
+            raise WorkflowError("The saved worktree is associated with a different pull request")
+        if publication and requested_branch and requested_branch not in {branch, previous["base_branch"]}:
+            raise WorkflowError("The saved pull request targets a different base branch")
+        return previous
+
+    base = None
+    if url:
+        pr = read_pr(url, target)
+        if (pr["state"] != "OPEN" or pr["headRefName"] != branch or head_repository(pr).lower() != target):
+            raise WorkflowError(f"Use an open pull request from this repository's Hermes branch {branch}")
+        if requested_branch and requested_branch not in {branch, pr["baseRefName"]}:
+            raise WorkflowError("The existing PR targets a different base branch")
+        base = pr["baseRefName"]
+        url = pr["url"]
+    elif publication:
+        base = requested_branch or native_pr_base(workspace, target)
+    if base:
+        if base == branch or base.startswith("-"):
+            raise WorkflowError("Choose a PR base different from the Hermes card branch")
+        git(workspace, "check-ref-format", f"refs/heads/{base}")
+    return {"workspace_mode": "single-repository", "source_workspace": str(source), "cwd": str(workspace),
+            "repository": origin, "branch": base, "target": target, "initial_pr": url,
+            "base_branch": base, "push_branch": branch, "push_repository": None,
+            "starting_head_sha": git(workspace, "rev-parse", "HEAD")}
 
 
 def prepare_workspace(card_workspace, kind, card_id, intake, previous_work):
@@ -188,8 +276,9 @@ def prepare_workspace(card_workspace, kind, card_id, intake, previous_work):
     }
 
 
-def verified_pr(work, head_sha, proposed_url=None):
+def find_pr(work, head_sha, proposed_url=None):
     url = work.get("verified_pr") or work["initial_pr"] or proposed_url
+    expected_repo = github_repo(work["push_repository"] or work["repository"])
     if url:
         pr = read_pr(url, work["target"])
     else:
@@ -197,19 +286,71 @@ def verified_pr(work, head_sha, proposed_url=None):
             "gh", "pr", "list", "--repo", work["target"], "--head", work["push_branch"],
             "--state", "open", "--json", PR_FIELDS,
         ]))
-        matching = [pr for pr in prs if pr["headRefOid"] == head_sha and pr["baseRefName"] == work["base_branch"]]
+        matching = [pr for pr in prs if pr["baseRefName"] == work["base_branch"]
+                    and pr["headRefName"] == work["push_branch"]
+                    and head_repository(pr).lower() == expected_repo]
+        exact = [pr for pr in matching if pr["headRefOid"] == head_sha]
+        matching = exact or matching
         if len(matching) != 1:
-            raise WorkflowError("No unique open PR matches the checkout's head commit and target branch")
+            raise WorkflowError(f"No unique open PR found for {expected_repo}:{work['push_branch']} "
+                                f"into {work['base_branch']}; provide the published PR URL")
         pr, = matching
+    target = PR_PATTERN.fullmatch(pr["url"])
+    if not target or target[1].lower() != work["target"].lower():
+        raise WorkflowError("The PR belongs to a different target repository")
     if pr["state"] != "OPEN":
         raise WorkflowError("The PR is not open")
     if pr["baseRefName"] != work["base_branch"] or pr["headRefName"] != work["push_branch"]:
         raise WorkflowError("The PR targets a different base or head branch")
-    if pr["headRefOid"] != head_sha:
-        raise WorkflowError("The PR head differs from the local checkout; publish or reconcile the latest changes")
+    head_repo = head_repository(pr)
+    if head_repo.lower() != expected_repo:
+        raise WorkflowError(f"The PR head belongs to a different repository: {head_repo}; expected {expected_repo}")
     checks = [{"name": check.get("name") or check.get("context"),
                "state": check.get("conclusion") or check.get("status") or check.get("state"),
                "url": check.get("detailsUrl") or check.get("targetUrl")}
               for check in (pr.get("statusCheckRollup") or [])]
     return {"pr_url": pr["url"], "head_sha": pr["headRefOid"], "mergeable": pr["mergeable"],
-            "head_repository": head_repository(pr), "base_branch": pr["baseRefName"], "checks": checks}
+            "head_repository": head_repo, "base_branch": pr["baseRefName"], "checks": checks}
+
+
+def verify_pr_checkout(work, evidence, proposed_url=None, declared_checkout=None):
+    primary = Path(work["cwd"]).resolve()
+    primary_head = evidence["head_sha"]
+    pr = find_pr(work, primary_head, proposed_url)
+    published = pr["head_sha"]
+    # Keep the GitHub identity for recovery without certifying the checkout's HEAD.
+    evidence.update(pr_url=pr["pr_url"], published_head_sha=published)
+    checkout = primary
+    local = evidence
+    if work.get("workspace_mode") == "single-repository" and declared_checkout not in (None, "."):
+        raise WorkflowError("Verify the PR in the native Hermes card worktree")
+    if declared_checkout is not None:
+        relative = Path(declared_checkout)
+        checkout = (primary / relative).resolve()
+        if relative.is_absolute() or not checkout.is_relative_to(primary) or not checkout.is_dir():
+            raise WorkflowError("The verification checkout must be a relative Git checkout inside the card workspace")
+        if git_root(checkout) != checkout:
+            raise WorkflowError(f"The verification path is not a Git checkout root: {checkout}")
+        if checkout != primary:
+            origin = git(checkout, "config", "--get", "remote.origin.url")
+            if remote_identity(origin) != ("github.com", pr["head_repository"].lower()):
+                raise WorkflowError(f"The verification checkout at {checkout} belongs to a different repository")
+            local = git_evidence(checkout)
+    if evidence["local_changes"]:
+        raise WorkflowError(f"Uncommitted files remain in the primary checkout {primary}: "
+                            + ", ".join(evidence["local_changes"][:12]))
+    if local["local_changes"]:
+        raise WorkflowError(f"Uncommitted files remain in the verification checkout {checkout}: "
+                            + ", ".join(local["local_changes"][:12]))
+    if local["head_sha"] != published:
+        raise WorkflowError(f"Published PR head {published} differs from {checkout} at {local['head_sha']} "
+                            f"(primary checkout {primary} at {primary_head}). Use the clean checkout at the "
+                            "published commit or publish the newer local work")
+    if checkout != primary and primary_head != published:
+        try:
+            git(checkout, "merge-base", "--is-ancestor", primary_head, published)
+        except WorkflowError as exc:
+            raise WorkflowError(f"Cannot verify that primary checkout {primary} at {primary_head} is an "
+                                f"ancestor of published head {published} in {checkout}; reconcile without "
+                                "discarding local work") from exc
+    evidence.update(pr, verification_checkout=str(checkout), unpushed_commits=0)
