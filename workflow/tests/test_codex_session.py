@@ -19,6 +19,17 @@ class HandoffHistoryTest(unittest.TestCase):
         request.assert_called_once_with("thread/start", {
             "cwd": "/work", "model": "worker-model", "approvalPolicy": "never", "permissions": "sandbox"})
 
+    def test_resume_uses_the_same_thread_and_current_permissions(self):
+        response = {"thread": {"id": "thread"}, "activePermissionProfile": {"id": "sandbox"}}
+        with patch.object(self.client, "request", return_value=response) as request:
+            self.assertEqual("thread", self.client.resume_thread("thread", Path("/work"), "worker-model",
+                                                                 permissions="sandbox"))
+        request.assert_called_once_with("thread/resume", {
+            "threadId": "thread", "cwd": "/work", "model": "worker-model", "approvalPolicy": "never",
+            "permissions": "sandbox", "excludeTurns": True,
+        })
+        self.assertEqual("sandbox", self.client.permission_profile)
+
     def test_dynamic_tool_calls_are_routed_to_the_current_codex_thread(self):
         tool = {"type": "function", "name": "github_app_publish", "description": "Publish drafts", "inputSchema": {}}
         callback = Mock(return_value={"pull_requests": ["https://github.com/example/client/pull/7"]})

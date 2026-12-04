@@ -48,9 +48,11 @@ When the SDK also requires a change, declare it as a second PR component. The re
 
 ## Codex session and operator access
 
-The launcher starts a Codex app server on a private Unix socket for each developer run. It opens a fresh thread in the card’s workspace and gives Codex the current intake, project prompt, and developer memory. The card shows one **Codex session** command. For a project installation, run `./session.sh CARD_ID` from the installation directory. It uses the bound board by default and accepts `--board BOARD`. It connects to the live server when available and resumes the latest saved thread once the worker releases the card lock. After workspace cleanup, the saved conversation opens read-only.
+The launcher starts a Codex app server on a private Unix socket for each Developer run and reopens the card’s saved thread when it exists. The Developer selects verbatim excerpts from the task, governing documents, and feedback. A resumed turn receives only new or changed excerpts and any updated checkout instructions. Codex implements, verifies, and publishes the work, then returns the evidence to the Developer for the Kanban handoff.
 
-A live connection lets the operator watch, steer, or continue the conversation in the same thread. The launcher tracks when the operator attaches and exits. It keeps collecting events and delays the handoff until the operator has disconnected and all active turns have finished. It then closes the server before verifying the result. On cancellation the launcher interrupts the active turn. A supervisor stops the Codex process group when the launcher exits, including after a crash, and holds the card lock through cleanup. A retry or review round starts a new thread using the existing card work and recorded feedback.
+The card shows one **Codex session** command. For a project installation, run `./session.sh CARD_ID` from the installation directory. It uses the bound board by default and accepts `--board BOARD`. It connects to the live server when available and resumes the latest saved thread once the worker releases the card lock. After workspace cleanup, the saved conversation opens read-only.
+
+A live connection lets the operator watch, steer, or continue the conversation in the same thread. The launcher delays the handoff until the operator has disconnected and all active turns have finished. It then closes the server before verifying the result. On cancellation the launcher interrupts the active turn. A supervisor stops the Codex process group when the launcher exits, including after a crash, and holds the card lock through cleanup.
 
 ## Handoff and review
 
