@@ -1,6 +1,7 @@
 # Copyright (c) 2026
 
 import json
+import os
 from pathlib import Path
 import shlex
 import sys
@@ -18,6 +19,43 @@ import role_plugin
 import kanban
 from runtime_packages import deploy, prepare
 import workprompts
+
+
+@unittest.skipUnless(os.environ.get("TEST_HERMES_PROJECT_CLI") == "1", "requires native Hermes")
+class KanbanConflictReopenTest(unittest.TestCase):
+    def test_completed_review_returns_to_developer_and_invalidates_dependents(self):
+        from hermes_cli import kanban_db as board, kanban_db_connect
+
+        with tempfile.TemporaryDirectory() as area:
+            environment = patch.dict(os.environ, {"HERMES_HOME": area, "HERMES_ENABLE_PROJECT_PLUGINS": "0"})
+            environment.start()
+            self.addCleanup(environment.stop)
+            path = Path(area) / "kanban.db"
+            with kanban_db_connect.connect_closing(db_path=path) as connection:
+                parent = board.create_task(connection, title="Generator change", assignee="developer")
+                self.assertTrue(board.request_review(connection, parent, reviewer="reviewer", summary="Draft tested"))
+                review_run = board.claim_review_task(connection, parent)
+                self.assertEqual((True, "developer"), board.request_changes(
+                    connection, parent, reason="Cover the missing case", expected_run_id=review_run.current_run_id,
+                ))
+                self.assertEqual("developer", board.get_task(connection, parent).assignee)
+                self.assertTrue(board.request_review(connection, parent, reviewer="reviewer", summary="Case added"))
+                self.assertTrue(board.complete_task(connection, parent, result="Accepted"))
+                completion = next(event for event in board.list_events(connection, parent) if event.kind == "completed")
+                child = board.create_task(connection, title="Consumer change", parents=[parent])
+                self.assertTrue(board.complete_task(connection, child, result="Accepted"))
+                receipt = {"card": parent, "review_run_id": completion.run_id, "developer": "developer",
+                           "database": str(path), "reason": "Resolve conflict in example/project#42"}
+
+            self.assertEqual("ready", role_plugin.reopen_conflicted_card(receipt)["status"])
+            with kanban_db_connect.connect_closing(db_path=path) as connection:
+                task = board.get_task(connection, parent)
+                self.assertEqual(("ready", "developer", None), (task.status, task.assignee, task.completed_at))
+                self.assertEqual("todo", board.get_task(connection, child).status)
+                self.assertEqual(receipt["reason"], board.list_comments(connection, parent)[-1].body)
+                self.assertIn("review_reopened", [event.kind for event in board.list_events(connection, parent)])
+            with self.assertRaisesRegex(ValueError, "changed"):
+                role_plugin.reopen_conflicted_card(receipt)
 
 
 class PluginFixture:
@@ -54,6 +92,16 @@ class WorkpromptRuntimeTest(unittest.TestCase):
         with patch.object(role_plugin, "__file__", str(location)):
             role_plugin.register(fixture)
         return fixture
+
+    def test_completed_review_hook_handles_only_the_review_workers_own_run(self):
+        complete = self.plugin("reviewer").hooks["kanban_task_completed"]
+        with patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_a", "HERMES_KANBAN_RUN_ID": "2"}), \
+                patch.object(role_plugin.subprocess, "run", return_value=SimpleNamespace(stdout='{"status":"ready"}')) as run:
+            complete(task_id="t_b", run_id=2)
+            complete(task_id="t_a", run_id=3)
+            run.assert_not_called()
+            complete(task_id="t_a", run_id=2)
+            self.assertEqual(["--role", "reviewer", "finish-review", "t_a", "2"], run.call_args.args[0][-5:])
 
     def test_all_profiles_get_current_committed_context_under_the_managed_rules(self):
         for role in workprompts.PROFILES:

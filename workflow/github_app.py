@@ -4,6 +4,8 @@
 
 import argparse
 import base64
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import os
 from pathlib import Path
@@ -27,6 +29,7 @@ GH_OPERATIONS = {
     "pr": {"create", "edit", "ready", "merge", "comment", "close", "reopen"},
     "issue": {"create", "edit", "comment", "close"},
 }
+APP_CALLBACK = ContextVar("github_app_callback", default=False)
 
 
 class GitHubError(ValueError):
@@ -42,8 +45,20 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def host_only():
-    if any(os.environ.get(key) for key in ("HERMES_KANBAN_TASK", "HERMES_DELEGATED_CHILD_CONTEXT")):
+    if os.environ.get("HERMES_DELEGATED_CHILD_CONTEXT") or (
+        os.environ.get("HERMES_KANBAN_TASK") and not APP_CALLBACK.get()
+    ):
         raise ValueError("GitHub App publication must run from the project host outside the worker")
+
+
+@contextmanager
+def app_callback():
+    """Use App credentials in a trusted launcher or review callback."""
+    state = APP_CALLBACK.set(True)
+    try:
+        yield
+    finally:
+        APP_CALLBACK.reset(state)
 
 
 def default_config():

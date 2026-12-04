@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 
 from websockets.exceptions import WebSocketException
 
@@ -39,6 +40,23 @@ NETWORK_DENIAL = re.compile(
     r'''Network access to \\?["']([a-z0-9][a-z0-9.-]*)\\?["'] was blocked: domain is not on the allowlist''',
     re.IGNORECASE,
 )
+PUBLISH_TOOL = {
+    "type": "function",
+    "name": "github_app_publish",
+    "description": "Publish the tested commits for this Kanban card as GitHub App drafts. "
+                   "Returns the exact draft URLs and head SHAs. Call again to update the same drafts after changes.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string", "description": "PR title. Defaults to the card title."},
+            "summary": {"type": "string", "description": "Describe the changes and the tests performed."},
+            "verification_checkouts": {"type": "object", "additionalProperties": {"type": "string"},
+                                       "description": "Optional component names mapped to relative Git checkout paths."},
+        },
+        "required": ["summary"],
+        "additionalProperties": False,
+    },
+}
 PROXY_DENIAL = re.compile(
     r'"status"\s*:\s*"blocked"\s*,\s*"host"\s*:\s*"([a-z0-9.-]+)"\s*,\s*"reason"\s*:\s*"not_allowed"',
     re.IGNORECASE,
@@ -334,8 +352,12 @@ def writeback_references(args, result, *, initial):
 
 
 def cmd_references(args):
-    if os.environ.get("HERMES_KANBAN_TASK") or os.environ.get("HERMES_DELEGATED_CHILD_CONTEXT"):
-        raise WorkflowError("Only the coordinator or operator may retry References writeback")
+    if os.environ.get("HERMES_DELEGATED_CHILD_CONTEXT"):
+        raise WorkflowError("References writeback requires the active Developer or operator")
+    active_worker = bool(os.environ.get("HERMES_KANBAN_TASK"))
+    if active_worker:
+        card, _ = read_card(args)
+        verify_run(args, card)
     directory = card_dir(args)
     with lock(directory / "run.lock", blocking=False) as lease:
         if lease is None:
@@ -344,7 +366,7 @@ def cmd_references(args):
         result = load(path)
         if not result or not verified_reference_urls(result):
             raise WorkflowError("This run has no verified pull request handoff to write back")
-        result = writeback_references(args, result, initial=False)
+        result = writeback_references(args, result, initial=active_worker)
         save(path, result)
         emit(result)
 
@@ -624,17 +646,23 @@ def codex_instruction(card, intake, work, adaptation=""):
         instruction += "Use the prepared Git checkouts at these workspace-relative paths for component work.\n"
         for component in work["components"]:
             path = Path(component["cwd"]).relative_to(work["cwd"])
+            if component.get("merged_pr"):
+                instruction += (f"- {component['name']}: {path}, preserve the merged PR's exact tested head "
+                                f"{component['verified_head_sha']} for integration evidence.\n")
+                continue
             if component["mode"] == "read_only":
                 instruction += f"- {component['name']}: {path}, read-only pin {component['revision']}.\n"
                 continue
             destination = component.get("verified_pr") or component["initial_pr"] or component["target"]
             instruction += (f"- {component['name']}: {path}, PR {destination}, base {component['base_branch']}, "
                             f"base commit {component['base_sha']}, head branch {component['push_branch']}.\n")
-        if work["host_publication"]:
+        has_pr = any(component["mode"] == "pr" for component in work["components"])
+        if has_pr and work["host_publication"]:
             instruction += ("Include the specified base commit in each tested PR head. Preserve existing published "
-                            "commits when integrating a new base. Commit tested PR changes and leave each checkout clean. The host "
-                            "publishes the tested commits, so do not push or create or edit GitHub PRs.\n")
-        else:
+                            "commits when integrating a new base. Commit tested PR changes and leave each checkout clean. "
+                            "Call the github_app_publish tool to open or update this card's draft PRs as the project GitHub App. "
+                            "Supply a useful title and summarize your changes and tests. Include the returned URLs in your report.\n")
+        elif has_pr:
             instruction += "Publish each PR component on its specified head branch and leave the checkouts clean.\n"
         instruction += ("Set top-level pr_url and verification_checkout to null. For each PR component, add a "
                         "pull_requests entry with component name, known PR URL or null, and verification_checkout "
@@ -697,7 +725,7 @@ def safe_artifacts(workspace, items):
     return list(dict.fromkeys(artifacts))
 
 
-def finish(directory, work, thread_id, initial, report, operator_attached, conversation):
+def finish(directory, work, thread_id, initial, report, operator_attached, conversation, *, published=None):
     workspace = Path(work["cwd"])
     if not operator_attached:
         if initial["status"] != "completed" or not report:
@@ -712,17 +740,17 @@ def finish(directory, work, thread_id, initial, report, operator_attached, conve
         if (report or {}).get("pr_url") or (report or {}).get("verification_checkout"):
             raise WorkflowError("Report multi-repository PRs in pull_requests by component name")
         try:
-            components = check_components(work, declarations)
+            components = check_components(work, declarations, expected=published)
         except (WorkflowError, OSError, ValueError, RuntimeError) as exc:
             return {"status": "blocked", "reason": str(exc), "metadata": evidence, "artifacts": artifacts}
         evidence.update(title=work.get("title"), components=components)
         collect_verified_prs(evidence)
         requests = [item for item in components if item["mode"] == "pr"]
-        if work["host_publication"] and requests:
-            status = "awaiting_publication"
-        else:
-            status = "needs_assessment" if operator_attached and not requests else "ready"
         save(directory / "work.json", save_verified_components(work, components))
+        if work["host_publication"] and requests and published is None:
+            return {"status": "blocked", "reason": "Call github_app_publish to publish the tested PRs in this Codex run",
+                    "metadata": evidence, "artifacts": artifacts}
+        status = "needs_assessment" if operator_attached and not requests else "ready"
         return {"status": status, "summary": None if operator_attached else report["summary"],
                 "verification": None if operator_attached else report["verification"],
                 "metadata": evidence, "artifacts": artifacts, "conversation": conversation if operator_attached else None}
@@ -785,9 +813,75 @@ def collect_verified_prs(evidence):
             evidence[key] = pulls[0][key]
 
 
+def publication_work(args, directory, result):
+    work = load(directory / "work.json")
+    manifest = project_manifest(args)
+    if not manifest or not work or not work.get("host_publication"):
+        raise WorkflowError("The approved project work for this run is unavailable")
+    if work["cwd"] != result["metadata"]["workspace"] or work.get("run_id") != args.run_id:
+        raise WorkflowError("The saved candidate belongs to a different Kanban run")
+    intake = read_intake(directory / "runs" / str(args.run_id) / "intake.json")
+    if component_plans(component_specs(intake, manifest), manifest) != work["component_plans"]:
+        raise WorkflowError("The approved project component policy changed since this run")
+    for component in work["components"]:
+        check_component_stack(component, lambda *pos, **kw: verified_stack_base(args, *pos, **kw))
+    return work
+
+
+def publish_from_codex(args, directory, work, arguments):
+    from github_app import app_callback
+    from publication import publish_candidates
+    from roles import retarget_draft, return_to_draft
+
+    if not isinstance(arguments, dict) or set(arguments) - {"title", "summary", "verification_checkouts"}:
+        raise WorkflowError("Supply the PR summary, optional title and optional verification checkouts")
+    title = arguments.get("title", work["title"])
+    summary = arguments.get("summary")
+    checkouts = arguments.get("verification_checkouts", {})
+    if not isinstance(title, str) or not isinstance(summary, str) or not summary.strip() or len(summary) > 60000:
+        raise WorkflowError("Supply a GitHub PR title and a concise summary of changes and tests")
+    if not isinstance(checkouts, dict) or any(not isinstance(path, str) for path in checkouts.values()):
+        raise WorkflowError("Use component names and relative paths for verification checkouts")
+    card, _ = read_card(args)
+    verify_run(args, card)
+    if os.environ.get("HERMES_KANBAN_TASK"):
+        references_db(args)
+    manifest = project_manifest(args)
+    if not manifest or Path(work["cwd"]) != Path(card["workspace_path"]).resolve():
+        raise WorkflowError("The approved project or the Developer workspace changed")
+    plans = component_plans(component_specs(read_intake(directory / "runs" / str(args.run_id) / "intake.json"),
+                                           manifest), manifest)
+    if plans != work["component_plans"]:
+        raise WorkflowError("The approved project component policy changed since this run")
+
+    def stack_verifier(component):
+        check_component_stack(component, lambda *pos, **kw: verified_stack_base(args, *pos, **kw))
+
+    declarations = {name: {"verification_checkout": path} for name, path in checkouts.items()}
+    candidates = check_components(work, declarations)
+    pending = [item for item in candidates if item["mode"] == "pr" and not item.get("already_merged")]
+    with app_callback():
+        for item in pending:
+            if url := item["pr_url"]:
+                pr = read_pr(url, item["target"])
+                operation = SimpleNamespace(card=args.card, url=url)
+                if item.get("stack_retargeted") and pr["baseRefName"] != item["base_branch"]:
+                    retarget_draft(operation, developer_run=args.run_id)
+                if pr["state"] == "OPEN" and not pr["isDraft"]:
+                    return_to_draft(operation)
+        receipts = publish_candidates(manifest, pending, args.card, title, body=summary,
+                                      stack_verifier=stack_verifier) if pending else []
+    urls = {item["name"]: item["pr_url"] for item in receipts}
+    expected = [{**item, "pr_url": urls[item["name"]]} if item["name"] in urls else item for item in candidates]
+    verified = check_components(work, {}, expected=expected)
+    work = save_verified_components(work, verified)
+    save(directory / "work.json", work)
+    return work, verified
+
+
 def cmd_handoff(args):
     if os.environ.get("HERMES_KANBAN_TASK") or os.environ.get("HERMES_DELEGATED_CHILD_CONTEXT"):
-        raise WorkflowError("Only the coordinator or operator may verify host publication")
+        raise WorkflowError("Only the project host may verify App publication")
     directory = card_dir(args)
     with lock(directory / "run.lock", blocking=False) as lease:
         if lease is None:
@@ -797,19 +891,9 @@ def cmd_handoff(args):
         if not result or result["status"] not in ("awaiting_publication", "ready"):
             raise WorkflowError("This run has no component publication handoff")
         if result["status"] == "awaiting_publication":
-            work = load(directory / "work.json")
-            manifest = project_manifest(args)
-            if not manifest or not work or not work.get("host_publication"):
-                raise WorkflowError("The approved project work for this run is unavailable")
             evidence = result["metadata"]
-            if work["cwd"] != evidence["workspace"] or work.get("run_id") != args.run_id:
-                raise WorkflowError("The saved candidate belongs to a different Kanban run")
             try:
-                intake = read_intake(path.with_name("intake.json"))
-                if component_plans(component_specs(intake, manifest), manifest) != work["component_plans"]:
-                    raise WorkflowError("The approved project component policy changed since this run")
-                for component in work["components"]:
-                    check_component_stack(component, lambda *pos, **kw: verified_stack_base(args, *pos, **kw))
+                work = publication_work(args, directory, result)
                 components = check_components(work, {}, expected=evidence["components"])
             except (WorkflowError, OSError, ValueError, RuntimeError) as exc:
                 result = {**result, "publication_problem": str(exc)}
@@ -823,6 +907,8 @@ def cmd_handoff(args):
             result.pop("publication_problem", None)
             save(path, result)
         result = writeback_references(args, result, initial=False)
+        if result.get("references_writeback", {}).get("status") == "verified":
+            result.pop("publication_problem", None)
         save(path, result)
         emit(result)
 
@@ -857,7 +943,8 @@ def allowlist_block(log_path, error="", *, sandbox=None):
     }
 
 
-def run_codex(directory, run_id, work, instruction, model, log_path, lease, *, network_proxy="inherit", sandbox=None):
+def run_codex(directory, run_id, work, instruction, model, log_path, lease, *, network_proxy="inherit", sandbox=None,
+              publication_args=None):
     cwd = Path(work["cwd"])
     options = {"network_proxy": network_proxy}
     profile = None
@@ -865,7 +952,17 @@ def run_codex(directory, run_id, work, instruction, model, log_path, lease, *, n
         if network_proxy != "inherit":
             raise WorkflowError("Clear the pending card proxy override and use the project sandbox settings")
         profile, options["config_overrides"] = launch_configuration(sandbox, hermes_home(), cwd)
+    published = None
+
+    def publish(arguments):
+        nonlocal work, published
+        work, published = publish_from_codex(publication_args, directory, work, arguments)
+        return {"pull_requests": [{"component": item["name"], "pr_url": item["pr_url"], "head_sha": item["head_sha"]}
+                                  for item in published if item["mode"] == "pr"]}
+
     with app_server(cwd, codex_env(cwd, managed=bool(sandbox)), log_path, lease_fd=lease.fileno(), **options) as (client, endpoint):
+        if publication_args:
+            client.tools[PUBLISH_TOOL["name"]] = (PUBLISH_TOOL, publish)
         thread_id = client.open_thread(cwd, model, permissions=profile)
         if profile and client.permission_profile != profile:
             raise WorkflowError("Codex did not report the configured sandbox profile for this thread")
@@ -891,7 +988,7 @@ def run_codex(directory, run_id, work, instruction, model, log_path, lease, *, n
     # A recovered command denial is not a blocker for a verified completed turn.
     # Actual terminal denials are handled by cmd_run's exception path.
     return finish(
-        directory, work, thread_id, initial_turn, report, operator_attached, transcript,
+        directory, work, thread_id, initial_turn, report, operator_attached, transcript, published=published,
     )
 
 
@@ -947,15 +1044,16 @@ def cmd_run(args):
             save(directory / "work.json", work)
             instruction = codex_instruction(card, intake, work, workprompt_context(workprompt_snapshot("developer")))
             network_proxy = take_network_proxy_override(directory / NEXT_NETWORK_PROXY)
+            publication_args = args if manifest and any(item["mode"] == "pr" for item in work["components"]) else None
             try:
                 result = run_codex(directory, args.run_id, work, instruction, model, log_path, lease,
-                                   network_proxy=network_proxy, sandbox=sandbox)
+                                   network_proxy=network_proxy, sandbox=sandbox, publication_args=publication_args)
             except RpcError as exc:
                 if model == default_model or not exc.model_rejected:
                     raise
                 fallback_from = model
                 result = run_codex(directory, args.run_id, work, instruction, default_model, log_path, lease,
-                                   network_proxy=network_proxy, sandbox=sandbox)
+                                   network_proxy=network_proxy, sandbox=sandbox, publication_args=publication_args)
         except (WorkflowError, OSError, ValueError, KeyError, WebSocketException) as exc:
             reason = str(exc)
             denial = (allowlist_block(log_path, reason, sandbox=sandbox)

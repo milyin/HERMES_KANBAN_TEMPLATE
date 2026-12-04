@@ -82,6 +82,10 @@ class RolesTest(unittest.TestCase):
             ("architect", ["dispatch"]),
             ("architect", ["merge", "t_a", URL, "--method", "squash"]),
             ("coordinator", ["run", "architect"]),
+            ("coordinator", ["publish", "t_a", "1"]),
+            ("coordinator", ["ready", "t_a", URL]),
+            ("coordinator", ["draft", "t_a", URL]),
+            ("coordinator", ["retarget", "t_a", URL]),
         ]:
             with self.subTest(role=role, action=arguments[0]):
                 args = roles.parser().parse_args(["--role", role, *arguments])
@@ -114,6 +118,39 @@ class RolesTest(unittest.TestCase):
         card["events"].append({"kind": "completed", "run_id": 3})
         with self.assertRaisesRegex(WorkflowError, "independent reviewer"):
             roles.latest_review(card)
+
+    def test_conflict_handoff_requires_exact_open_pr_at_the_reviewed_base(self):
+        card = reviewed_card()
+        card["runs"][1]["metadata"]["pull_requests"][0].update(head_sha=HEAD, base_branch="develop")
+        args = SimpleNamespace(card="t_a", url=URL)
+        candidate = {"headRefOid": HEAD, "baseRefName": "develop", "state": "OPEN", "mergeable": "CONFLICTING"}
+        with patch.object(roles, "policy", return_value=MANIFEST), patch.object(roles, "show", return_value=card), \
+                patch.object(roles, "references_db", return_value=Path("/fixture/kanban.db")), \
+                patch.object(roles, "pull_request") as pull:
+            for changes in ({"headRefOid": OLD_HEAD}, {"mergeable": "UNKNOWN"}, {"state": "MERGED"},
+                            {"baseRefName": "main"}):
+                with self.subTest(changes=changes):
+                    pull.return_value = ("example/project", "42", {**candidate, **changes})
+                    with self.assertRaises(WorkflowError):
+                        roles.conflict_handoff(args)
+            pull.return_value = ("example/project", "42", candidate)
+            result = roles.conflict_handoff(args)
+            self.assertEqual(("merge_conflict", 2, "developer"),
+                             (result["status"], result["review_run_id"], result["developer"]))
+            self.assertIn(f"example/project#42 at {HEAD}", result["reason"])
+
+    def test_reviewer_completion_readies_only_the_current_accepted_handoff(self):
+        args = roles.parser().parse_args(["--role", "reviewer", "finish-review", "t_a", "2"])
+        with patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_a", "HERMES_KANBAN_RUN_ID": "2"}), \
+                patch.object(roles, "policy", return_value=MANIFEST), \
+                patch.object(roles, "show", return_value=reviewed_card()) as show, \
+                patch.object(roles, "release", return_value={"status": "ready", "url": URL}) as release:
+            self.assertEqual("ready", roles.perform(args)["status"])
+            release.assert_called_once_with(SimpleNamespace(action="ready", card="t_a", url=URL))
+            show.return_value["events"].append({"kind": "completed", "run_id": 3})
+            with self.assertRaisesRegex(WorkflowError, "completion changed"):
+                roles.perform(args)
+            self.assertEqual(1, release.call_count)
 
     def test_stacked_candidate_needs_fresh_final_base_evidence(self):
         card = reviewed_card()
@@ -192,7 +229,7 @@ class RolesTest(unittest.TestCase):
             key.parent.mkdir(mode=0o700)
             key.touch(mode=0o600)
 
-            def invoke_cli(arguments):
+            def invoke_cli(arguments, *, env):
                 with patch.object(sys, "argv", arguments[1:]):
                     return github_app.main()
 
@@ -327,7 +364,7 @@ class RolesTest(unittest.TestCase):
         app = SimpleNamespace(load_config=lambda: {"slug": "example-app"},
                               installation_token=lambda *a, **k: "test", api=api)
         publisher = SimpleNamespace(branch_sha=lambda *a: HEAD)
-        args = roles.parser().parse_args(["--role", "coordinator", "retarget", "t_a", URL])
+        args = roles.parser().parse_args(["retarget", "t_a", URL])
         with patch.dict(sys.modules, {"github_app": app, "publication": publisher}), \
                 patch("kanban.verified_stack_base", return_value={**parent, "merge_sha": OLD_HEAD}), \
                 patch.object(roles, "policy", return_value=MANIFEST), \
@@ -339,7 +376,13 @@ class RolesTest(unittest.TestCase):
             comparison = "ahead"
             self.assertTrue(roles.perform(args)["changed"])
             self.assertFalse(roles.perform(args)["changed"])
-        self.assertEqual(calls, [{"base": "develop"}])
+            remote_base = parent["branch"]
+            card["task"].update(status="running", assignee="developer", current_run_id=5)
+            card["runs"].append({"id": 5, "profile": "developer"})
+            with self.assertRaisesRegex(WorkflowError, "current Developer run"):
+                roles.retarget_draft(args, developer_run=4)
+            self.assertTrue(roles.retarget_draft(args, developer_run=5)["changed"])
+        self.assertEqual(calls, [{"base": "develop"}, {"base": "develop"}])
 
     def test_archive_rechecks_every_accepted_pull_request(self):
         args = roles.parser().parse_args(["archive", "t_a"])

@@ -2,7 +2,10 @@
 # Copyright (c) 2026
 
 import json
+import logging
+import os
 from pathlib import Path
+import sqlite3
 import subprocess
 
 
@@ -37,14 +40,46 @@ ROLE_ACTIONS = {
         "escalate": "CARD QUESTION RECOMMENDATION AFTER_REPLY.",
         "clear-escalation": "CARD.",
         "dispatch": "[--max N]. Dispatch existing eligible work.",
-        "publish": "CARD RUN_ID. Publish the exact settled developer handoff as draft and route to Review.",
-        "ready": "CARD PR_URL. Promote an exact accepted draft.",
-        "draft": "CARD PR_URL. Return the App-authored PR of a reopened card to draft.",
-        "retarget": "CARD PR_URL. Move an exact stacked draft to its final base after verifying the predecessor merge.",
+        "resume-stack": "CARD. Resume an interim accepted stack when its predecessor has merged.",
         "merge": "CARD PR_URL --method merge|squash|rebase.",
+        "rework-conflict": "CARD PR_URL. Reopen a Done card for its Developer when its exact reviewed PR has a merge conflict.",
         "archive": "CARD. Verify all accepted PRs were merged before archiving.",
     },
 }
+
+
+def reopen_conflicted_card(verification):
+    from hermes_cli import kanban_db as board, kanban_db_connect
+
+    card = verification["card"]
+    reviewer_run = verification["review_run_id"]
+    developer = verification["developer"]
+    if developer != "developer":
+        raise ValueError("The reviewed handoff has no Developer to resume it")
+    with kanban_db_connect.connect_closing(db_path=Path(verification["database"])) as conn:
+        with board.write_txn(conn):
+            task = board.get_task(conn, card)
+            completion = conn.execute(
+                "SELECT run_id FROM task_events WHERE task_id = ? AND kind = 'completed' ORDER BY id DESC LIMIT 1",
+                (card,),
+            ).fetchone()
+            if (task is None or task.status != "done" or task.claim_lock or completion is None
+                    or completion["run_id"] != reviewer_run):
+                raise ValueError("The Done card or its review changed while checking the conflict")
+            status = board._landing_status_after_parents(conn, card)
+            conn.execute(
+                "UPDATE tasks SET status = ?, assignee = ?, current_run_id = NULL, completed_at = NULL "
+                "WHERE id = ?",
+                (status, developer, card),
+            )
+            reason = verification["reason"]
+            board.add_comment(conn, card, "coordinator", reason)
+            board._append_event(conn, card, "status", {"status": status, "reason": reason})
+            board._append_event(conn, card, "review_reopened", {"status": status, "implementer": developer})
+            changes = board.invalidate_descendants_for_parent_reopen(conn, card, author="coordinator")
+        for pid, claim_lock, started_at in changes["terminations"]:
+            board._terminate_reclaimed_worker(pid, claim_lock, started_at=started_at)
+    return {"status": status, "card": card, "assignee": developer, "reason": reason}
 
 
 def register(context):
@@ -110,6 +145,18 @@ def register(context):
     ), toolset=MEMORY_TOOLSET)
     context.register_hook("pre_llm_call", load_workprompt)
 
+    if role == "reviewer":
+        def finish_review(task_id, run_id, **_):
+            if (task_id != os.environ.get("HERMES_KANBAN_TASK")
+                    or str(run_id) != os.environ.get("HERMES_KANBAN_RUN_ID")):
+                return
+            result = invoke("finish-review", (task_id, str(run_id)))
+            if result.get("status") == "blocked":
+                logging.getLogger(__name__).warning("Could not make reviewed PRs ready for %s: %s",
+                                                    task_id, result.get("reason"))
+
+        context.register_hook("kanban_task_completed", finish_review)
+
     if not actions:
         return
 
@@ -121,7 +168,13 @@ def register(context):
                     or len(arguments) > 40 or any(not isinstance(value, str) for value in arguments)
                     or sum(len(value) for value in arguments) > 120_000):
                 return json.dumps({"status": "blocked", "reason": "Invalid action or arguments for this profile"})
-            return json.dumps(invoke(action, arguments), ensure_ascii=False)
+            result = invoke(action, arguments)
+            if action == "rework-conflict" and result.get("status") == "merge_conflict":
+                try:
+                    result = reopen_conflicted_card(result)
+                except (ValueError, sqlite3.Error) as error:
+                    result = {"status": "blocked", "reason": str(error)}
+            return json.dumps(result, ensure_ascii=False)
 
         description = "Run a scoped project operation. Supply each argument as its own string. " + " ".join(
             f"{action}: {usage}" for action, usage in allowed.items())

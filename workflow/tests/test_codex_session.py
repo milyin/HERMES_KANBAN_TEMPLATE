@@ -1,7 +1,8 @@
+import json
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from codex_session import CodexClient, RpcError
@@ -17,6 +18,28 @@ class HandoffHistoryTest(unittest.TestCase):
             self.assertEqual("new-thread", self.client.open_thread(Path("/work"), "worker-model", permissions="sandbox"))
         request.assert_called_once_with("thread/start", {
             "cwd": "/work", "model": "worker-model", "approvalPolicy": "never", "permissions": "sandbox"})
+
+    def test_dynamic_tool_calls_are_routed_to_the_current_codex_thread(self):
+        tool = {"type": "function", "name": "github_app_publish", "description": "Publish drafts", "inputSchema": {}}
+        callback = Mock(return_value={"pull_requests": ["https://github.com/example/client/pull/7"]})
+        self.client.tools[tool["name"]] = (tool, callback)
+        with patch.object(self.client, "request", return_value={"thread": {"id": "new-thread"}}) as request:
+            self.client.open_thread(Path("/work"), "worker-model")
+        self.assertEqual([tool], request.call_args.args[1]["dynamicTools"])
+        message = {"jsonrpc": "2.0", "id": "call", "method": "item/tool/call",
+                   "params": {"threadId": "new-thread", "tool": tool["name"], "arguments": {"summary": "Tested"}}}
+        self.client.connection = Mock()
+        self.client.connection.recv.return_value = json.dumps(message)
+        self.client.receive(1)
+        callback.assert_called_once_with({"summary": "Tested"})
+        result = json.loads(self.client.connection.send.call_args.args[0])["result"]
+        self.assertTrue(result["success"])
+        self.assertIn("https://github.com/example/client/pull/7", result["contentItems"][0]["text"])
+        message["params"]["threadId"] = "unrelated-thread"
+        self.client.connection.recv.return_value = json.dumps(message)
+        self.client.receive(1)
+        self.assertEqual(1, callback.call_count)
+        self.assertIn("error", json.loads(self.client.connection.send.call_args.args[0]))
 
     def test_handoff_requests_chat_summary_not_tool_output(self):
         initial = {"id": "initial", "items": [{"type": "userMessage", "content": [

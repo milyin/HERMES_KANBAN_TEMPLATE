@@ -3,12 +3,12 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -147,7 +147,8 @@ class ProjectHandoffTest(unittest.TestCase):
         return code, json.loads(output.getvalue())
 
     def run_candidate(self, *, write_names=("client", "server"), pins=("shared",), dirty_pin=False,
-                      overrides=None, merge_final=False, reported_urls=None):
+                      overrides=None, merge_final=False, merge_current_base=False, reported_urls=None,
+                      merged_components=(), publish=False, legacy=False):
         specs = [{"name": name, "repository": f"example/{name}", "mode": "pr", "branch": "main"}
                  for name in write_names]
         for item in specs:
@@ -160,33 +161,54 @@ class ProjectHandoffTest(unittest.TestCase):
         client = MagicMock()
         client.completed = {"turn": {"status": "completed"}}
         client.messages = {}
+        client.tools = {}
 
         def finish_test(cwd, model, instruction):
             self.assertEqual(cwd, self.workspace)
-            self.assertIn("The host publishes", instruction)
+            if write_names:
+                self.assertIn("github_app_publish", instruction)
             for name in write_names:
                 checkout = self.workspace / "repos" / name
                 self.assertIn(f"repos/{name}", instruction)
+                if name in merged_components:
+                    self.assertIn(f"{name}: repos/{name}, preserve the merged PR's exact tested head", instruction)
+                    continue
                 if merge_final:
                     self.git(checkout, "merge", "--no-ff", "refs/remotes/origin/release", "-m", "Integrate final")
+                if merge_current_base:
+                    self.git(checkout, "merge", "--no-ff", "refs/remotes/origin/main", "-m", "Integrate current base")
                 self.git(checkout, "commit", "--allow-empty", "-m", f"Tested {name}")
             if dirty_pin:
                 (self.workspace / "repos" / pins[0] / "changed").touch()
             (self.workspace / "tests.log").write_text("test evidence")
+            urls = dict(reported_urls or {})
+            if publish:
+                _, tool = client.tools["github_app_publish"]
+                result = tool({"title": "Tested component changes", "summary": "Ran the integration tests."})
+                urls.update({item["component"]: item["pr_url"] for item in result["pull_requests"]})
             client.messages["turn"] = json.dumps(dict(
                 status="ready", summary="Changes ready", verification="Tests run",
                 pr_url=None, verification_checkout=None, artifacts=["tests.log"],
-                pull_requests=[dict(component=name, pr_url=(reported_urls or {}).get(name), verification_checkout=None)
+                pull_requests=[dict(component=name, pr_url=urls.get(name), verification_checkout=None)
                                for name in write_names],
             ))
             return "turn"
 
         client.start_turn.side_effect = finish_test
         client.open_thread.return_value = "thread"
-        with patch.object(kanban, "app_server", return_value=contextlib.nullcontext((client, None))), \
+        worker = {"HERMES_KANBAN_TASK": CARD, "HERMES_KANBAN_RUN_ID": self.run_id,
+                  "HERMES_KANBAN_BOARD": BOARD, "HERMES_KANBAN_DB": str(self.database)}
+        with patch.dict(os.environ, worker), \
+                patch.object(kanban, "app_server", return_value=contextlib.nullcontext((client, None))), \
                 patch.object(kanban, "wait_for_handoff", return_value=False):
             code, result = self.invoke("run")
         self.assertEqual(code, 0)
+        if legacy:
+            self.assertEqual("blocked", result["status"])
+            self.assertIn("Call github_app_publish", result["reason"])
+            result.update(status="awaiting_publication", summary="Saved candidate", verification="Tests run")
+            result.pop("reason")
+            kanban.save(self.run_dir / "result.json", result)
         return result
 
     def publish(self, candidate, name, number, *, base="main"):
@@ -226,13 +248,13 @@ class ProjectHandoffTest(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(self.database)) as db, db:
             db.execute("UPDATE tasks SET current_run_id = ?", (int(self.run_id),))
 
-    def run_stack(self):
+    def run_stack(self, *, legacy=False):
         return self.run_candidate(write_names=("client",), pins=(),
-                                  overrides={"client": {"stack_parent": PARENT, "branch": f"kanban/{PARENT}"}})
+                                  overrides={"client": {"stack_parent": PARENT, "branch": f"kanban/{PARENT}"}}, legacy=legacy)
 
     def retargeted_intake(self, *, valid_merge):
         predecessor = self.stack()
-        candidate = self.run_stack()
+        candidate = self.run_stack(legacy=True)
         self.assertEqual(candidate["status"], "awaiting_publication")
         self.publish(candidate, "client", 11, base=f"kanban/{PARENT}")
         self.assertEqual(self.invoke("handoff")[1]["status"], "ready")
@@ -250,7 +272,7 @@ class ProjectHandoffTest(unittest.TestCase):
         return candidate, checkout, {"client": {"pr": published["url"], "branch": None}}
 
     def test_multiple_candidates_publish_independently_and_all_links_are_written_once(self):
-        candidate = self.run_candidate()
+        candidate = self.run_candidate(legacy=True)
         self.assertEqual(candidate["status"], "awaiting_publication")
         self.assertEqual(candidate["metadata"]["title"], "Two component changes")
         by_name = {item["name"]: item for item in candidate["metadata"]["components"]}
@@ -281,7 +303,7 @@ class ProjectHandoffTest(unittest.TestCase):
         self.assertEqual(inspected["pull_requests"], ready["metadata"]["pull_requests"])
 
     def test_single_candidate_in_an_unrelated_workspace_keeps_legacy_metadata(self):
-        candidate = self.run_candidate(write_names=("client",), pins=())
+        candidate = self.run_candidate(write_names=("client",), pins=(), legacy=True)
         self.assertEqual(candidate["status"], "awaiting_publication")
         self.publish(candidate, "client", 11)
         _, ready = self.invoke("handoff")
@@ -317,79 +339,75 @@ class ProjectHandoffTest(unittest.TestCase):
                     with self.assertRaisesRegex(kanban.WorkflowError, "unexpected PR"):
                         kanban.check_components(saved, declaration)
 
-    def test_review_rework_updates_the_same_draft_and_requests_fresh_review(self):
-        first = self.run_candidate(write_names=("client",), pins=())
-        self.assertEqual("awaiting_publication", first["status"])
-        (initial,) = first["metadata"]["components"]
-        old_head = initial["head_sha"]
-        self.publish(first, "client", 7)
-        self.assertEqual("ready", self.invoke("handoff")[1]["status"])
-        saved = kanban.load(self.directory / "work.json")
-        draft = self.published["example/client"]["url"]
-        self.assertIsNone(saved["components"][0]["initial_pr"])
-        self.assertEqual(draft, saved["components"][0]["verified_pr"])
+    def test_codex_creates_and_updates_the_same_draft_during_its_run(self):
+        remote = DraftRemote(self.revisions["client"], "example/client", branch=f"kanban/{CARD}")
 
-        self.next_run()
-        revised = self.run_candidate(write_names=("client",), pins=(), reported_urls={"client": draft})
-        self.assertEqual("awaiting_publication", revised["status"])
-        self.assertEqual([], revised["metadata"]["pull_requests"])
-        (candidate,) = revised["metadata"]["components"]
-        new_head = candidate["head_sha"]
-        self.assertNotEqual(old_head, new_head)
-        self.assertEqual(draft, candidate["pr_url"])
-        self.assertEqual(old_head, self.published["example/client"]["headRefOid"])
-        work = kanban.load(self.directory / "work.json")
-        self.assertEqual(saved["component_plans"], work["component_plans"])
-        self.assertEqual(old_head, work["components"][0]["verified_head_sha"])
-        self.assertEqual(new_head, work["components"][0]["candidate_head_sha"])
+        def github_request(path, token, body=None):
+            value = remote.request(path, token, body)
+            if remote.pr:
+                self.published["example/client"] = dict(
+                    url=remote.pr["html_url"], state="OPEN", headRefName=remote.branch, baseRefName="main",
+                    isDraft=True, headRefOid=remote.head, headRepository={"nameWithOwner": "example/client"},
+                    mergeable="MERGEABLE", statusCheckRollup=[],
+                )
+            return value
 
-        remote = DraftRemote(candidate["base_sha"], "example/client", branch=f"kanban/{CARD}")
-        remote.head = old_head
-        remote.create_draft()
-        task = {**self.card(), "status": "blocked"}
-        run = {"profile": "developer", "id": int(self.run_id), "ended_at": 1}
-        review_updates = []
-
-        def push(checkout, repo, sha, branch, token):
-            remote.push(checkout, repo, sha, branch, token)
-            self.published[repo]["headRefOid"] = sha
-
-        def inspect_handoff(argv):
-            self.assertEqual(["handoff", CARD, int(self.run_id), "--board", BOARD], argv[2:])
-            code, result = self.invoke("handoff")
-            self.assertEqual(0, code)
-            return json.dumps(result)
-
-        def board(action, *args):
-            if action == "unblock":
-                task["status"] = "ready"
-                return ""
-            self.assertEqual("request-review", action)
-            self.assertEqual(("--reviewer", "reviewer"), args[:2])
-            review_updates.append(json.loads(next(item.removeprefix("--metadata=") for item in args
-                                                  if item.startswith("--metadata="))))
-            task.update(status="review", assignee="reviewer")
-            return ""
-
-        with patch.object(roles, "policy", return_value=self.manifest), \
-                patch.object(roles, "show", return_value={"task": task, "runs": [run]}), \
-                patch.object(roles, "kanban", side_effect=board), \
-                patch.object(roles, "command", side_effect=inspect_handoff), \
-                patch.object(roles, "preserve_artifacts", return_value=[]), \
-                patch.object(github_app, "load_config", return_value={"slug": "example-app"}), \
+        with patch.object(github_app, "load_config", return_value={"slug": "example-app"}), \
                 patch.object(github_app, "installation_token", return_value="token"), \
-                patch.object(github_app, "api", side_effect=remote.request), \
-                patch.object(github_app, "push_candidate", side_effect=push):
-            published = roles.publish(SimpleNamespace(card=CARD, run_id=int(self.run_id)))
+                patch.object(github_app, "api", side_effect=github_request), \
+                patch.object(github_app, "push_candidate", side_effect=remote.push):
+            first = self.run_candidate(write_names=("client",), pins=(), publish=True)
+            self.assertEqual("ready", first["status"])
+            self.assertEqual("verified", first["references_writeback"]["status"])
+            (initial,) = first["metadata"]["pull_requests"]
+            self.assertIn("Ran the integration tests.", remote.writes[1][1]["body"])
+            saved = kanban.load(self.directory / "work.json")
+            self.assertIsNone(saved["components"][0]["initial_pr"])
 
-        self.assertEqual([("push", new_head)], remote.writes)
-        self.assertEqual(draft, published["published"][0]["pr_url"])
-        self.assertEqual("review", published["card"]["status"])
-        (review,) = review_updates
-        (reviewed_candidate,) = review["pull_requests"]
-        self.assertEqual(draft, reviewed_candidate["pr_url"])
-        self.assertEqual(new_head, reviewed_candidate["head_sha"])
-        self.assertEqual(new_head, reviewed_candidate["published_head_sha"])
+            self.next_run()
+            revised = self.run_candidate(write_names=("client",), pins=(), publish=True)
+            self.assertEqual("ready", revised["status"])
+            (updated,) = revised["metadata"]["pull_requests"]
+            self.assertEqual(initial["pr_url"], updated["pr_url"])
+            self.assertNotEqual(initial["head_sha"], updated["head_sha"])
+            self.assertEqual(updated["head_sha"], updated["published_head_sha"])
+            self.assertEqual(saved["component_plans"], kanban.load(self.directory / "work.json")["component_plans"])
+
+        self.assertEqual(["push", "draft", "push"], [action for action, _ in remote.writes])
+        self.assertEqual(("push", initial["head_sha"]), remote.writes[0])
+        self.assertEqual(("push", updated["head_sha"]), remote.writes[2])
+        self.assertEqual("running", self.card()["status"])
+
+    def test_merge_conflict_rework_restores_cleaned_checkout_and_fetches_current_base(self):
+        first = self.run_candidate(pins=(), legacy=True)
+        self.publish(first, "client", 7)
+        self.publish(first, "server", 8)
+        self.assertEqual("ready", self.invoke("handoff")[1]["status"])
+        checkout = self.workspace / "repos/client"
+        merged_checkout = self.workspace / "repos/server"
+        remote = self.remotes["client"]
+        self.git(remote, "fetch", str(checkout), f"HEAD:refs/heads/kanban/{CARD}")
+        old_head = self.git(checkout, "rev-parse", "HEAD")
+        merged_head = self.git(merged_checkout, "rev-parse", "HEAD")
+        self.git(self.remotes["server"], "fetch", str(merged_checkout), "HEAD:refs/pull/8/head")
+        self.published["example/server"]["state"] = "MERGED"
+        self.git(remote, "commit", "--allow-empty", "-m", "Advance the target base")
+        base = self.git(remote, "rev-parse", "HEAD")
+        shutil.rmtree(checkout)
+        shutil.rmtree(merged_checkout)
+        self.next_run()
+
+        updated = self.run_candidate(pins=(), merge_current_base=True, merged_components=("server",))
+
+        self.assertEqual("blocked", updated["status"])
+        self.assertIn("Call github_app_publish", updated["reason"])
+        candidate, merged = updated["metadata"]["components"]
+        self.assertEqual(base, candidate["base_sha"])
+        self.assertEqual(self.published["example/client"]["url"], candidate["pr_url"])
+        self.assertEqual(old_head, kanban.load(self.directory / "work.json")["components"][0]["verified_head_sha"])
+        self.assertEqual(old_head, self.git(checkout, "merge-base", "HEAD", old_head))
+        self.assertTrue(merged["already_merged"])
+        self.assertEqual(merged_head, merged["head_sha"])
 
     def test_read_only_investigation_and_modified_pin(self):
         ready = self.run_candidate(write_names=())
@@ -404,7 +422,7 @@ class ProjectHandoffTest(unittest.TestCase):
 
     def test_stack_uses_same_repo_exact_direct_parent_approval(self):
         predecessor = self.stack()
-        result = self.run_stack()
+        result = self.run_stack(legacy=True)
         self.assertEqual(result["status"], "awaiting_publication")
         component = result["metadata"]["components"][0]
         self.assertEqual(component["base_sha"], predecessor["headRefOid"])
@@ -437,13 +455,15 @@ class ProjectHandoffTest(unittest.TestCase):
 
     def test_retarget_retains_thread_and_checkout_and_uses_actual_final_tip(self):
         first, checkout, overrides = self.retargeted_intake(valid_merge=True)
+        self.published["example/client"]["baseRefName"] = f"kanban/{PARENT}"
         original_thread = kanban.load(self.directory / "thread.json")
-        retargeted = self.run_candidate(write_names=("client",), pins=(), overrides=overrides, merge_final=True)
+        retargeted = self.run_candidate(write_names=("client",), pins=(), overrides=overrides, merge_final=True, legacy=True)
         self.assertEqual(retargeted["status"], "awaiting_publication")
         evidence = retargeted["metadata"]["components"][0]
         self.assertEqual(evidence["checkout"], str(checkout))
         self.assertTrue(evidence["stack_retargeted"])
         self.assertEqual(evidence["base_branch"], "release")
+        self.assertEqual(f"kanban/{PARENT}", self.published["example/client"]["baseRefName"])
         self.assertEqual(evidence["base_sha"], self.git(self.remotes["client"], "rev-parse", "release"))
         self.assertNotEqual(evidence["head_sha"], first["metadata"]["components"][0]["head_sha"])
         self.assertEqual(kanban.load(self.directory / "thread.json"), original_thread)

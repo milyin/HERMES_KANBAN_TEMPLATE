@@ -38,7 +38,9 @@ ARCHITECT = {"project", "document", "list", "show", "github",
              "comment", "create"}
 COORDINATOR = {"project", "document", "list", "show", "github", "attachments",
                "comment", "assign", "edit", "link", "specify", "promote", "schedule", "unblock", "reopen-review",
-               "escalate", "clear-escalation", "dispatch", "publish", "ready", "draft", "retarget", "merge", "archive"}
+               "escalate", "clear-escalation", "dispatch", "resume-stack", "merge", "rework-conflict", "archive"}
+OPERATOR_PUBLICATION_ACTIONS = {"publish", "ready", "draft", "retarget"}
+STACK_REVIEW_ACCEPTED = "Stack accepted for final-base retargeting"
 SHA = re.compile(r"[0-9a-f]{40}")
 MARKER = "NEEDS YOU: "
 AUTOMATION_SIGNATURE = re.compile(
@@ -107,8 +109,13 @@ def installed_command(*args):
 
 
 def app_gh(repository, *args):
+    from github_app import host_only
+
+    host_only()
+    env = dict(os.environ)
+    env.pop("HERMES_KANBAN_TASK", None)
     return command([sys.executable, str(Path(__file__).with_name("github_app.py")), "--config",
-                    str(hermes_home() / "kanban-workflow" / "github-app.yaml"), "gh", repository, *args])
+                    str(hermes_home() / "kanban-workflow" / "github-app.yaml"), "gh", repository, *args], env=env)
 
 
 def gh_api(endpoint, *, paginate=False, key=None):
@@ -311,9 +318,10 @@ def release(args):
                 raise WorkflowError("The latest review changed while checking the archive")
             metadata = developer_handoff(latest).get("metadata") or {}
             receipts = metadata.get("artifact_receipts", [])
-            if metadata.get("artifacts"):
+            developer_artifacts = [*metadata.get("artifacts", []), *metadata.get("artifact_attachment_ids", [])]
+            if developer_artifacts:
                 receipts = [*receipts, *referenced_attachments(kanban, hermes_home(), args.card,
-                                                               metadata["artifacts"])]
+                                                               developer_artifacts)]
             review_id = completion_event(latest)["run_id"]
             review_run = next(run for run in latest["runs"] if run["id"] == review_id)
             reviewer_metadata = review_run.get("metadata") or {}
@@ -341,8 +349,10 @@ def release(args):
                     raise WorkflowError("A pull request no longer matches the complete accepted handoff")
             repository, number, pr = pull_request(url)
             repo_policy(manifest, repository)
-            if pr["headRefOid"] != head or pr["state"] != "OPEN":
+            if pr["headRefOid"] != head or pr["state"] not in {"OPEN", "MERGED"}:
                 raise WorkflowError("The live open PR does not match the reviewed head")
+            if pr["state"] == "MERGED":
+                return {"status": "merged", "url": url, "head": head, "changed": False}
             changed = pr["isDraft"]
             if changed:
                 if all_reviewed_prs(show(args.card)) != targets:
@@ -359,6 +369,30 @@ def release(args):
         app_gh(repository, "pr", "merge", number, f"--{args.method}", "--match-head-commit", head)
         _, _, pr = inspect_release(manifest, url, head, merged=True)
         return {"status": "merged", "url": url, "merge_sha": pr["mergeCommit"]["oid"]}
+
+
+def conflict_handoff(args):
+    manifest = policy()
+    card = show(args.card)
+    targets = all_reviewed_prs(card)
+    target = targets.get(args.url.rstrip("/").lower())
+    if target is None:
+        raise WorkflowError("The conflicted PR must be part of the current Done review")
+    url, head = target
+    repository, number, pr = pull_request(url)
+    repo_policy(manifest, repository)
+    require_reviewed_base(card, url, pr)
+    if pr["state"] != "OPEN" or pr["headRefOid"] != head or pr["mergeable"] != "CONFLICTING":
+        raise WorkflowError("GitHub must confirm conflicts on the exact accepted, open PR")
+    return {
+        "status": "merge_conflict",
+        "card": args.card,
+        "review_run_id": completion_event(card)["run_id"],
+        "developer": developer_handoff(card)["profile"],
+        "database": str(references_db(SimpleNamespace(board=manifest["board"], card=args.card))),
+        "reason": (f"Resolve the merge conflict in {repository}#{number} at {head} against {pr['baseRefName']}. "
+                   "Merge the current base into the card branch, retest the affected components, and request fresh review."),
+    }
 
 
 def return_to_draft(args):
@@ -395,7 +429,7 @@ def return_to_draft(args):
         return {"status": "draft", "url": url, "head": head, "changed": True}
 
 
-def retarget_draft(args):
+def retarget_draft(args, *, developer_run=None):
     import github_app
     from kanban import verified_stack_base
     from publication import branch_sha
@@ -404,11 +438,17 @@ def retarget_draft(args):
     root = hermes_home() / "kanban-workflow"
     with lock(root / "dispatch.lock"), lock(root / "release.lock"):
         card = show(args.card)
-        if card["task"]["status"] not in {"review", "blocked"}:
-            raise WorkflowError("Retargeting requires a settled stack in Review or Blocked")
+        task = card["task"]
+        if developer_run is None:
+            if task["status"] not in {"review", "blocked"}:
+                raise WorkflowError("Operator retargeting requires a settled stack in Review or Blocked")
+        elif (task["status"] != "running" or task["assignee"] != "developer"
+              or task.get("current_run_id") != developer_run):
+            raise WorkflowError("Retargeting requires the current Developer run")
         handoff = developer_handoff(card)
-        latest_developer = max((run["id"] for run in card["runs"] if run.get("profile") == "developer"), default=None)
-        if handoff.get("id") != latest_developer:
+        latest_developer = max((run["id"] for run in card["runs"] if run.get("profile") == "developer"
+                                and run["id"] != developer_run), default=None)
+        if not handoff or (developer_run is None and handoff.get("id") != latest_developer):
             raise WorkflowError("The published stack does not match the latest developer handoff")
         metadata = handoff.get("metadata") or {}
         components = metadata.get("pull_requests", [])
@@ -460,13 +500,61 @@ def retarget_draft(args):
         changed = base != final
         if changed:
             latest = show(args.card)
-            if latest["task"]["status"] != card["task"]["status"] or developer_handoff(latest) != handoff:
+            if ((latest["task"]["status"], latest["task"].get("current_run_id"))
+                    != (task["status"], task.get("current_run_id")) or developer_handoff(latest) != handoff):
                 raise WorkflowError("The card or saved handoff changed during retarget verification")
             github_app.api(endpoint, token, {"base": final}, method="PATCH")
         if verified_base() != final:
             raise WorkflowError("GitHub did not confirm the same child draft at its intended final base")
         return {"status": "retargeted", "url": url, "head": head, "base": final, "changed": changed,
                 "card": show(args.card)["task"]}
+
+
+def resume_stack(args):
+    from kanban import verified_stack_base
+
+    manifest = policy()
+    with lock(hermes_home() / "kanban-workflow" / "dispatch.lock"):
+        card = show(args.card)
+        task = card["task"]
+        reviewer = max((run for run in card["runs"] if run.get("profile") == "reviewer"),
+                       key=lambda run: run["id"], default={})
+        if (task["status"] not in {"blocked", "review"} or task["assignee"] != "reviewer"
+                or reviewer.get("outcome") != "blocked"
+                or not (reviewer.get("summary") or "").startswith(STACK_REVIEW_ACCEPTED)):
+            raise WorkflowError("The Reviewer must accept the interim stacked draft before final-base rework")
+        handoff = developer_handoff(card).get("metadata") or {}
+        stacks = [item for item in handoff.get("pull_requests", [])
+                  if item.get("stack_parent") and not item.get("stack_retargeted")]
+        if not stacks:
+            raise WorkflowError("The Developer handoff has no stacked drafts to resume")
+        for item in stacks:
+            verified_stack_base(SimpleNamespace(card=args.card, board=manifest["board"]),
+                                item["stack_parent"], item["target"], merged=True)
+        if task["status"] == "blocked":
+            kanban("unblock", "--", args.card)
+        return board_action(SimpleNamespace(action="reopen-review", card=args.card,
+            reason="The predecessor merged. Integrate and test the final base, then publish the same draft for fresh review."))
+
+
+def finish_review(args):
+    from github_app import app_callback
+
+    if (os.environ.get("HERMES_KANBAN_TASK") != args.card
+            or os.environ.get("HERMES_KANBAN_RUN_ID") != str(args.run_id)):
+        raise WorkflowError("Use the current Review worker's completion")
+    if policy().get("mode") == "repository":
+        return {"status": "skipped"}
+    card = show(args.card)
+    if card["task"]["status"] != "done" or (completion_event(card) or {}).get("run_id") != args.run_id:
+        raise WorkflowError("The Review completion changed before PR readiness")
+    if not (developer_handoff(card).get("metadata") or {}).get("pull_requests"):
+        return {"status": "skipped"}
+    with app_callback():
+        return {"status": "ready", "pull_requests": [
+            release(SimpleNamespace(action="ready", card=args.card, url=url))
+            for url, _ in all_reviewed_prs(card).values()
+        ]}
 
 
 def escalate(args):
@@ -628,11 +716,12 @@ def publish_locked(args):
 
     manifest = policy()
     card = show(args.card)
-    if card["task"]["status"] not in {"blocked", "ready", "review"}:
+    task = card["task"]
+    if task["status"] not in {"blocked", "ready", "review"}:
         raise WorkflowError("Wait for the developer to park the candidate for publication")
     run = next((run for run in sorted(card["runs"], key=lambda item: item["id"], reverse=True)
                 if run.get("profile") == "developer"), {})
-    if card["task"]["status"] != "review" and (run.get("id") != args.run_id or not run.get("ended_at")):
+    if task["status"] != "review" and (run.get("id") != args.run_id or not run.get("ended_at")):
         raise WorkflowError("The requested publication is not from the latest settled developer run")
     directory = hermes_home() / "kanban-workflow" / "cards" / manifest["board"] / args.card
     result = load(directory / "runs" / str(args.run_id) / "result.json")
@@ -660,11 +749,12 @@ def publish_locked(args):
             raise WorkflowError(f"Component {component['name']} has no complete clean candidate")
     if not components:
         raise WorkflowError("The handoff has no PR-bound components")
-    receipts = preserve_artifacts(kanban, hermes_home(), args.card, root, result.get("artifacts", []),
-                                  evidence_directory(manifest, args.card))
+    pending = [component for component in components if not component.get("already_merged")]
+    receipts = preserve_artifacts(
+        kanban, hermes_home(), args.card, root, result.get("artifacts", []), evidence_directory(manifest, args.card))
     if result["status"] == "awaiting_publication":
         options = {}
-        if any(component.get("stack_parent") for component in components):
+        if any(component.get("stack_parent") for component in pending):
             from kanban import verified_stack_base
 
             def stack_verifier(component):
@@ -677,7 +767,7 @@ def publish_locked(args):
                     raise WorkflowError("The live predecessor does not match the saved stack evidence")
 
             options["stack_verifier"] = stack_verifier
-        published = publish_candidates(manifest, components, args.card, metadata["title"], **options)
+        published = publish_candidates(manifest, pending, args.card, metadata["title"], **options) if pending else []
     else:
         published = metadata["pull_requests"]
     verified = json.loads(command(installed_command("handoff", args.card, args.run_id, "--board", manifest["board"])))
@@ -804,8 +894,8 @@ def scheduled_run(role, prompt=None, *, toolsets=ROLE_TOOLSETS):
             "architect": ("Read the approved project documents and the live board. "
                           "Record actionable direction on verified cards and summarize the next priorities."),
             "coordinator": ("Reconcile the current board and review every parked card. "
-                            "Route new work, resolve or escalate blockers, reconcile existing PRs and apply "
-                            "the dispatch command to eligible work. Summarize actual changes and operator requests."),
+                            "Dispatch eligible work and resolve or escalate blockers. Check Done cards for authorized final merges "
+                            "or merge conflicts that require Developer rework. Summarize actual changes and operator requests."),
         }
         env = {**environment(root, home=home), "HERMES_ENABLE_PROJECT_PLUGINS": "0"}
         for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME"):
@@ -855,10 +945,12 @@ def parser():
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     cli.add_argument("--role", choices=sorted(ROLE_PROFILES | {"operator"}), default="operator")
     sub = cli.add_subparsers(dest="action", required=True)
-    for action in sorted(ARCHITECT | COORDINATOR | PROJECT_DOCUMENT_ACTIONS | {"run", "refresh-memory"}):
+    for action in sorted(ARCHITECT | COORDINATOR | OPERATOR_PUBLICATION_ACTIONS | PROJECT_DOCUMENT_ACTIONS
+                         | {"run", "refresh-memory", "finish-review"}):
         p = sub.add_parser(action, allow_abbrev=False)
         if action in {"show", "attachments", "comment", "assign", "edit", "link", "specify", "promote",
-                      "schedule", "unblock", "reopen-review", "escalate", "clear-escalation", "publish", "ready", "draft", "retarget", "merge", "archive"}:
+                      "schedule", "unblock", "reopen-review", "escalate", "clear-escalation", "publish", "ready",
+                      "draft", "retarget", "merge", "rework-conflict", "archive", "resume-stack", "finish-review"}:
             p.add_argument("card", type=card_id)
         if action == "list":
             p.add_argument("--archived", action="store_true")
@@ -891,9 +983,9 @@ def parser():
             p.add_argument("after_reply")
         elif action == "dispatch":
             p.add_argument("--max", type=positive, default=1)
-        elif action == "publish":
+        elif action in {"publish", "finish-review"}:
             p.add_argument("run_id", type=positive)
-        elif action in {"ready", "draft", "retarget", "merge"}:
+        elif action in {"ready", "draft", "retarget", "merge", "rework-conflict"}:
             p.add_argument("url")
             if action == "merge":
                 p.add_argument("--method", choices=("merge", "squash", "rebase"), required=True)
@@ -912,6 +1004,8 @@ def perform(args):
     action = args.action
     if action in PROJECT_DOCUMENT_ACTIONS:
         return role_document(args)
+    if action == "finish-review" and args.role == "reviewer":
+        return finish_review(args)
     if args.role in {"developer", "reviewer"}:
         raise WorkflowError(f"The {args.role} role cannot perform {action}")
     allowed = {"architect": ARCHITECT, "coordinator": COORDINATOR}.get(args.role)
@@ -932,6 +1026,10 @@ def perform(args):
         return dispatcher(args)
     if action == "publish":
         return publish(args)
+    if action == "resume-stack":
+        return resume_stack(args)
+    if action == "rework-conflict":
+        return conflict_handoff(args)
     if action in {"ready", "merge", "archive"}:
         return release(args)
     if action == "draft":
