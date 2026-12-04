@@ -51,8 +51,8 @@ main() {
             --create-pr) create_pr=true; shift ;;
             -h|--help)
                 printf 'Usage: update.sh [--deployment-root DIRECTORY] [--create-pr]\n'
-                printf 'Merge upstream template changes and refresh the installed Hermes workflow.\n'
-                printf 'Use --create-pr to publish the merged local changes for review on GitHub.\n'
+                printf 'Merge the template and project workflow upstreams, then refresh Hermes.\n'
+                printf 'Use --create-pr to publish local changes in either repository for review.\n'
                 return ;;
             *) fail "Unknown option: $1" ;;
         esac

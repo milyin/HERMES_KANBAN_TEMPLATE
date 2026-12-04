@@ -12,7 +12,7 @@ The installer checks out the selected GitHub branch of the **project workflow pr
 
 Setup checks for `developer.md`, `reviewer.md`, `coordinator.md`, `architect.md` and `codex-sandbox.yaml`. It adds any missing files, commits them together and pushes the commit to the selected workflow branch. Existing files are preserved. For example, put the project's review criteria in `reviewer.md` and the Architect's project priorities in `architect.md`. Keep repository build instructions that apply to everyone in the source checkout's usual `AGENTS.md`.
 
-Hermes reads each role’s committed prompt. For example, ask the Reviewer to remember a project-specific regression check. The Reviewer uses `hermes_workprompt` to read its own instructions and commit the edit. You can also edit the file and commit it yourself. From the installation directory, inspect its history with `git -C .hermes-kanban-project-workflow log -p -- reviewer.md`. Push subsequent role edits when you want to share them. Template updates preserve the project workflow prompts repository.
+Hermes reads each role’s committed prompt. For example, ask the Reviewer to remember a project-specific regression check. The Reviewer uses `hermes_workprompt` to read its own instructions and commit the edit. You can also edit the file and commit it yourself. From the installation directory, inspect its history with `git -C .hermes-kanban-project-workflow log -p -- reviewer.md`. Use `./update.sh --create-pr` to share local project workflow commits through a pull request.
 
 Each role starts a fresh conversation for each scheduled pass or card run. It loads its own committed project memory alongside its prompt. Use `hermes_project_memory` to read and update `architect.memory.md`, `coordinator.memory.md`, `developer.memory.md` or `reviewer.memory.md` through the corresponding profile. Each edit made with `hermes_project_memory` or `hermes_workprompt` creates a local Git commit for that file. Memory files are created on the first save. For example, inspect Architect memory with `git -C .hermes-kanban-project-workflow log -p -- architect.memory.md`.
 
@@ -155,15 +155,17 @@ From the installation root, run:
 
 The updater captures local changes to managed workflow code, profile instructions, skill packages and role plugins on a `hermes-local/<installation-name>` branch in `.hermes-kanban-workflow/`. It fetches the original upstream branch, merges it into the installation branch and installs the resulting commit. The installation branch stays checked out so you can review and push its commits.
 
+The updater also fetches the branch tracked by `.hermes-kanban-project-workflow/` and merges it into that checkout before refreshing Hermes. Local commits, including prompts, memory and project settings, stay on the same local branch. Commit or stash any uncommitted project workflow edits before updating.
+
 Each `workflow/skills/<role>/` directory is installed as a complete Hermes skill under `.hermes-local/profiles/<role>/skills/hermes-kanban-<role>/`. Add scripts, references or assets inside the skill directory to carry them through the next update. The updater captures additions, edits and deletions within these packages.
 
 Shared workflow code is installed under `.hermes-local/kanban-workflow/code/`. A new shared helper there maps to `workflow/code/` in the template. Existing modules keep their source paths, and previously issued commands can still use the corresponding paths under `.hermes-local/kanban-workflow/`. Keep credentials, job state and project memory in their runtime locations outside the managed packages. Generated Python bytecode stays local.
 
 If the first upgrade reports uncaptured package files, rerun `./update.sh`. The updated template captures those files before refreshing the runtime.
 
-If Git reports conflicts, the updater stops before refreshing the runtime. In `.hermes-kanban-workflow/`, use `git status` to identify the conflicting files, resolve them, stage the resolutions and commit the merge. Then run `./update.sh` again from the installation directory.
+If Git reports conflicts, the updater stops before refreshing the runtime. Use `git status` in the checkout named in the error to identify the conflicting files, resolve them, stage the resolutions and commit the merge. Then run `./update.sh` again from the installation directory.
 
-Run `./update.sh --create-pr` from the installation directory to publish the managed workflow changes after a successful refresh. The option uses the configured upstream branch as the PR base and the installation branch as the head. It prints the existing PR URL when that branch already has an open PR against the same base. It uses your Git credentials to push and requires a signed-in GitHub CLI (`gh`) to create the PR.
+Run `./update.sh --create-pr` from the installation directory to publish local changes after a successful refresh. Each repository with a diff gets its own PR against its tracked upstream branch. The template uses `hermes-local/<installation-name>` as its PR head. The project workflow pushes to `hermes-project/<installation-name>` and keeps its current checkout branch. The updater reuses and prints any open PR for the same head and base. It uses your Git credentials to push and requires a signed-in GitHub CLI (`gh`).
 
 To review and publish the branch separately, use Git from the installation directory. The example uses the standard `origin` remote.
 

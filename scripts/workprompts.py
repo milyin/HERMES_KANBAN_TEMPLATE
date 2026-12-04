@@ -119,7 +119,8 @@ def _content_bytes(content):
 
 
 @contextmanager
-def _edit_lock(path):
+def edit_lock(path):
+    """Serialize checkout updates with automated prompt and memory commits."""
     git_dir = Path(_git_text(path, "rev-parse", "--path-format=absolute", "--git-common-dir"))
     with (git_dir / "hermes-workprompts.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -215,7 +216,7 @@ def initialize(path, *, templates=None, sandbox_policy=None):
     if not (path / ".git").exists() and not any(path.iterdir()):
         _git(path, "init", "--template=", "--initial-branch=main")
     path = _checkout(path)
-    with _edit_lock(path):
+    with edit_lock(path):
         head = _head(path)
         missing = {name: content for name, content in defaults.items() if _entry(path, head, name) is None}
         if missing:
@@ -228,7 +229,7 @@ def edit_prompt(path, profile, content, *, expected_commit=None, memory=False):
     name = filename(profile, memory=memory)
     desired = _content_bytes(content)
     path = _checkout(path)
-    with _edit_lock(path):
+    with edit_lock(path):
         head = _head(path)
         if head is None:
             raise ValueError("Initialize the project workflow prompts repository before editing")
@@ -255,7 +256,7 @@ def commit_github_app(path, settings, *, key_installation):
     name = "github-app.yaml"
     desired = yaml.safe_dump(settings, sort_keys=False).encode("utf-8")
     path = _checkout(path)
-    with _edit_lock(path):
+    with edit_lock(path):
         head = _head(path)
         if head is None:
             raise ValueError("Initialize the project workflow repository before configuring its GitHub App")
