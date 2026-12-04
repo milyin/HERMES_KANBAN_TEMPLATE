@@ -276,7 +276,7 @@ def prepare_workspace(card_workspace, kind, card_id, intake, previous_work):
     }
 
 
-def find_pr(work, head_sha, proposed_url=None):
+def find_pr(work, head_sha, proposed_url=None, *, merged=False):
     url = work.get("verified_pr") or work["initial_pr"] or proposed_url
     expected_repo = github_repo(work["push_repository"] or work["repository"])
     if url:
@@ -298,8 +298,8 @@ def find_pr(work, head_sha, proposed_url=None):
     target = PR_PATTERN.fullmatch(pr["url"])
     if not target or target[1].lower() != work["target"].lower():
         raise WorkflowError("The PR belongs to a different target repository")
-    if pr["state"] != "OPEN":
-        raise WorkflowError("The PR is not open")
+    if pr["state"] != ("MERGED" if merged else "OPEN"):
+        raise WorkflowError("The PR is not merged" if merged else "The PR is not open")
     if pr["baseRefName"] != work["base_branch"] or pr["headRefName"] != work["push_branch"]:
         raise WorkflowError("The PR targets a different base or head branch")
     head_repo = head_repository(pr)
@@ -313,10 +313,10 @@ def find_pr(work, head_sha, proposed_url=None):
             "head_repository": head_repo, "base_branch": pr["baseRefName"], "checks": checks}
 
 
-def verify_pr_checkout(work, evidence, proposed_url=None, declared_checkout=None):
+def verify_pr_checkout(work, evidence, proposed_url=None, declared_checkout=None, *, merged=False):
     primary = Path(work["cwd"]).resolve()
     primary_head = evidence["head_sha"]
-    pr = find_pr(work, primary_head, proposed_url)
+    pr = find_pr(work, primary_head, proposed_url, merged=merged)
     published = pr["head_sha"]
     # Keep the GitHub identity for recovery without certifying the checkout's HEAD.
     evidence.update(pr_url=pr["pr_url"], published_head_sha=published)

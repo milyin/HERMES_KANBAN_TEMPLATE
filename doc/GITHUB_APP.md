@@ -1,6 +1,6 @@
 # Publish project work as a GitHub App
 
-The Coordinator publishes verified work through a GitHub App installation. The App opens draft pull requests. GitHub attributes those actions to the App bot. Pushing a Git commit preserves its recorded author and committer.
+The host cron proxy publishes verified work through a GitHub App installation. The App opens draft pull requests. GitHub attributes those actions to the App bot. Pushing a Git commit preserves its recorded author and committer.
 
 ## Set up the installation
 
@@ -39,6 +39,6 @@ The check requests a short-lived installation token with Contents and Pull reque
 
 ## Draft pull requests
 
-When the developer hands off a tested commit, the Coordinator checks the target repository and base against the approved project manifest. Publication requires the same clean checkout and tested head, with the verified base unchanged on GitHub. It pushes the exact commit to `kanban/CARD_ID` and verifies that the App-authored draft has the expected base, head repository, and head commit.
+When the Developer submits a tested candidate, the cron proxy checks the target repository and base against the approved project manifest. Publication requires the same clean checkout and tested head, with the verified base unchanged on GitHub. The host pushes the exact commit to `kanban/CARD_ID` and verifies that the App-authored draft has the expected base, head repository, and head commit. The Developer then hands the verified result directly to the Reviewer in Kanban.
 
-If a push succeeds but the draft is missing, the Coordinator can retry the same handoff to open or recover the draft. An already verified draft can also be reused on retry. A conflicting branch, a pull request from another author, or a pull request already marked ready blocks draft publication and leaves it for reconciliation.
+If a push succeeds but the draft is missing, the next proxy run can recover or open the draft from the same handoff. The host reuses an already verified draft. A conflicting branch, a pull request from another author, or an unexpected ready pull request blocks publication and records the reason for recovery.

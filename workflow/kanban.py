@@ -624,6 +624,10 @@ def codex_instruction(card, intake, work, adaptation=""):
         instruction += "Use the prepared Git checkouts at these workspace-relative paths for component work.\n"
         for component in work["components"]:
             path = Path(component["cwd"]).relative_to(work["cwd"])
+            if component.get("merged_pr"):
+                instruction += (f"- {component['name']}: {path}, preserve the merged PR's exact tested head "
+                                f"{component['verified_head_sha']} for integration evidence.\n")
+                continue
             if component["mode"] == "read_only":
                 instruction += f"- {component['name']}: {path}, read-only pin {component['revision']}.\n"
                 continue
@@ -785,9 +789,47 @@ def collect_verified_prs(evidence):
             evidence[key] = pulls[0][key]
 
 
+def publication_work(args, directory, result):
+    work = load(directory / "work.json")
+    manifest = project_manifest(args)
+    if not manifest or not work or not work.get("host_publication"):
+        raise WorkflowError("The approved project work for this run is unavailable")
+    if work["cwd"] != result["metadata"]["workspace"] or work.get("run_id") != args.run_id:
+        raise WorkflowError("The saved candidate belongs to a different Kanban run")
+    intake = read_intake(directory / "runs" / str(args.run_id) / "intake.json")
+    if component_plans(component_specs(intake, manifest), manifest) != work["component_plans"]:
+        raise WorkflowError("The approved project component policy changed since this run")
+    for component in work["components"]:
+        check_component_stack(component, lambda *pos, **kw: verified_stack_base(args, *pos, **kw))
+    return work
+
+
+def cmd_wait_publication(args):
+    card, _ = read_card(args)
+    verify_run(args, card)
+    path = card_dir(args) / "runs" / str(args.run_id) / "result.json"
+    deadline = time.monotonic() + 55
+    while True:
+        result = load(path)
+        if not result:
+            raise WorkflowError("The Developer run has no saved publication candidate")
+        status = result["status"]
+        refs = result.get("references_writeback", {})
+        if problem := result.get("publication_problem") or refs.get("reason"):
+            result = {**result, "status": "blocked", "reason": problem}
+            break
+        if status != "awaiting_publication" and (status != "ready" or refs.get("status") == "verified"):
+            break
+        if time.monotonic() >= deadline:
+            result = {**result, "status": "awaiting_publication"}
+            break
+        time.sleep(2)
+    emit(result)
+
+
 def cmd_handoff(args):
     if os.environ.get("HERMES_KANBAN_TASK") or os.environ.get("HERMES_DELEGATED_CHILD_CONTEXT"):
-        raise WorkflowError("Only the coordinator or operator may verify host publication")
+        raise WorkflowError("Only the project host may verify App publication")
     directory = card_dir(args)
     with lock(directory / "run.lock", blocking=False) as lease:
         if lease is None:
@@ -797,19 +839,9 @@ def cmd_handoff(args):
         if not result or result["status"] not in ("awaiting_publication", "ready"):
             raise WorkflowError("This run has no component publication handoff")
         if result["status"] == "awaiting_publication":
-            work = load(directory / "work.json")
-            manifest = project_manifest(args)
-            if not manifest or not work or not work.get("host_publication"):
-                raise WorkflowError("The approved project work for this run is unavailable")
             evidence = result["metadata"]
-            if work["cwd"] != evidence["workspace"] or work.get("run_id") != args.run_id:
-                raise WorkflowError("The saved candidate belongs to a different Kanban run")
             try:
-                intake = read_intake(path.with_name("intake.json"))
-                if component_plans(component_specs(intake, manifest), manifest) != work["component_plans"]:
-                    raise WorkflowError("The approved project component policy changed since this run")
-                for component in work["components"]:
-                    check_component_stack(component, lambda *pos, **kw: verified_stack_base(args, *pos, **kw))
+                work = publication_work(args, directory, result)
                 components = check_components(work, {}, expected=evidence["components"])
             except (WorkflowError, OSError, ValueError, RuntimeError) as exc:
                 result = {**result, "publication_problem": str(exc)}
@@ -823,6 +855,8 @@ def cmd_handoff(args):
             result.pop("publication_problem", None)
             save(path, result)
         result = writeback_references(args, result, initial=False)
+        if result.get("references_writeback", {}).get("status") == "verified":
+            result.pop("publication_problem", None)
         save(path, result)
         emit(result)
 
@@ -968,6 +1002,8 @@ def cmd_run(args):
         if fallback_from is not None:
             result["model_fallback"] = {"requested": fallback_from, "used": default_model}
         result["managed_network_proxy"] = network_proxy
+        if result["status"] == "awaiting_publication":
+            result["publication_wait_command"] = cli("wait-publication", args.card, args.run_id, "--board", args.board)
         result_path = run_dir / "result.json"
         if urls := verified_reference_urls(result):
             result["references_writeback"] = {
@@ -1124,10 +1160,10 @@ def main():
     proxy.set_defaults(handler=cmd_network_proxy)
     for name, handler in (("prepare", cmd_prepare), ("run", cmd_run), ("session", cmd_session),
                           ("connect", cmd_connect), ("inspect", cmd_inspect), ("references", cmd_references),
-                          ("handoff", cmd_handoff)):
+                          ("handoff", cmd_handoff), ("wait-publication", cmd_wait_publication)):
         sub = subcommands.add_parser(name)
         sub.add_argument("card")
-        if name in ("run", "session", "references", "handoff"):
+        if name in ("run", "session", "references", "handoff", "wait-publication"):
             sub.add_argument("run_id", type=int)
         sub.add_argument("--board", default=os.environ.get("HERMES_KANBAN_BOARD") or "default")
         sub.set_defaults(handler=handler)

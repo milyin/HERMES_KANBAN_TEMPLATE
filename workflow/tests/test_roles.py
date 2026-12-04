@@ -82,6 +82,10 @@ class RolesTest(unittest.TestCase):
             ("architect", ["dispatch"]),
             ("architect", ["merge", "t_a", URL, "--method", "squash"]),
             ("coordinator", ["run", "architect"]),
+            ("coordinator", ["publish", "t_a", "1"]),
+            ("coordinator", ["ready", "t_a", URL]),
+            ("coordinator", ["draft", "t_a", URL]),
+            ("coordinator", ["retarget", "t_a", URL]),
         ]:
             with self.subTest(role=role, action=arguments[0]):
                 args = roles.parser().parse_args(["--role", role, *arguments])
@@ -114,6 +118,26 @@ class RolesTest(unittest.TestCase):
         card["events"].append({"kind": "completed", "run_id": 3})
         with self.assertRaisesRegex(WorkflowError, "independent reviewer"):
             roles.latest_review(card)
+
+    def test_conflict_handoff_requires_exact_open_pr_at_the_reviewed_base(self):
+        card = reviewed_card()
+        card["runs"][1]["metadata"]["pull_requests"][0].update(head_sha=HEAD, base_branch="develop")
+        args = SimpleNamespace(card="t_a", url=URL)
+        candidate = {"headRefOid": HEAD, "baseRefName": "develop", "state": "OPEN", "mergeable": "CONFLICTING"}
+        with patch.object(roles, "policy", return_value=MANIFEST), patch.object(roles, "show", return_value=card), \
+                patch.object(roles, "references_db", return_value=Path("/fixture/kanban.db")), \
+                patch.object(roles, "pull_request") as pull:
+            for changes in ({"headRefOid": OLD_HEAD}, {"mergeable": "UNKNOWN"}, {"state": "MERGED"},
+                            {"baseRefName": "main"}):
+                with self.subTest(changes=changes):
+                    pull.return_value = ("example/project", "42", {**candidate, **changes})
+                    with self.assertRaises(WorkflowError):
+                        roles.conflict_handoff(args)
+            pull.return_value = ("example/project", "42", candidate)
+            result = roles.conflict_handoff(args)
+            self.assertEqual(("merge_conflict", 2, "developer"),
+                             (result["status"], result["review_run_id"], result["developer"]))
+            self.assertIn(f"example/project#42 at {HEAD}", result["reason"])
 
     def test_stacked_candidate_needs_fresh_final_base_evidence(self):
         card = reviewed_card()
@@ -327,7 +351,7 @@ class RolesTest(unittest.TestCase):
         app = SimpleNamespace(load_config=lambda: {"slug": "example-app"},
                               installation_token=lambda *a, **k: "test", api=api)
         publisher = SimpleNamespace(branch_sha=lambda *a: HEAD)
-        args = roles.parser().parse_args(["--role", "coordinator", "retarget", "t_a", URL])
+        args = roles.parser().parse_args(["retarget", "t_a", URL])
         with patch.dict(sys.modules, {"github_app": app, "publication": publisher}), \
                 patch("kanban.verified_stack_base", return_value={**parent, "merge_sha": OLD_HEAD}), \
                 patch.object(roles, "policy", return_value=MANIFEST), \

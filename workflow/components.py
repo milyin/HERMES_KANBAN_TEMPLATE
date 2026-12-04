@@ -107,7 +107,7 @@ def verify_component_origin(checkout, repository):
         raise WorkflowError(f"The component checkout at {checkout} belongs to a different repository")
 
 
-def prepare_component(workspace, plan, card_id, *, project, record, stack_base=None):
+def prepare_component(workspace, plan, card_id, *, project, record, stack_base=None, saved_head=None):
     name = plan["name"]
     repository = plan["repository"]
     target = github_repo(repository)
@@ -120,8 +120,11 @@ def prepare_component(workspace, plan, card_id, *, project, record, stack_base=N
     published = read_pr(plan["pr"], target) if plan["pr"] else None
     push_branch = f"kanban/{card_id}"
     if published:
-        if published["state"] != "OPEN" or head_repository(published).lower() != target:
+        if (published["state"] not in ({"OPEN", "MERGED"} if saved_head else {"OPEN"})
+                or head_repository(published).lower() != target):
             raise WorkflowError(f"Component {name} requires an open PR from its own repository")
+        if saved_head and published["headRefOid"] != saved_head:
+            raise WorkflowError(f"The published head changed for component {name} before workspace restoration")
         if branch and published["headRefName"] != branch:
             raise WorkflowError(f"Component {name}: the existing PR has a different head branch")
         if project and published["headRefName"] != push_branch:
@@ -142,7 +145,10 @@ def prepare_component(workspace, plan, card_id, *, project, record, stack_base=N
         if plan["mode"] == "pr":
             refs = [f"+refs/heads/{base}:refs/remotes/origin/{base}"]
             if published and push_branch != base:
-                refs.append(f"+refs/heads/{push_branch}:refs/remotes/origin/{push_branch}")
+                source_ref = f"refs/heads/{push_branch}"
+                if saved_head and published["state"] == "MERGED":
+                    source_ref = f"refs/pull/{PR_PATTERN.fullmatch(plan['pr'])[2]}/head"
+                refs.append(f"+{source_ref}:refs/remotes/origin/{push_branch}")
             git(staged, "fetch", "--no-tags", "--", "origin", *refs)
             base_sha = git(staged, "rev-parse", "--verify", f"refs/remotes/origin/{base}^{{commit}}")
             if stack_base and base_sha != stack_base["head_sha"]:
@@ -269,14 +275,46 @@ def prepare_components(workspace, card_id, specs, previous, manifest, save_progr
         if component := existing.get(plan["name"]):
             if str(checkout) != component["cwd"]:
                 raise WorkflowError(f"The saved checkout path changed for {plan['name']}")
-            verify_component_origin(checkout, component["repository"])
             check_component_stack(component, check_stack)
+            known_pr = component.get("verified_pr")
+            was_merged = component.get("merged_pr")
+            can_restore = plan["mode"] == "read_only" or (known_pr and component.get("verified_head_sha"))
+            if not checkout.exists() and manifest and can_restore:
+                base = component["base_branch"]
+                restored = {**plan, "pr": known_pr, "branch": None, "approved_base": base}
+                prepare_component(workspace, restored, card_id, project=True, record=lambda _: None,
+                                  saved_head=component.get("verified_head_sha"))
+            verify_component_origin(checkout, component["repository"])
+            if known_pr and manifest:
+                live = read_pr(known_pr, component["target"])
+                if live["state"] == "MERGED":
+                    if (live["headRefOid"] != component["verified_head_sha"]
+                            or live["baseRefName"] != component["base_branch"]
+                            or live["headRefName"] != component["push_branch"]
+                            or live["url"].rstrip("/").lower() != known_pr.rstrip("/").lower()
+                            or head_repository(live).lower() != component["target"]):
+                        raise WorkflowError("The merged component differs from the previously verified PR")
+                    if not was_merged:
+                        component = {**component, "merged_pr": True}
+                        work = {**work, "components": [component if item["name"] == component["name"] else item
+                                                        for item in work["components"]]}
+                        save_progress(work)
+                    continue
+                if was_merged or live["state"] != "OPEN":
+                    raise WorkflowError("The previously verified component PR is no longer available")
             if component.get("stack_retargeted") and component["name"] not in retargeted:
                 final = project_final(manifest, component["repository"])
                 if component["base_branch"] != final:
                     raise WorkflowError(f"The approved final branch changed for {component['name']}")
                 base = fetch_base(checkout, final)
                 verify_merge_in_base(checkout, final, base, component["stack_base"])
+                if base != component["base_sha"]:
+                    component = {**component, "base_sha": base}
+                    work = {**work, "components": [component if item["name"] == component["name"] else item
+                                                    for item in work["components"]]}
+                    save_progress(work)
+            elif known_pr and manifest and not component.get("stack_parent"):
+                base = fetch_base(checkout, component["base_branch"])
                 if base != component["base_sha"]:
                     component = {**component, "base_sha": base}
                     work = {**work, "components": [component if item["name"] == component["name"] else item
@@ -332,6 +370,14 @@ def checked_component(workspace, component, declaration, *, host_publication, ex
     if expected is not None:
         declared = Path(expected["checkout"]).relative_to(primary).as_posix()
         proposed = expected.get("pr_url")
+    if component.get("merged_pr"):
+        if proposed is not None and (not known_pr or proposed.rstrip("/") != known_pr.rstrip("/")):
+            raise WorkflowError(f"Component {name} reports a different PR from the merged deliverable")
+        verify_pr_checkout(component, evidence, known_pr, declared, merged=True)
+        if (evidence["head_sha"] != component["verified_head_sha"]
+                or evidence["pr_url"].rstrip("/") != known_pr.rstrip("/")):
+            raise WorkflowError(f"The merged component {name} must remain at its verified head")
+        return {**evidence, "checkout": evidence["verification_checkout"], "already_merged": True}
     if host_publication and expected is None:
         checkout = component_checkout(workspace, (primary / (declared or ".")).relative_to(workspace))
         if declared and (Path(declared).is_absolute() or not checkout.is_relative_to(primary)):
