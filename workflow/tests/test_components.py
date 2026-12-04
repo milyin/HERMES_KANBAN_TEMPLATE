@@ -148,7 +148,8 @@ class ProjectHandoffTest(unittest.TestCase):
 
     def run_candidate(self, *, write_names=("client", "server"), pins=("shared",), dirty_pin=False,
                       overrides=None, merge_final=False, merge_current_base=False, reported_urls=None,
-                      merged_components=(), publish=False, legacy=False, excerpt="Exercise every component"):
+                      merged_components=(), publish=False, legacy=False, excerpt="Exercise every component",
+                      terminal=False):
         specs = [{"name": name, "repository": f"example/{name}", "mode": "pr", "branch": "main"}
                  for name in write_names]
         for item in specs:
@@ -203,6 +204,10 @@ class ProjectHandoffTest(unittest.TestCase):
         client.resume_thread.return_value = "thread"
         worker = {"HERMES_KANBAN_TASK": CARD, "HERMES_KANBAN_RUN_ID": self.run_id,
                   "HERMES_KANBAN_BOARD": BOARD, "HERMES_KANBAN_DB": str(self.database)}
+        if terminal:
+            worker.pop("HERMES_KANBAN_TASK")
+            worker.pop("HERMES_KANBAN_RUN_ID")
+            worker["HERMES_DELEGATED_CHILD_CONTEXT"] = str(self.home)
         with patch.dict(os.environ, worker), \
                 patch.object(kanban, "app_server", return_value=contextlib.nullcontext((client, None))), \
                 patch.object(kanban, "wait_for_handoff", return_value=False):
@@ -369,10 +374,17 @@ class ProjectHandoffTest(unittest.TestCase):
                 patch.object(github_app, "installation_token", return_value="token"), \
                 patch.object(github_app, "api", side_effect=github_request), \
                 patch.object(github_app, "push_candidate", side_effect=remote.push):
-            first = self.run_candidate(write_names=("client",), pins=(), publish=True)
+            first = self.run_candidate(write_names=("client",), pins=(), publish=True, terminal=True)
             self.assertEqual("ready", first["status"])
-            self.assertEqual("verified", first["references_writeback"]["status"])
+            self.assertEqual("pending", first["references_writeback"]["status"])
             (initial,) = first["metadata"]["pull_requests"]
+            self.assertNotIn(initial["pr_url"], self.card()["body"])
+            worker = {"HERMES_KANBAN_TASK": CARD, "HERMES_KANBAN_RUN_ID": self.run_id,
+                      "HERMES_KANBAN_BOARD": BOARD, "HERMES_KANBAN_DB": str(self.database)}
+            with patch.dict(os.environ, worker):
+                code, linked = self.invoke("references")
+            self.assertEqual((0, "verified"), (code, linked["references_writeback"]["status"]))
+            self.assertIn(initial["pr_url"], self.card()["body"])
             self.assertIn("Ran the integration tests.", remote.writes[1][1]["body"])
             saved = kanban.load(self.directory / "work.json")
             self.assertIsNone(saved["components"][0]["initial_pr"])
@@ -382,7 +394,7 @@ class ProjectHandoffTest(unittest.TestCase):
             _, prepared = self.invoke("prepare", with_run=False)
             self.assertEqual("resume", prepared["codex_session"])
             self.assertEqual(str(first_intake), prepared["previous_intake_path"])
-            revised = self.run_candidate(write_names=("client",), pins=(), publish=True,
+            revised = self.run_candidate(write_names=("client",), pins=(), publish=True, terminal=True,
                                          excerpt="Reviewer feedback\n\n  Cover the reported boundary case.\n")
             self.assertEqual("ready", revised["status"])
             self.assertNotIn("Exercise every component", self.last_instruction)

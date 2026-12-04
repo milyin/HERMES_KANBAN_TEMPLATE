@@ -1102,8 +1102,11 @@ def cmd_run(args):
                 "status": "pending", "urls": urls,
                 "retry_command": cli("references", args.card, args.run_id, "--board", args.board),
             }
-            save(result_path, result)
-            result = writeback_references(args, result, initial=True)
+            # A Developer terminal descendant can publish to GitHub. Hermes
+            # leaves the card write to the Developer's native review handoff.
+            if not os.environ.get("HERMES_DELEGATED_CHILD_CONTEXT"):
+                save(result_path, result)
+                result = writeback_references(args, result, initial=True)
         save(result_path, result)
         emit(result)
 

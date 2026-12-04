@@ -41,4 +41,6 @@ The check requests a short-lived installation token with Contents and Pull reque
 
 After testing and committing, Codex calls `github_app_publish` with a summary and an optional title. The tool uses the card’s component plan, checks the approved repositories and bases, and pushes the clean, tested heads to `kanban/CARD_ID`. It returns the verified draft URLs and head SHAs in the same run. The Developer then hands the verified result directly to the Reviewer in Kanban.
 
+The publication callback also works when Hermes runs the launcher from the Developer’s background terminal. The App signing key and tokens stay in the helper, and board updates use the Developer’s native Kanban handoff.
+
 If a push succeeds but draft creation is interrupted, Codex can call the same tool again. The tool reuses the card’s verified draft and keeps the existing PR during review rework. Review completion makes the accepted heads ready for the human operator.
