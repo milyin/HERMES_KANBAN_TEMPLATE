@@ -216,10 +216,11 @@ def retarget_component(checkout, plan, component, manifest, merged_stack):
     if not PR_PATTERN.fullmatch(pr["url"]) or pr["url"].rstrip("/").lower() != url.rstrip("/").lower():
         raise WorkflowError("GitHub did not return the same child pull request")
     known_heads = {component.get("verified_head_sha"), component.get("candidate_head_sha")} - {None}
-    if (pr["state"] != "OPEN" or pr.get("isDraft") is not True or pr["baseRefName"] != final
+    if (pr["state"] != "OPEN" or pr.get("isDraft") is not True
+            or pr["baseRefName"] not in {previous_stack["branch"], final}
             or pr["headRefName"] != component["push_branch"] or head_repository(pr).lower() != target
             or pr["headRefOid"] not in known_heads):
-        raise WorkflowError(f"Retarget the same child PR to {final} as a draft at its saved head, then retry")
+        raise WorkflowError(f"Retargeting to {final} requires the same child draft at its saved head")
     base = fetch_base(checkout, final)
     verify_merge_in_base(checkout, final, base, merged_stack)
     return {**component, "base_branch": final, "base_sha": base, "initial_pr": pr["url"],

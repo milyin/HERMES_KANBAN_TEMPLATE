@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import re
 import tempfile
-from threading import Event, Thread
 import time
 from zoneinfo import ZoneInfo
 
@@ -21,7 +20,7 @@ from codex_session import WorkflowError, app_server
 from kanban import codex_env
 from project import environment
 from project_policy import read_yaml
-from roles import (WORKFLOW_TOOLSETS, command, fresh_role_chat, hermes_home, load, lock, policy, process_pr_handoffs,
+from roles import (WORKFLOW_TOOLSETS, command, fresh_role_chat, hermes_home, load, lock, policy,
                    private_role_directory, save, scheduled_run, workspace, workprompt_repository)
 from workprompts import PROFILES
 
@@ -257,35 +256,6 @@ def run_due(jobs, state_path, now, zone, run):
     return int(failed)
 
 
-def run_with_pr_handoffs(run_jobs):
-    stop = Event()
-    failed = False
-
-    def service():
-        nonlocal failed
-        try:
-            process_pr_handoffs()
-        except (OSError, KeyError, ValueError, WorkflowError, WebSocketException) as error:
-            print(f"Kanban PR handoffs failed: {error}", flush=True)
-            failed = True
-
-    def keep_servicing():
-        while not stop.wait(POLL_SECONDS):
-            service()
-
-    service()
-    # Hermes skips overlapping runs of the same cron job. Continue servicing
-    # handoffs when a scheduled profile run spans the next tick.
-    worker = Thread(target=keep_servicing, name="kanban-pr-handoffs")
-    worker.start()
-    try:
-        job_status = run_jobs()
-    finally:
-        stop.set()
-        worker.join()
-    return int(failed or job_status)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     diagnostics = parser.add_mutually_exclusive_group()
@@ -319,11 +289,8 @@ def main():
             timezone_name = env.get("HERMES_TIMEZONE") or json.loads(
                 command(["hermes", "-p", "default", "config", "get", "timezone", "--json"], env=env))
             zone = ZoneInfo(timezone_name) if timezone_name else tzlocal()
-            tick_time = time.time()
-            return run_with_pr_handoffs(lambda: run_due(
-                jobs, runtime / "proxy-cron-state.json", tick_time, zone,
-                lambda element: run_element(element, home, root, env),
-            ))
+            return run_due(jobs, runtime / "proxy-cron-state.json", time.time(), zone,
+                           lambda element: run_element(element, home, root, env))
     except (OSError, KeyError, ValueError, WorkflowError, WebSocketException) as error:
         parser.exit(1, f"Kanban cron: {error}\n")
 

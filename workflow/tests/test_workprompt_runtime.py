@@ -93,6 +93,16 @@ class WorkpromptRuntimeTest(unittest.TestCase):
             role_plugin.register(fixture)
         return fixture
 
+    def test_completed_review_hook_handles_only_the_review_workers_own_run(self):
+        complete = self.plugin("reviewer").hooks["kanban_task_completed"]
+        with patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_a", "HERMES_KANBAN_RUN_ID": "2"}), \
+                patch.object(role_plugin.subprocess, "run", return_value=SimpleNamespace(stdout='{"status":"ready"}')) as run:
+            complete(task_id="t_b", run_id=2)
+            complete(task_id="t_a", run_id=3)
+            run.assert_not_called()
+            complete(task_id="t_a", run_id=2)
+            self.assertEqual(["--role", "reviewer", "finish-review", "t_a", "2"], run.call_args.args[0][-5:])
+
     def test_all_profiles_get_current_committed_context_under_the_managed_rules(self):
         for role in workprompts.PROFILES:
             with self.subTest(role=role):

@@ -38,7 +38,7 @@ ARCHITECT = {"project", "document", "list", "show", "github",
              "comment", "create"}
 COORDINATOR = {"project", "document", "list", "show", "github", "attachments",
                "comment", "assign", "edit", "link", "specify", "promote", "schedule", "unblock", "reopen-review",
-               "escalate", "clear-escalation", "dispatch", "merge", "rework-conflict", "archive"}
+               "escalate", "clear-escalation", "dispatch", "resume-stack", "merge", "rework-conflict", "archive"}
 OPERATOR_PUBLICATION_ACTIONS = {"publish", "ready", "draft", "retarget"}
 STACK_REVIEW_ACCEPTED = "Stack accepted for final-base retargeting"
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -109,8 +109,13 @@ def installed_command(*args):
 
 
 def app_gh(repository, *args):
+    from github_app import host_only
+
+    host_only()
+    env = dict(os.environ)
+    env.pop("HERMES_KANBAN_TASK", None)
     return command([sys.executable, str(Path(__file__).with_name("github_app.py")), "--config",
-                    str(hermes_home() / "kanban-workflow" / "github-app.yaml"), "gh", repository, *args])
+                    str(hermes_home() / "kanban-workflow" / "github-app.yaml"), "gh", repository, *args], env=env)
 
 
 def gh_api(endpoint, *, paginate=False, key=None):
@@ -424,7 +429,7 @@ def return_to_draft(args):
         return {"status": "draft", "url": url, "head": head, "changed": True}
 
 
-def retarget_draft(args):
+def retarget_draft(args, *, developer_run=None):
     import github_app
     from kanban import verified_stack_base
     from publication import branch_sha
@@ -433,11 +438,17 @@ def retarget_draft(args):
     root = hermes_home() / "kanban-workflow"
     with lock(root / "dispatch.lock"), lock(root / "release.lock"):
         card = show(args.card)
-        if card["task"]["status"] not in {"review", "blocked"}:
-            raise WorkflowError("Retargeting requires a settled stack in Review or Blocked")
+        task = card["task"]
+        if developer_run is None:
+            if task["status"] not in {"review", "blocked"}:
+                raise WorkflowError("Operator retargeting requires a settled stack in Review or Blocked")
+        elif (task["status"] != "running" or task["assignee"] != "developer"
+              or task.get("current_run_id") != developer_run):
+            raise WorkflowError("Retargeting requires the current Developer run")
         handoff = developer_handoff(card)
-        latest_developer = max((run["id"] for run in card["runs"] if run.get("profile") == "developer"), default=None)
-        if handoff.get("id") != latest_developer:
+        latest_developer = max((run["id"] for run in card["runs"] if run.get("profile") == "developer"
+                                and run["id"] != developer_run), default=None)
+        if not handoff or (developer_run is None and handoff.get("id") != latest_developer):
             raise WorkflowError("The published stack does not match the latest developer handoff")
         metadata = handoff.get("metadata") or {}
         components = metadata.get("pull_requests", [])
@@ -489,13 +500,61 @@ def retarget_draft(args):
         changed = base != final
         if changed:
             latest = show(args.card)
-            if latest["task"]["status"] != card["task"]["status"] or developer_handoff(latest) != handoff:
+            if ((latest["task"]["status"], latest["task"].get("current_run_id"))
+                    != (task["status"], task.get("current_run_id")) or developer_handoff(latest) != handoff):
                 raise WorkflowError("The card or saved handoff changed during retarget verification")
             github_app.api(endpoint, token, {"base": final}, method="PATCH")
         if verified_base() != final:
             raise WorkflowError("GitHub did not confirm the same child draft at its intended final base")
         return {"status": "retargeted", "url": url, "head": head, "base": final, "changed": changed,
                 "card": show(args.card)["task"]}
+
+
+def resume_stack(args):
+    from kanban import verified_stack_base
+
+    manifest = policy()
+    with lock(hermes_home() / "kanban-workflow" / "dispatch.lock"):
+        card = show(args.card)
+        task = card["task"]
+        reviewer = max((run for run in card["runs"] if run.get("profile") == "reviewer"),
+                       key=lambda run: run["id"], default={})
+        if (task["status"] not in {"blocked", "review"} or task["assignee"] != "reviewer"
+                or reviewer.get("outcome") != "blocked"
+                or not (reviewer.get("summary") or "").startswith(STACK_REVIEW_ACCEPTED)):
+            raise WorkflowError("The Reviewer must accept the interim stacked draft before final-base rework")
+        handoff = developer_handoff(card).get("metadata") or {}
+        stacks = [item for item in handoff.get("pull_requests", [])
+                  if item.get("stack_parent") and not item.get("stack_retargeted")]
+        if not stacks:
+            raise WorkflowError("The Developer handoff has no stacked drafts to resume")
+        for item in stacks:
+            verified_stack_base(SimpleNamespace(card=args.card, board=manifest["board"]),
+                                item["stack_parent"], item["target"], merged=True)
+        if task["status"] == "blocked":
+            kanban("unblock", "--", args.card)
+        return board_action(SimpleNamespace(action="reopen-review", card=args.card,
+            reason="The predecessor merged. Integrate and test the final base, then publish the same draft for fresh review."))
+
+
+def finish_review(args):
+    from github_app import app_callback
+
+    if (os.environ.get("HERMES_KANBAN_TASK") != args.card
+            or os.environ.get("HERMES_KANBAN_RUN_ID") != str(args.run_id)):
+        raise WorkflowError("Use the current Review worker's completion")
+    if policy().get("mode") == "repository":
+        return {"status": "skipped"}
+    card = show(args.card)
+    if card["task"]["status"] != "done" or (completion_event(card) or {}).get("run_id") != args.run_id:
+        raise WorkflowError("The Review completion changed before PR readiness")
+    if not (developer_handoff(card).get("metadata") or {}).get("pull_requests"):
+        return {"status": "skipped"}
+    with app_callback():
+        return {"status": "ready", "pull_requests": [
+            release(SimpleNamespace(action="ready", card=args.card, url=url))
+            for url, _ in all_reviewed_prs(card).values()
+        ]}
 
 
 def escalate(args):
@@ -652,23 +711,17 @@ def board_action(args):
     return show(args.card)["task"]
 
 
-def publish_locked(args, *, live_developer=False):
-    from kanban import check_components, publication_work
+def publish_locked(args):
     from publication import publish_candidates
 
     manifest = policy()
     card = show(args.card)
     task = card["task"]
-    if not live_developer and task["status"] not in {"blocked", "ready", "review"}:
+    if task["status"] not in {"blocked", "ready", "review"}:
         raise WorkflowError("Wait for the developer to park the candidate for publication")
     run = next((run for run in sorted(card["runs"], key=lambda item: item["id"], reverse=True)
                 if run.get("profile") == "developer"), {})
-    if live_developer:
-        if (task["status"] != "running" or task["assignee"] != "developer"
-                or task.get("current_run_id") != args.run_id or run.get("id") != args.run_id
-                or run.get("ended_at") is not None):
-            raise WorkflowError("The candidate must belong to the current Developer run")
-    elif task["status"] != "review" and (run.get("id") != args.run_id or not run.get("ended_at")):
+    if task["status"] != "review" and (run.get("id") != args.run_id or not run.get("ended_at")):
         raise WorkflowError("The requested publication is not from the latest settled developer run")
     directory = hermes_home() / "kanban-workflow" / "cards" / manifest["board"] / args.card
     result = load(directory / "runs" / str(args.run_id) / "result.json")
@@ -697,7 +750,7 @@ def publish_locked(args, *, live_developer=False):
     if not components:
         raise WorkflowError("The handoff has no PR-bound components")
     pending = [component for component in components if not component.get("already_merged")]
-    receipts = [] if live_developer else preserve_artifacts(
+    receipts = preserve_artifacts(
         kanban, hermes_home(), args.card, root, result.get("artifacts", []), evidence_directory(manifest, args.card))
     if result["status"] == "awaiting_publication":
         options = {}
@@ -714,40 +767,7 @@ def publish_locked(args, *, live_developer=False):
                     raise WorkflowError("The live predecessor does not match the saved stack evidence")
 
             options["stack_verifier"] = stack_verifier
-        if live_developer:
-            with lock(directory / "run.lock", blocking=False) as lease:
-                if lease is None:
-                    return {"status": "awaiting_publication"}
-                active = show(args.card)["task"]
-                if (active["status"] != "running" or active["assignee"] != "developer"
-                        or active.get("current_run_id") != args.run_id):
-                    raise WorkflowError("The Developer run changed before publication")
-                publication_args = SimpleNamespace(card=args.card, run_id=args.run_id, board=manifest["board"])
-                work = publication_work(publication_args, directory, result)
-                expected = {item["name"]: item for item in components}
-                declarations = {
-                    item["name"]: {"pr_url": expected[item["name"]]["pr_url"], "verification_checkout": str(
-                        Path(expected[item["name"]]["checkout"]).relative_to(item["cwd"]))}
-                    for item in work["components"] if item["mode"] == "pr"
-                }
-                checked = check_components(work, declarations)
-                identity_fields = ("name", "mode", "repository", "target", "checkout", "head_sha", "base_branch",
-                                   "base_sha", "push_branch", "pr_url", "stack_parent", "stack_base",
-                                   "stack_retargeted", "already_merged")
-                if len(checked) != len(metadata["components"]) or any(
-                    current.get(key) != saved.get(key)
-                    for current, saved in zip(checked, metadata["components"]) for key in identity_fields
-                ):
-                    raise WorkflowError("The local component evidence changed before draft publication")
-                if completion_event(card):
-                    for component in pending:
-                        if url := component["pr_url"]:
-                            _, _, pr = pull_request(url)
-                            if pr["state"] == "OPEN" and not pr["isDraft"]:
-                                return_to_draft(SimpleNamespace(card=args.card, url=url))
-                published = publish_candidates(manifest, pending, args.card, metadata["title"], **options) if pending else []
-        else:
-            published = publish_candidates(manifest, pending, args.card, metadata["title"], **options) if pending else []
+        published = publish_candidates(manifest, pending, args.card, metadata["title"], **options) if pending else []
     else:
         published = metadata["pull_requests"]
     verified = json.loads(command(installed_command("handoff", args.card, args.run_id, "--board", manifest["board"])))
@@ -758,8 +778,6 @@ def publish_locked(args, *, live_developer=False):
     if writeback.get("status") != "verified":
         raise WorkflowError("Draft published; References writeback requires reconciliation: "
                             + str(writeback.get("reason") or "no verification receipt"))
-    if live_developer:
-        return verified
     current = show(args.card)["task"]
     if current["status"] == "blocked":
         kanban("unblock", "--reason=Exact tested candidate verified on GitHub in draft", "--", args.card)
@@ -776,95 +794,9 @@ def publish_locked(args, *, live_developer=False):
             "changed": card["task"]["status"] != "review"}
 
 
-def publish(args, *, live_developer=False):
+def publish(args):
     with lock(hermes_home() / "kanban-workflow" / "dispatch.lock"):
-        if live_developer:
-            return publish_locked(args, live_developer=True)
         return publish_locked(args)
-
-
-def process_pr_handoffs():
-    from github_app import host_only
-
-    host_only()
-    manifest = policy()
-    if manifest.get("mode") == "repository":
-        return
-    directory = hermes_home() / "kanban-workflow" / "cards" / manifest["board"]
-    errors = (WorkflowError, OSError, ValueError, KeyError, WebSocketException)
-    for task in json.loads(kanban("list", "--json")):
-        card = task["id"]
-        if not CARD_PATTERN.fullmatch(card):
-            continue
-        folder = directory / card
-        if not folder.is_dir() or folder.resolve() != folder:
-            continue
-        path = None
-        try:
-            if task["status"] in {"running", "blocked", "ready"} and task["assignee"] == "developer":
-                work = load(folder / "work.json", {})
-                run_id = work.get("run_id")
-                if not work.get("host_publication") or type(run_id) is not int or run_id < 1:
-                    continue
-                path = folder / "runs" / str(run_id) / "result.json"
-                result = load(path, {})
-                retry_ready = (result.get("status") == "ready" and (
-                    task["status"] != "running" or result.get("references_writeback", {}).get("status") == "failed"))
-                if result.get("status") == "awaiting_publication" or retry_ready:
-                    if task["status"] != "running":
-                        latest = max((run for run in show(card)["runs"] if run.get("profile") == "developer"),
-                                     key=lambda run: run["id"], default={})
-                        if latest.get("id") != run_id or latest.get("outcome") != "blocked":
-                            continue
-                    outcome = publish(SimpleNamespace(card=card, run_id=run_id),
-                                      live_developer=task["status"] == "running")
-                    if outcome.get("status") != "awaiting_publication":
-                        print(f"{card} draft handoff verified", flush=True)
-            elif task["status"] in {"blocked", "review"} and task["assignee"] == "reviewer":
-                record = show(card)
-                latest_review_run = max((run for run in record["runs"] if run.get("profile") == "reviewer"),
-                                        key=lambda run: run["id"], default={})
-                if (latest_review_run.get("outcome") != "blocked"
-                        or not (latest_review_run.get("summary") or "").startswith(STACK_REVIEW_ACCEPTED)):
-                    continue
-                metadata = developer_handoff(record).get("metadata") or {}
-                stacks = [item for item in metadata.get("pull_requests", [])
-                          if item.get("stack_parent") and not item.get("stack_retargeted")]
-                if not stacks:
-                    continue
-                try:
-                    from kanban import verified_stack_base
-
-                    for item in stacks:
-                        verified_stack_base(SimpleNamespace(card=card, board=manifest["board"]),
-                                            item["stack_parent"], item["target"], merged=True)
-                except WorkflowError:
-                    continue  # The predecessor may still be awaiting its merge.
-                for item in stacks:
-                    retarget_draft(SimpleNamespace(card=card, url=item["pr_url"]))
-                if task["status"] == "blocked":
-                    kanban("unblock", "--", card)
-                board_action(SimpleNamespace(action="reopen-review", card=card,
-                    reason="The predecessor merged and the same draft targets its final base. Retest and request fresh review."))
-                print(f"{card} stacks retargeted for final-base verification", flush=True)
-            elif task["status"] == "done":
-                record = show(card)
-                if not (developer_handoff(record).get("metadata") or {}).get("pull_requests"):
-                    continue
-                completion = completion_event(record)
-                receipt = folder / "ready-review.json"
-                if completion is None or load(receipt) == completion["run_id"]:
-                    continue
-                for url, _ in all_reviewed_prs(record).values():
-                    release(SimpleNamespace(action="ready", card=card, url=url))
-                save(receipt, completion["run_id"])
-                print(f"{card} reviewed PRs ready for the operator", flush=True)
-        except errors as error:
-            if path is not None:
-                with lock(folder / "run.lock", blocking=False) as lease:
-                    if lease is not None and (result := load(path)):
-                        save(path, {**result, "publication_problem": str(error)})
-            print(f"{card} PR handoff failed: {error}", flush=True)
 
 
 def private_role_directory(home, root):
@@ -1014,11 +946,11 @@ def parser():
     cli.add_argument("--role", choices=sorted(ROLE_PROFILES | {"operator"}), default="operator")
     sub = cli.add_subparsers(dest="action", required=True)
     for action in sorted(ARCHITECT | COORDINATOR | OPERATOR_PUBLICATION_ACTIONS | PROJECT_DOCUMENT_ACTIONS
-                         | {"run", "refresh-memory"}):
+                         | {"run", "refresh-memory", "finish-review"}):
         p = sub.add_parser(action, allow_abbrev=False)
         if action in {"show", "attachments", "comment", "assign", "edit", "link", "specify", "promote",
                       "schedule", "unblock", "reopen-review", "escalate", "clear-escalation", "publish", "ready",
-                      "draft", "retarget", "merge", "rework-conflict", "archive"}:
+                      "draft", "retarget", "merge", "rework-conflict", "archive", "resume-stack", "finish-review"}:
             p.add_argument("card", type=card_id)
         if action == "list":
             p.add_argument("--archived", action="store_true")
@@ -1051,7 +983,7 @@ def parser():
             p.add_argument("after_reply")
         elif action == "dispatch":
             p.add_argument("--max", type=positive, default=1)
-        elif action == "publish":
+        elif action in {"publish", "finish-review"}:
             p.add_argument("run_id", type=positive)
         elif action in {"ready", "draft", "retarget", "merge", "rework-conflict"}:
             p.add_argument("url")
@@ -1072,6 +1004,8 @@ def perform(args):
     action = args.action
     if action in PROJECT_DOCUMENT_ACTIONS:
         return role_document(args)
+    if action == "finish-review" and args.role == "reviewer":
+        return finish_review(args)
     if args.role in {"developer", "reviewer"}:
         raise WorkflowError(f"The {args.role} role cannot perform {action}")
     allowed = {"architect": ARCHITECT, "coordinator": COORDINATOR}.get(args.role)
@@ -1092,6 +1026,8 @@ def perform(args):
         return dispatcher(args)
     if action == "publish":
         return publish(args)
+    if action == "resume-stack":
+        return resume_stack(args)
     if action == "rework-conflict":
         return conflict_handoff(args)
     if action in {"ready", "merge", "archive"}:

@@ -1,6 +1,6 @@
 # Publish project work as a GitHub App
 
-The host cron proxy publishes verified work through a GitHub App installation. The App opens draft pull requests. GitHub attributes those actions to the App bot. Pushing a Git commit preserves its recorded author and committer.
+Codex calls `github_app_publish` during a Developer run to publish tested work through a GitHub App installation. The App opens or updates the card’s draft pull requests. GitHub attributes those actions to the App bot. Pushing a Git commit preserves its recorded author and committer.
 
 ## Set up the installation
 
@@ -39,6 +39,6 @@ The check requests a short-lived installation token with Contents and Pull reque
 
 ## Draft pull requests
 
-When the Developer submits a tested candidate, the cron proxy checks the target repository and base against the approved project manifest. Publication requires the same clean checkout and tested head, with the verified base unchanged on GitHub. The host pushes the exact commit to `kanban/CARD_ID` and verifies that the App-authored draft has the expected base, head repository, and head commit. The Developer then hands the verified result directly to the Reviewer in Kanban.
+After testing and committing, Codex calls `github_app_publish` with a summary and an optional title. The tool uses the card’s component plan, checks the approved repositories and bases, and pushes the clean, tested heads to `kanban/CARD_ID`. It returns the verified draft URLs and head SHAs in the same run. The Developer then hands the verified result directly to the Reviewer in Kanban.
 
-If a push succeeds but the draft is missing, the next proxy run can recover or open the draft from the same handoff. The host reuses an already verified draft. A conflicting branch, a pull request from another author, or an unexpected ready pull request blocks publication and records the reason for recovery.
+If a push succeeds but draft creation is interrupted, Codex can call the same tool again. The tool reuses the card’s verified draft and keeps the existing PR during review rework. Review completion makes the accepted heads ready for the human operator.

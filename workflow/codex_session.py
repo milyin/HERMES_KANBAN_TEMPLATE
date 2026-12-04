@@ -96,6 +96,7 @@ class CodexClient:
         self.active = set()
         self.completed = {}
         self.messages = {}
+        self.tools = {}
 
     def send(self, message):
         self.connection.send(json.dumps(message))
@@ -113,6 +114,17 @@ class CodexClient:
             reply = {"id": message["id"]}
             if method in decisions:
                 reply["result"] = decisions[method]
+            elif (method == "item/tool/call" and params.get("threadId") == self.thread_id
+                  and params.get("namespace") is None and params.get("tool") in self.tools):
+                _, run = self.tools[params["tool"]]
+                try:
+                    value = run(params.get("arguments"))
+                    success = True
+                except (WorkflowError, OSError, ValueError, WebSocketException) as error:
+                    value, success = {"error": str(error)}, False
+                reply["result"] = {"success": success, "contentItems": [
+                    {"type": "inputText", "text": json.dumps(value, ensure_ascii=False)},
+                ]}
             else:
                 reply["error"] = {"code": -32601, "message": "Request unsupported in this worker"}
             self.send(reply)
@@ -151,6 +163,8 @@ class CodexClient:
         params = {"cwd": str(workspace), "model": model, "approvalPolicy": "never"}
         if permissions:
             params["permissions"] = permissions
+        if self.tools:
+            params["dynamicTools"] = [spec for spec, _ in self.tools.values()]
         response = self.request("thread/start", params)
         thread = response["thread"]
         self.thread_id = thread["id"]

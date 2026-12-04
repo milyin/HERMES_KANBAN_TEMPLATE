@@ -35,6 +35,7 @@ class Candidate:
     branch: str
     number: str
     title: str
+    body: str
     permissions: tuple
     predecessor: Optional[Predecessor]
 
@@ -67,7 +68,7 @@ def require_ancestor(checkout, before, after, message):
         raise WorkflowError(message) from error
 
 
-def parse_candidate(policy, component, card_id, title, *, stack_verifier=None):
+def parse_candidate(policy, component, card_id, title, *, body=None, stack_verifier=None):
     if not CARD_ID.fullmatch(card_id) or component.get("mode") != "pr":
         raise WorkflowError("Publication requires a PR component and a valid Kanban card")
     github_app.host_only()
@@ -123,8 +124,11 @@ def parse_candidate(policy, component, card_id, title, *, stack_verifier=None):
             or any(ord(char) < 32 or ord(char) == 127 for char in title)):
         raise WorkflowError("Supply the validated card title as a single line of up to 256 characters")
     checkout = Path(component["checkout"])
+    description = f"Candidate for Hermes Kanban card `{card_id}`.\n\nVerified commit: `{sha}`."
+    if body and body.strip():
+        description = body.strip() + "\n\n" + description
     candidate = Candidate(component["name"], repository, checkout, sha, base_sha, base, branch, number,
-                          title.strip(), ("contents", "pull_requests"), predecessor)
+                          title.strip(), description, ("contents", "pull_requests"), predecessor)
     clean_checkout(candidate)
     if predecessor:
         stack_verifier(component)
@@ -250,8 +254,7 @@ def publish_prepared(publication, component, stack_verifier):
             try:
                 github_app.api(path, token, {
                     "title": candidate.title, "head": candidate.branch, "base": candidate.base, "draft": True,
-                    "body": (f"Candidate for Hermes Kanban card `{candidate.branch.split('/')[-1]}`.\n\n"
-                             f"Verified commit: `{candidate.sha}`."),
+                    "body": candidate.body,
                 })
             except github_app.GitHubError as error:
                 if error.status not in {None, 409, 422}:
@@ -269,9 +272,9 @@ def publish_prepared(publication, component, stack_verifier):
     }
 
 
-def publish_candidates(policy, components, card_id, title=None, *, stack_verifier=None):
+def publish_candidates(policy, components, card_id, title=None, *, body=None, stack_verifier=None):
     components = tuple(components)
-    candidates = [parse_candidate(policy, component, card_id, title, stack_verifier=stack_verifier)
+    candidates = [parse_candidate(policy, component, card_id, title, body=body, stack_verifier=stack_verifier)
                   for component in components]
     if len(candidates) != len({candidate.repository for candidate in candidates}):
         raise WorkflowError("Publish at most one candidate per repository for each card")

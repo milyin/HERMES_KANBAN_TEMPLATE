@@ -4,7 +4,7 @@ The workflow uses the standard Hermes dispatcher and one card from development t
 
 ## Worktree cards in an ordinary repository
 
-The board uses the selected source checkout as its default working directory. Hermes creates a linked Git worktree for a card and launches the assigned worker there. The Developer runs Codex in that worktree, following the repository’s `AGENTS.md` and the card. The Reviewer checks the same repository and recorded commit. A local result can go through review without a remote. The multi-repository component and host publication procedures below apply to installations explicitly configured with a project manifest.
+The board uses the selected source checkout as its default working directory. Hermes creates a linked Git worktree for a card and launches the assigned worker there. The Developer runs Codex in that worktree, following the repository’s `AGENTS.md` and the card. The Reviewer checks the same repository and recorded commit. A local result can go through review without a remote. The multi-repository component and GitHub App procedures below apply to installations explicitly configured with a project manifest.
 
 ## Profiles
 
@@ -54,7 +54,7 @@ A live connection lets the operator watch, steer, or continue the conversation i
 
 ## Handoff and review
 
-In a project deployment, the Developer waits for the cron proxy to publish the tested commits as drafts through the host GitHub App and record their verified links in References. The Developer then calls native `kanban_request_review` with the verified handoff. The Reviewer checks every published head and uses native `kanban_request_changes` to return a revision to the Developer. After independent approval, the host marks the exact accepted drafts ready for the human operator.
+In a project deployment, Codex calls `github_app_publish` during the Developer run to open or update draft PRs for the tested commits. The launcher records their verified links in References, and the Developer calls native `kanban_request_review` with the handoff. The Reviewer checks every published head and uses native `kanban_request_changes` to return a revision directly to the Developer. Reviewer completion marks the accepted drafts ready for the human operator.
 
 A coordinator merge requires authorization for the repository and final branch, current human approval for the exact reviewed head, mergeability and passing checks. A verified merge conflict on a Done card can be returned to its Developer with `rework-conflict`. After merge, the Coordinator verifies that each accepted PR landed on its intended final branch before archiving the card. An operator merge follows the same archive reconciliation. Genuinely local deliverables can finish at review with their evidence attached.
 
@@ -74,9 +74,9 @@ The reviewer checks the final deliverable and evidence. An open PR must be merge
 
 A project PR component can name its directly linked predecessor with `stack_parent`. For a new PR, set `branch` to `kanban/PREDECESSOR_CARD_ID`. The predecessor must have completed independent review on the same board. Its PR must still be open in the same repository at the exact head approved on the card. The host rechecks that evidence before publishing. The dependent PR stays draft while it targets the predecessor.
 
-The reviewer may record interim findings on the dependent card. Once it is otherwise acceptable, block it for final retargeting so Hermes keeps the checkout. For an otherwise acceptable stacked draft, the Reviewer blocks with a reason starting with `Stack accepted for final-base retargeting`. After the predecessor merges, the host retargets the same App draft to its final branch, verifies the unchanged head, and reopens the card for the Developer. A card whose restored lane or assignee is inconsistent needs operator routing before dispatch.
+The reviewer may record interim findings on the dependent card. Once it is otherwise acceptable, block it for final retargeting so Hermes keeps the checkout. For an otherwise acceptable stacked draft, the Reviewer blocks with a reason starting with `Stack accepted for final-base retargeting`. After the predecessor merges, the Coordinator uses `resume-stack CARD` to return the blocked card to the Developer. A card whose restored lane or assignee is inconsistent needs operator routing before dispatch.
 
-Keep the same component entries in the next intake. Remove `stack_parent` from the retargeted component, set `pr` to the existing child PR URL, and set `branch` to null or its current head branch. The launcher checks the predecessor's recorded merge commit is in the final branch and resumes the saved checkout and Codex session. Integrate and test the final base, then publish the tested head and request fresh independent review.
+Keep the same component entries in the next intake. Remove `stack_parent` from the retargeted component, set `pr` to the existing child PR URL, and set `branch` to null or its current head branch. The launcher checks that the predecessor’s recorded merge commit is in the final branch and resumes the saved checkout. Codex integrates and tests the final base, then uses `github_app_publish` to retarget the same draft and publish its tested head. The Developer requests fresh independent review.
 
 ## Installation and updates
 

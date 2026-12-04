@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
-from threading import Event
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -18,24 +17,6 @@ import proxy_cron
 
 
 class ProxyCronTest(unittest.TestCase):
-    def test_pr_handoffs_continue_while_a_scheduled_profile_is_running(self):
-        ran_again = Event()
-        passes = []
-
-        def service():
-            passes.append(1)
-            if len(passes) == 2:
-                ran_again.set()
-
-        def run_jobs():
-            self.assertTrue(ran_again.wait(timeout=2))
-            return 0
-
-        with patch.object(proxy_cron, "POLL_SECONDS", 0.02), \
-                patch.object(proxy_cron, "process_pr_handoffs", side_effect=service):
-            self.assertEqual(0, proxy_cron.run_with_pr_handoffs(run_jobs))
-        self.assertGreaterEqual(len(passes), 2)
-
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

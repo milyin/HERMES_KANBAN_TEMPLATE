@@ -203,8 +203,6 @@ The top-level `modes` mapping gives each mode its tool list. A project can add a
 
 Cron runs default to `check_quota: false`. Set `check_quota: true` at the top level of the project `cron.yaml` to check the Codex allowance before each scheduled run. An element's explicit `check_quota` value takes precedence over that default. The cron proxy applies the configured quota policy before launching the profile. Architect and Coordinator runs with their board tools load the profile's workflow skill and refresh the configured branch for manifest-based projects.
 
-The proxy also services verified draft publication, readiness and accepted stack retargeting for manifest-based projects every five minutes. It uses the host GitHub App and continues processing these handoffs during long profile runs and when a profile's quota check holds that run.
-
 ```yaml
 modes:
   review-notes: [hermes_project_memory]

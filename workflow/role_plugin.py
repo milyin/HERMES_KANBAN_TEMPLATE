@@ -2,6 +2,8 @@
 # Copyright (c) 2026
 
 import json
+import logging
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -38,6 +40,7 @@ ROLE_ACTIONS = {
         "escalate": "CARD QUESTION RECOMMENDATION AFTER_REPLY.",
         "clear-escalation": "CARD.",
         "dispatch": "[--max N]. Dispatch existing eligible work.",
+        "resume-stack": "CARD. Resume an interim accepted stack when its predecessor has merged.",
         "merge": "CARD PR_URL --method merge|squash|rebase.",
         "rework-conflict": "CARD PR_URL. Reopen a Done card for its Developer when its exact reviewed PR has a merge conflict.",
         "archive": "CARD. Verify all accepted PRs were merged before archiving.",
@@ -141,6 +144,18 @@ def register(context):
         "Keep secrets, personal details, and card status out of the notes."
     ), toolset=MEMORY_TOOLSET)
     context.register_hook("pre_llm_call", load_workprompt)
+
+    if role == "reviewer":
+        def finish_review(task_id, run_id, **_):
+            if (task_id != os.environ.get("HERMES_KANBAN_TASK")
+                    or str(run_id) != os.environ.get("HERMES_KANBAN_RUN_ID")):
+                return
+            result = invoke("finish-review", (task_id, str(run_id)))
+            if result.get("status") == "blocked":
+                logging.getLogger(__name__).warning("Could not make reviewed PRs ready for %s: %s",
+                                                    task_id, result.get("reason"))
+
+        context.register_hook("kanban_task_completed", finish_review)
 
     if not actions:
         return

@@ -139,6 +139,19 @@ class RolesTest(unittest.TestCase):
                              (result["status"], result["review_run_id"], result["developer"]))
             self.assertIn(f"example/project#42 at {HEAD}", result["reason"])
 
+    def test_reviewer_completion_readies_only_the_current_accepted_handoff(self):
+        args = roles.parser().parse_args(["--role", "reviewer", "finish-review", "t_a", "2"])
+        with patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_a", "HERMES_KANBAN_RUN_ID": "2"}), \
+                patch.object(roles, "policy", return_value=MANIFEST), \
+                patch.object(roles, "show", return_value=reviewed_card()) as show, \
+                patch.object(roles, "release", return_value={"status": "ready", "url": URL}) as release:
+            self.assertEqual("ready", roles.perform(args)["status"])
+            release.assert_called_once_with(SimpleNamespace(action="ready", card="t_a", url=URL))
+            show.return_value["events"].append({"kind": "completed", "run_id": 3})
+            with self.assertRaisesRegex(WorkflowError, "completion changed"):
+                roles.perform(args)
+            self.assertEqual(1, release.call_count)
+
     def test_stacked_candidate_needs_fresh_final_base_evidence(self):
         card = reviewed_card()
         component = card["runs"][1]["metadata"]["pull_requests"][0]
@@ -216,7 +229,7 @@ class RolesTest(unittest.TestCase):
             key.parent.mkdir(mode=0o700)
             key.touch(mode=0o600)
 
-            def invoke_cli(arguments):
+            def invoke_cli(arguments, *, env):
                 with patch.object(sys, "argv", arguments[1:]):
                     return github_app.main()
 
@@ -363,7 +376,13 @@ class RolesTest(unittest.TestCase):
             comparison = "ahead"
             self.assertTrue(roles.perform(args)["changed"])
             self.assertFalse(roles.perform(args)["changed"])
-        self.assertEqual(calls, [{"base": "develop"}])
+            remote_base = parent["branch"]
+            card["task"].update(status="running", assignee="developer", current_run_id=5)
+            card["runs"].append({"id": 5, "profile": "developer"})
+            with self.assertRaisesRegex(WorkflowError, "current Developer run"):
+                roles.retarget_draft(args, developer_run=4)
+            self.assertTrue(roles.retarget_draft(args, developer_run=5)["changed"])
+        self.assertEqual(calls, [{"base": "develop"}, {"base": "develop"}])
 
     def test_archive_rechecks_every_accepted_pull_request(self):
         args = roles.parser().parse_args(["archive", "t_a"])
