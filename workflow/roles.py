@@ -28,8 +28,13 @@ from role_evidence import archive_done, preserve_artifacts, referenced_attachmen
 
 
 MEMORY_TOOLSET = "hermes_kanban_memory"
-ROLE_TOOLSETS = f"hermes_kanban_role,{MEMORY_TOOLSET}"
-PLAN_TOOLSET = "hermes_kanban_planning"
+WORKFLOW_TOOLSETS = {
+    "hermes_kanban_role": "hermes_kanban_role",
+    "hermes_kanban_plan": "hermes_kanban_planning",
+    "hermes_project_memory": MEMORY_TOOLSET,
+    "hermes_workprompt": "hermes_workprompt",
+}
+ROLE_TOOLSETS = f"hermes_kanban_role,hermes_workprompt,{MEMORY_TOOLSET}"
 PROJECT_DOCUMENT_ACTIONS = {"workprompt-read", "workprompt-commit", "memory-read", "memory-commit"}
 ROLE_PROFILES = {"architect", "coordinator", "developer", "reviewer"}
 ARCHITECT = {"project", "document", "list", "show", "github", "previous-report",
@@ -837,7 +842,7 @@ def private_role_directory(home, root):
 
 def fresh_role_chat(role, context, instructions, env, *, toolsets, skill=None, timeout=900):
     argv = ["hermes", "-p", role, "chat", "--in", str(context)]
-    if toolsets:
+    if toolsets is not None:
         argv.extend(["--toolsets", toolsets])
     if skill:
         argv.extend(["--skills", skill])
@@ -911,11 +916,15 @@ def refresh_memory():
     return results
 
 
-def scheduled_run(role, prompt=None, *, purpose=None):
+def scheduled_run(role, prompt=None, *, toolsets=ROLE_TOOLSETS, save_report=None, check_quota=None):
     home = hermes_home()
     root = workspace()
     from project import approved_ref, environment
 
+    if save_report is None:
+        save_report = role == "architect"
+    if check_quota is None:
+        check_quota = role == "coordinator"
     with lock(home / "kanban-workflow" / f"{role}.lock", blocking=False) as lease:
         if lease is None:
             raise WorkflowError(f"A {role} run is already active")
@@ -931,8 +940,8 @@ def scheduled_run(role, prompt=None, *, purpose=None):
                 git(root, "fetch", "--no-tags", "--no-recurse-submodules", "origin",
                     f"refs/heads/{branch}:{ref}")
                 manifest, revision = policy_and_revision()
-        wiki = architect_wiki_repository(home) if role == "architect" else None
-        if role == "coordinator":
+        wiki = architect_wiki_repository(home) if save_report else None
+        if check_quota:
             try:
                 quota = read_quota()
             except (WorkflowError, OSError, WebSocketException):
@@ -950,11 +959,8 @@ def scheduled_run(role, prompt=None, *, purpose=None):
                "HERMES_KANBAN_APPROVED_SHA": revision}
         for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME"):
             env.pop(name, None)
-        if purpose == "plan":
-            content = scheduled_chat(home, root, role, revision, prompt, env, toolsets=PLAN_TOOLSET)
-        else:
-            content = scheduled_chat(home, root, role, revision, prompt or instructions[role], env)
-        if role == "coordinator" or purpose == "cards":
+        content = scheduled_chat(home, root, role, revision, prompt or instructions[role], env, toolsets=toolsets)
+        if not save_report:
             if policy_and_revision()[1] != revision:
                 raise WorkflowError("The governing revision changed during the role pass; reconcile the board before rerunning")
             return {"status": "reconciled", "summary": content}

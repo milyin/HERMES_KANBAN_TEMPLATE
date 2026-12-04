@@ -237,7 +237,7 @@ def cmd_install(args):
             # so the scoped guard can keep rejecting generic tool discovery and execution bridges.
             command([*profile_config, "tools.tool_search.enabled", "off"], env=env)
             if bootstrap_plugin or not existed:
-                toolsets = json.dumps(["hermes_kanban_role", "hermes_kanban_memory"])
+                toolsets = json.dumps(["hermes_kanban_role", "hermes_workprompt", "hermes_kanban_memory"])
                 for platform in ("cli", "local", "cron"):
                     command([*profile_config, f"platform_toolsets.{platform}", toolsets], env=env)
     if configured_workprompts:

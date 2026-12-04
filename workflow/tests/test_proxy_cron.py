@@ -27,11 +27,17 @@ class ProxyCronTest(unittest.TestCase):
 
     def test_partial_overrides_append_replace_remove_and_add_arbitrary_jobs(self):
         (self.project / "extra.md").write_text("Project-specific instruction.\n")
-        (self.project / "cron.yaml").write_text('''jobs:
+        (self.project / "cron.yaml").write_text('''modes:
+  card-authoring: [hermes_kanban_role]
+  review-notes: [hermes_project_memory, toolset:session_search]
+  coordinate: [hermes_workprompt]
+  plan: null
+jobs:
   strategic: null
   tactical:
     elements:
       cards:
+        mode: card-authoring
         append_prompts: [extra.md]
   operational:
     schedule: "*/20 * * * *"
@@ -43,19 +49,23 @@ class ProxyCronTest(unittest.TestCase):
     elements:
       review:
         profile: reviewer
-        mode: memory
+        mode: review-notes
         prompts: [extra.md]
 ''')
         jobs = proxy_cron.effective_jobs(self.system, self.project)
         self.assertEqual({"tactical", "operational", "housekeeping"}, set(jobs))
         cards = jobs["tactical"]["elements"]["cards"]
         self.assertEqual("architect", cards["profile"])
+        self.assertEqual("hermes_kanban_role", cards["toolsets"])
+        self.assertTrue(cards["project_context"])
         self.assertIn("Translate actionable priorities", cards["prompt"])
         self.assertTrue(cards["prompt"].endswith("Project-specific instruction."))
         flow = jobs["operational"]["elements"]["keep-flowing"]
         self.assertEqual("Project-specific instruction.", flow["prompt"])
+        self.assertEqual("hermes_workprompt", flow["toolsets"])
+        self.assertTrue(flow["check_quota"])
         self.assertEqual("*/20 * * * *", jobs["operational"]["schedule"])
-        self.assertEqual("memory", jobs["housekeeping"]["elements"]["review"]["mode"])
+        self.assertEqual("hermes_kanban_memory,session_search", jobs["housekeeping"]["elements"]["review"]["toolsets"])
 
     def test_tick_deduplicates_and_runs_later_elements_after_failure(self):
         jobs = proxy_cron.effective_jobs(self.system, self.project)
@@ -96,8 +106,53 @@ class ProxyCronTest(unittest.TestCase):
         config.write_text("jobs: {}\n")
         self.assertEqual({}, proxy_cron.effective_jobs(self.system, self.project))
 
-    def test_job_name_does_not_choose_role_behavior(self):
-        element = {"profile": "architect", "mode": "cards", "prompt": "Implement the plan."}
-        with patch.object(proxy_cron, "scheduled_run", return_value={"status": "reconciled", "summary": "done"}) as run:
-            self.assertEqual("done", proxy_cron.run_element(element, None, None, {}))
-        run.assert_called_once_with("architect", "Implement the plan.", purpose="cards")
+    def test_new_mode_can_publish_and_builtin_name_can_choose_tools_only(self):
+        config = self.project / "cron.yaml"
+        config.write_text('''modes:
+  roadmap: [hermes_kanban_plan]
+  plan: [hermes_project_memory]
+jobs:
+  strategic:
+    elements:
+      plan:
+        mode: roadmap
+      coordinator-memory:
+        mode: plan
+''')
+        elements = proxy_cron.effective_jobs(self.system, self.project)["strategic"]["elements"]
+        plan = elements["plan"]
+        notes = elements["coordinator-memory"]
+        with patch.object(proxy_cron, "scheduled_run",
+                          return_value={"status": "reported", "report": "Saved plan"}) as run, \
+                patch.object(proxy_cron, "private_role_directory", return_value=TemporaryDirectory()), \
+                patch.object(proxy_cron, "fresh_role_chat", return_value="Reviewed notes") as chat:
+            self.assertEqual("Saved plan", proxy_cron.run_element(plan, None, None, {}))
+            self.assertEqual("Reviewed notes", proxy_cron.run_element(notes, None, None, {}))
+        run.assert_called_once_with("architect", plan["prompt"], toolsets="hermes_kanban_planning",
+                                    save_report=True, check_quota=False)
+        self.assertEqual("coordinator", chat.call_args.args[0])
+        self.assertEqual("hermes_kanban_memory", chat.call_args.kwargs["toolsets"])
+
+    def test_clear_modes_and_choose_empty_tools_or_profile_defaults(self):
+        config = self.project / "cron.yaml"
+        config.write_text("modes: {}\n")
+        with self.assertRaisesRegex(ValueError, "undefined mode: plan"):
+            proxy_cron.effective_jobs(self.system, self.project)
+        config.write_text('''modes: {}
+jobs:
+  strategic: {}
+  tactical:
+    enabled: false
+  operational:
+    elements:
+      keep-flowing:
+        mode: null
+''')
+        flow = proxy_cron.effective_jobs(self.system, self.project)["operational"]["elements"]["keep-flowing"]
+        self.assertIsNone(flow["toolsets"])
+        config.write_text("modes: {coordinate: []}\n")
+        flow = proxy_cron.effective_jobs(self.system, self.project)["operational"]["elements"]["keep-flowing"]
+        self.assertEqual("", flow["toolsets"])
+        config.write_text("modes: {coordinate: [hermes_kanban_role, 'toolset:file,terminal']}\n")
+        with self.assertRaisesRegex(ValueError, "unknown tool"):
+            proxy_cron.effective_jobs(self.system, self.project)

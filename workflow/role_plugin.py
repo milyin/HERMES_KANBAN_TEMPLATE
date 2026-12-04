@@ -74,7 +74,7 @@ def register(context):
             return {"status": "blocked", "reason": "The workflow did not return a project document receipt"}
         return value
 
-    def register_document(name, document, description, *, toolset=NAME):
+    def register_document(name, document, description, *, toolset):
         def edit(args, **_):
             action = args.get("action")
             if action == "read" and set(args) == {"action"}:
@@ -104,7 +104,8 @@ def register(context):
             return {"context": result["context"]}
         return None
 
-    register_document(WORKPROMPT, "workprompt", "Read or update project instructions for this profile.")
+    register_document(WORKPROMPT, "workprompt", "Read or update project instructions for this profile.",
+                      toolset=WORKPROMPT)
     register_document(MEMORY, "memory", (
         "Read or update this profile's durable project facts and lessons. Keep notes concise and grounded in evidence. "
         "Keep secrets, personal details, and card status out of the notes."

@@ -1,4 +1,10 @@
 # Copyright (c) 2026
+modes:
+  plan: [hermes_kanban_plan]
+  cards: [hermes_kanban_role, hermes_workprompt, hermes_project_memory]
+  coordinate: [hermes_kanban_role, hermes_workprompt, hermes_project_memory]
+  memory: [hermes_project_memory]
+
 jobs:
   strategic:
     schedule: "5 3 * * *"
@@ -6,6 +12,7 @@ jobs:
       plan:
         profile: architect
         mode: plan
+        save_report: true
         prompts: [cron-prompts/plan.md]
       architect-memory:
         profile: architect
@@ -29,6 +36,7 @@ jobs:
       cards:
         profile: architect
         mode: cards
+        project_context: true
         prompts: [cron-prompts/cards.md]
   operational:
     schedule: "*/10 * * * *"
@@ -36,4 +44,5 @@ jobs:
       keep-flowing:
         profile: coordinator
         mode: coordinate
+        check_quota: true
         prompts: [cron-prompts/flow.md]

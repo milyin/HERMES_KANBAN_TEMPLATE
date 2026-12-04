@@ -202,10 +202,20 @@ Project setup registers **Kanban Schedule Proxy** in the default Hermes profile.
 | `tactical` | 00:05, 06:05, 12:05, 18:05 | The Architect turns the latest plan into concrete Kanban cards. |
 | `operational` | Every ten minutes | The Coordinator advances existing cards, resolves blockers, and escalates issues requiring the operator. |
 
-An optional `.hermes-kanban-project-workflow/cron.yaml` overrides the system file. A job name identifies its schedule and element mapping. An element name identifies its profile, mode, and prompt list. Set only the fields you want to override. Use `prompts` to replace the inherited list or `append_prompts` to add files after it. Prompt paths are relative to the checkout layer that lists them. Use a new name to add a job or element, `null` or `{}` to remove an inherited entry, or `enabled: false` to pause it. `jobs: {}` clears the entire schedule. `elements: {}` clears every step of that job. Omit a mapping to inherit it. Choose any job name independently of its element modes. The `plan`, `cards`, `coordinate`, and `memory` modes use scoped role operations. New elements default to `mode: chat`.
+An optional `.hermes-kanban-project-workflow/cron.yaml` overrides the system file. A job name identifies its schedule and element mapping. An element name identifies its profile, mode, and prompt list. Set only the fields you want to override. Use `prompts` to replace the inherited list or `append_prompts` to add files after it. Prompt paths are relative to the checkout layer that lists them. Use a new name to add a job or element, `null` or `{}` to remove an inherited entry, or `enabled: false` to pause it. `jobs: {}` clears the entire schedule. `elements: {}` clears every step of that job. Omit a mapping to inherit it.
+
+The top-level `modes` mapping gives each mode its tool list. A project can add a mode with any name using lowercase letters, digits, underscores, and hyphens, starting with a letter. It can replace an inherited list by defining the same mode, remove one with `null` or `{}`, or clear them all with `modes: {}`. A mode can list any of the workflow tools available to its profile, including `hermes_kanban_role`, `hermes_kanban_plan`, `hermes_workprompt`, and `hermes_project_memory`. Hermes exposes other tools in named groups, which you can select with `toolset:NAME`. A mode with `[]` asks Hermes for an empty tool selection. Set `mode: null` or leave the mode unset for a new element to use the profile's default tool selection.
+
+Set `project_context: true` to run a pass against the current governing project revision with the profile's workflow skill. `save_report: true` runs the Architect's normal report handling, and `check_quota: true` runs the Codex allowance check before launching the profile. Both use the same project context. These settings are properties of the element.
 
 ```yaml
+modes:
+  review-notes: [hermes_project_memory]
 jobs:
+  strategic:
+    elements:
+      coordinator-memory:
+        mode: review-notes
   tactical:
     elements:
       cards:
@@ -221,6 +231,8 @@ hermes -p default cron list
 ```
 
 Project updates register the proxy if it is missing. To suspend all project jobs, pause the native proxy. To change one job's cadence or pause it, edit its entry in the project `cron.yaml`.
+
+When updating an existing deployment to configurable modes, restart its gateway after active turns settle so it loads the separate `hermes_workprompt` toolset.
 
 ## Verify template changes
 

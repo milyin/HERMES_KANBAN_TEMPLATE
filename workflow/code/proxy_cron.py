@@ -15,7 +15,7 @@ from dateutil.tz import tzlocal
 
 from project import environment
 from project_policy import read_yaml
-from roles import (MEMORY_TOOLSET, WorkflowError, command, fresh_role_chat, hermes_home, load, lock,
+from roles import (WORKFLOW_TOOLSETS, WorkflowError, command, fresh_role_chat, hermes_home, load, lock,
                    private_role_directory, save, scheduled_run, workspace, workprompt_repository)
 from workprompts import PROFILES
 
@@ -23,8 +23,8 @@ from workprompts import PROFILES
 CONFIG = "cron.yaml"
 POLL_SECONDS = 300
 JOB_FIELDS = {"schedule", "enabled", "elements"}
-ELEMENT_FIELDS = {"profile", "mode", "enabled", "prompts", "append_prompts"}
-ROLE_MODES = {"plan": "architect", "cards": "architect", "coordinate": "coordinator"}
+RUN_FLAGS = ("project_context", "save_report", "check_quota")
+ELEMENT_FIELDS = {"profile", "mode", "enabled", "prompts", "append_prompts", *RUN_FLAGS}
 
 
 def mapping(value, where, fields=None):
@@ -49,13 +49,28 @@ def prompt_paths(root, value, where):
     return paths
 
 
-def enabled(value, where):
+def boolean(value, where):
     if type(value) is not bool:
-        raise ValueError(f"{where}.enabled must be true or false")
+        raise ValueError(f"{where} must be true or false")
     return value
 
 
+def mode_toolsets(tools, where):
+    if not isinstance(tools, list):
+        raise ValueError(f"{where} must be a list of tools")
+    toolsets = []
+    for tool in tools:
+        if isinstance(tool, str) and tool in WORKFLOW_TOOLSETS:
+            toolsets.append(WORKFLOW_TOOLSETS[tool])
+        elif isinstance(tool, str) and re.fullmatch(r"toolset:[a-zA-Z0-9_][a-zA-Z0-9_.-]*", tool):
+            toolsets.append(tool.removeprefix("toolset:"))
+        else:
+            raise ValueError(f"{where} has an unknown tool {tool!r}. Use a workflow tool or toolset:NAME")
+    return ",".join(dict.fromkeys(toolsets))
+
+
 def effective_jobs(system, project):
+    modes = {}
     jobs = {}
     for root in (system, project):
         data = read_yaml(root / CONFIG)
@@ -63,7 +78,18 @@ def effective_jobs(system, project):
             if root == system:
                 raise ValueError(f"Missing system schedule: {root / CONFIG}")
             continue
-        mapping(data, str(root / CONFIG), {"jobs"})
+        mapping(data, str(root / CONFIG), {"jobs", "modes"})
+        if "modes" in data:
+            mode_overrides = mapping(data["modes"], f"{root / CONFIG}.modes")
+            if not mode_overrides:
+                modes.clear()
+            for name, tools in mode_overrides.items():
+                if not re.fullmatch(r"[a-z][a-z0-9_-]*", name):
+                    raise ValueError(f"Invalid cron mode name: {name}")
+                if tools is None or tools == {}:
+                    modes.pop(name, None)
+                else:
+                    modes[name] = mode_toolsets(tools, f"{root / CONFIG}.modes.{name}")
         if "jobs" not in data:
             continue
         job_overrides = mapping(data["jobs"], f"{root / CONFIG}.jobs")
@@ -90,8 +116,10 @@ def effective_jobs(system, project):
                     job["elements"].pop(name, None)
                     continue
                 change = mapping(raw_element, where, ELEMENT_FIELDS)
-                element = job["elements"].setdefault(name, {"mode": "chat", "enabled": True, "prompts": []})
-                element.update({key: change[key] for key in ("profile", "mode", "enabled") if key in change})
+                element = job["elements"].setdefault(name, {
+                    "mode": None, "enabled": True, "prompts": [], **dict.fromkeys(RUN_FLAGS, False),
+                })
+                element.update({key: value for key, value in change.items() if key not in {"prompts", "append_prompts"}})
                 if "prompts" in change:
                     element["prompts"] = prompt_paths(root, change["prompts"], f"{where}.prompts")
                 if "append_prompts" in change:
@@ -101,7 +129,7 @@ def effective_jobs(system, project):
         expression = job.get("schedule")
         if not isinstance(expression, str) or len(expression.split()) != 5 or not croniter.is_valid(expression):
             raise ValueError(f"{name}.schedule must be a five-field cron expression")
-        enabled(job["enabled"], name)
+        boolean(job["enabled"], f"{name}.enabled")
         for key, element in job["elements"].items():
             where = f"{name}.{key}"
             if not re.fullmatch(r"[a-z][a-z0-9_-]*", key):
@@ -109,11 +137,16 @@ def effective_jobs(system, project):
             profile, mode = element.get("profile"), element["mode"]
             if profile not in PROFILES:
                 raise ValueError(f"{where}.profile must name a workflow profile")
-            if not isinstance(mode, str) or mode not in {*ROLE_MODES, "memory", "chat"}:
-                raise ValueError(f"{where}.mode is unknown")
-            if mode in ROLE_MODES and profile != ROLE_MODES[mode]:
-                raise ValueError(f"{where} requires the {ROLE_MODES[mode]} profile in {mode} mode")
-            if enabled(element["enabled"], where):
+            if mode is not None and not isinstance(mode, str):
+                raise ValueError(f"{where}.mode must be a name or null")
+            for flag in RUN_FLAGS:
+                boolean(element[flag], f"{where}.{flag}")
+            if element["save_report"] and profile != "architect":
+                raise ValueError(f"{where}.save_report requires the architect profile")
+            if boolean(element["enabled"], f"{where}.enabled") and job["enabled"]:
+                if mode is not None and mode not in modes:
+                    raise ValueError(f"{where}.mode refers to an undefined mode: {mode}")
+                element["toolsets"] = modes.get(mode)
                 element["prompt"] = "\n\n".join(path.read_text(encoding="utf-8").strip() for path in element["prompts"])
                 if not element["prompt"].strip():
                     raise ValueError(f"{where} must have a nonempty prompt")
@@ -121,17 +154,17 @@ def effective_jobs(system, project):
 
 
 def run_element(element, home, root, env):
-    profile, mode, prompt = (element[key] for key in ("profile", "mode", "prompt"))
-    if mode in ROLE_MODES:
-        result = scheduled_run(profile, prompt, purpose=mode)
+    profile, prompt, toolsets = (element[key] for key in ("profile", "prompt", "toolsets"))
+    if any(element[flag] for flag in RUN_FLAGS):
+        result = scheduled_run(profile, prompt, toolsets=toolsets, save_report=element["save_report"],
+                               check_quota=element["check_quota"])
         if result["status"] == "publication_blocked":
             raise WorkflowError(f"Plan saved at {result['report']}. Publication blocked: {result['reason']}")
         if result["status"] == "published":
             return f"{result['report'].rstrip()}\n\nPublished report: {result['url']}"
         return result.get("summary") or result["report"]
     with private_role_directory(home, root) as folder:
-        return fresh_role_chat(profile, Path(folder), prompt, env,
-                               toolsets=MEMORY_TOOLSET if mode == "memory" else None, timeout=300)
+        return fresh_role_chat(profile, Path(folder), prompt, env, toolsets=toolsets, timeout=300)
 
 
 def run_due(jobs, state_path, now, zone, run):
