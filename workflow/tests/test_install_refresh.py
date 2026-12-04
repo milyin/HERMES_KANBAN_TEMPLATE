@@ -79,6 +79,10 @@ class InstallRefreshTest(unittest.TestCase):
 
         def hermes_command(argv, *, env):
             self.assertEqual(str(home), env["HERMES_HOME"])
+            if argv[1] == "-p":
+                self.assertIn(argv[2], ("architect", "coordinator"))
+                self.assertEqual(["config", "set", "tools.tool_search.enabled", "off"], argv[3:])
+                return
             self.assertEqual(["hermes", "profile", "install"], argv[:3])
             self.assertEqual(["--force", "--yes"], argv[4:])
             source = Path(argv[3])
@@ -113,7 +117,7 @@ class InstallRefreshTest(unittest.TestCase):
             context.enter_context(redirect_stdout(StringIO()))
             install.install(workspace, project, "update", True, False, "refs/remotes/origin/main")
         runner.assert_called_once()
-        self.assertEqual(4, command.call_count)
+        self.assertEqual(6, command.call_count)
         for relative, content in saved.items():
             with self.subTest(path=relative):
                 self.assertEqual(content, (home / relative).read_bytes())

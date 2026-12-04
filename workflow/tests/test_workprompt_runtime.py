@@ -157,12 +157,11 @@ class WorkpromptRuntimeTest(unittest.TestCase):
                 self.assertIn(["hermes", "-p", role, "plugins", "enable", "hermes-kanban-role"], commands)
         for role in workprompts.PROFILES:
             changes = [args[5:] for args in commands if args[:5] == ["hermes", "-p", role, "config", "set"]]
+            expected = [["memory.memory_enabled", "false"], ["memory.user_profile_enabled", "false"]]
             if role in ("architect", "coordinator"):
                 changes = [args for args in changes if not args[0].startswith("platform_toolsets.")]
-            self.assertEqual(
-                [["memory.memory_enabled", "false"], ["memory.user_profile_enabled", "false"]],
-                changes,
-            )
+                expected.append(["tools.tool_search.enabled", "off"])
+            self.assertEqual(expected, changes)
         for config, original in safeguards.items():
             self.assertEqual(original, config.read_bytes())
         runner = self.runtime / "scripts" / "hermes-kanban-memory-refresh.sh"

@@ -232,10 +232,14 @@ def cmd_install(args):
         if configured_workprompts:
             for key in ("memory.memory_enabled", "memory.user_profile_enabled"):
                 command([*profile_config, key, "false"], env=env)
-        if scoped_role and (bootstrap_plugin or not existed):
-            toolsets = json.dumps(["hermes_kanban_role", "hermes_kanban_memory"])
-            for platform in ("cli", "local", "cron"):
-                command([*profile_config, f"platform_toolsets.{platform}", toolsets], env=env)
+        if scoped_role:
+            # These profiles expose only a few tools. Present their schemas directly to the model
+            # so the scoped guard can keep rejecting generic tool discovery and execution bridges.
+            command([*profile_config, "tools.tool_search.enabled", "off"], env=env)
+            if bootstrap_plugin or not existed:
+                toolsets = json.dumps(["hermes_kanban_role", "hermes_kanban_memory"])
+                for platform in ("cli", "local", "cron"):
+                    command([*profile_config, f"platform_toolsets.{platform}", toolsets], env=env)
     if configured_workprompts:
         runners["memory-refresh"] = ("refresh-memory",)
     for name, arguments in runners.items():
