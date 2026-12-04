@@ -108,21 +108,22 @@ class PlainWorktreeTest(unittest.TestCase):
         self.git(self.source, "update-ref", "refs/remotes/origin/main", self.start)
         self.git(self.source, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
 
-    def run_developer(self, *, deliverable="other", pr_url=None, verification_checkout=None, guidance=()):
-        kanban.save(self.run_dir / "intake.json", {"instruction": "Implement the test change.", "deliverable": deliverable})
+    def run_developer(self, *, deliverable="other", pr_url=None, verification_checkout=None,
+                      excerpt="Implement the test change.", excluded=()):
+        kanban.save(self.run_dir / "intake.json", {"instruction": excerpt, "deliverable": deliverable})
         client = MagicMock()
         client.completed = {"turn": {"status": "completed"}}
         client.messages = {}
-        kanban.save(self.run_dir.parent.parent / "thread.json", {"thread_id": "old-thread", "cwd": "/old/workspace"})
+        kanban.save(self.run_dir.parent.parent / "thread.json",
+                    {"thread_id": "old-thread", "cwd": "/old/workspace", "started": False})
 
         def finish_test(cwd, model, instruction):
             self.assertEqual(self.workspace, cwd)
             self.assertIn(self.branch, instruction)
             self.assertIn("AGENTS.md", instruction)
-            for text in guidance:
-                self.assertIn(text, instruction)
-            if guidance:
-                self.assertNotIn("Uncommitted draft", instruction)
+            self.assertTrue(instruction.endswith(excerpt))
+            for text in excluded:
+                self.assertNotIn(text, instruction)
             self.assertEqual("Explicit project instructions.\n", (cwd / "AGENTS.md").read_text())
             (cwd / "message.txt").write_text("tested change\n")
             self.git(cwd, "commit", "-am", "Implement and test the card")
@@ -166,16 +167,20 @@ class PlainWorktreeTest(unittest.TestCase):
 
     def test_native_local_work_and_review_without_remote_or_manifest(self):
         prepared = self.invoke("prepare")
+        self.assertEqual("new", prepared["codex_session"])
         self.assertEqual("single-repository", prepared["workspace_mode"])
         self.assertEqual(str(self.workspace), prepared["workspace_path"])
         self.assertEqual(NATIVE_BRANCH, prepared["worktree_branch"])
         self.assertIn(" connect ", prepared["operator_command"])
         prompts = self.root / "workprompts"
-        workprompts.initialize(prompts, templates={"developer": "Run the extra parser checks.\n"})
+        workprompts.initialize(prompts, templates={
+            "developer": "  Run the extra parser checks.\n\nAsk the Coordinator on the card.\n",
+        })
         workprompts.edit_prompt(prompts, "developer", "The parser fixtures also exercise UTF-8 paths.\n", memory=True)
         workprompts.register(self.runtime, prompts)
         (prompts / "developer.md").write_text("Uncommitted draft\n")
-        result = self.run_developer(guidance=("Run the extra parser checks.", "The parser fixtures also exercise UTF-8 paths."))
+        result = self.run_developer(excerpt="Project guidance\n\n  Run the extra parser checks.\n",
+                                    excluded=("Ask the Coordinator", "parser fixtures", "Uncommitted draft"))
         self.assertEqual("ready", result["status"])
         self.assertEqual("thread", kanban.load(self.run_dir.parent.parent / "thread.json")["thread_id"])
         evidence = result["metadata"]

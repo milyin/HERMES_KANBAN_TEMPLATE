@@ -148,7 +148,7 @@ class ProjectHandoffTest(unittest.TestCase):
 
     def run_candidate(self, *, write_names=("client", "server"), pins=("shared",), dirty_pin=False,
                       overrides=None, merge_final=False, merge_current_base=False, reported_urls=None,
-                      merged_components=(), publish=False, legacy=False):
+                      merged_components=(), publish=False, legacy=False, excerpt="Exercise every component"):
         specs = [{"name": name, "repository": f"example/{name}", "mode": "pr", "branch": "main"}
                  for name in write_names]
         for item in specs:
@@ -156,20 +156,24 @@ class ProjectHandoffTest(unittest.TestCase):
         specs += [{"name": name, "repository": f"example/{name}", "mode": "read_only",
                    "revision": self.revisions[name]} for name in pins]
         kanban.save(self.run_dir / "intake.json", dict(
-            instruction="Exercise every component", deliverable="pr" if write_names else "other", components=specs,
+            instruction=excerpt, deliverable="pr" if write_names else "other", components=specs,
         ))
         client = MagicMock()
         client.completed = {"turn": {"status": "completed"}}
         client.messages = {}
         client.tools = {}
+        previous = kanban.saved_thread(self.directory)
 
         def finish_test(cwd, model, instruction):
             self.assertEqual(cwd, self.workspace)
-            if write_names:
+            if excerpt.strip():
+                self.assertTrue(instruction.endswith(excerpt))
+            if previous:
+                self.assertTrue(instruction.startswith("Continue the task from this conversation."))
+            if write_names and not previous:
                 self.assertIn("github_app_publish", instruction)
             for name in write_names:
                 checkout = self.workspace / "repos" / name
-                self.assertIn(f"repos/{name}", instruction)
                 if name in merged_components:
                     self.assertIn(f"{name}: repos/{name}, preserve the merged PR's exact tested head", instruction)
                     continue
@@ -196,6 +200,7 @@ class ProjectHandoffTest(unittest.TestCase):
 
         client.start_turn.side_effect = finish_test
         client.open_thread.return_value = "thread"
+        client.resume_thread.return_value = "thread"
         worker = {"HERMES_KANBAN_TASK": CARD, "HERMES_KANBAN_RUN_ID": self.run_id,
                   "HERMES_KANBAN_BOARD": BOARD, "HERMES_KANBAN_DB": str(self.database)}
         with patch.dict(os.environ, worker), \
@@ -203,6 +208,14 @@ class ProjectHandoffTest(unittest.TestCase):
                 patch.object(kanban, "wait_for_handoff", return_value=False):
             code, result = self.invoke("run")
         self.assertEqual(code, 0)
+        if client.start_turn.called:
+            if previous:
+                client.open_thread.assert_not_called()
+                client.resume_thread.assert_called_once_with("thread", self.workspace, "test-model", permissions=None)
+            else:
+                client.open_thread.assert_called_once()
+                client.resume_thread.assert_not_called()
+        self.last_instruction = client.start_turn.call_args.args[2] if client.start_turn.called else None
         if legacy:
             self.assertEqual("blocked", result["status"])
             self.assertIn("Call github_app_publish", result["reason"])
@@ -363,10 +376,16 @@ class ProjectHandoffTest(unittest.TestCase):
             self.assertIn("Ran the integration tests.", remote.writes[1][1]["body"])
             saved = kanban.load(self.directory / "work.json")
             self.assertIsNone(saved["components"][0]["initial_pr"])
+            first_intake = self.run_dir / "intake.json"
 
             self.next_run()
-            revised = self.run_candidate(write_names=("client",), pins=(), publish=True)
+            _, prepared = self.invoke("prepare", with_run=False)
+            self.assertEqual("resume", prepared["codex_session"])
+            self.assertEqual(str(first_intake), prepared["previous_intake_path"])
+            revised = self.run_candidate(write_names=("client",), pins=(), publish=True,
+                                         excerpt="Reviewer feedback\n\n  Cover the reported boundary case.\n")
             self.assertEqual("ready", revised["status"])
+            self.assertNotIn("Exercise every component", self.last_instruction)
             (updated,) = revised["metadata"]["pull_requests"]
             self.assertEqual(initial["pr_url"], updated["pr_url"])
             self.assertNotEqual(initial["head_sha"], updated["head_sha"])
@@ -420,6 +439,17 @@ class ProjectHandoffTest(unittest.TestCase):
         self.assertIn("Read-only component shared", blocked["reason"])
         self.assertNotIn("References", self.card()["body"])
 
+    def test_resume_with_no_new_information_does_not_repeat_the_task_or_checkout(self):
+        first = self.run_candidate(write_names=())
+        self.assertEqual("ready", first["status"])
+        self.next_run()
+
+        updated = self.run_candidate(write_names=(), excerpt="")
+
+        self.assertEqual("ready", updated["status"])
+        self.assertNotIn("Exercise every component", self.last_instruction)
+        self.assertNotIn("repos/shared", self.last_instruction)
+
     def test_stack_uses_same_repo_exact_direct_parent_approval(self):
         predecessor = self.stack()
         result = self.run_stack(legacy=True)
@@ -466,7 +496,7 @@ class ProjectHandoffTest(unittest.TestCase):
         self.assertEqual(f"kanban/{PARENT}", self.published["example/client"]["baseRefName"])
         self.assertEqual(evidence["base_sha"], self.git(self.remotes["client"], "rev-parse", "release"))
         self.assertNotEqual(evidence["head_sha"], first["metadata"]["components"][0]["head_sha"])
-        self.assertEqual(kanban.load(self.directory / "thread.json"), original_thread)
+        self.assertEqual(original_thread["thread_id"], kanban.load(self.directory / "thread.json")["thread_id"])
         self.publish(retargeted, "client", 11, base="release")
         self.assertEqual(self.invoke("handoff")[1]["status"], "ready")
 

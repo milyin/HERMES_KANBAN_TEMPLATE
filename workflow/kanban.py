@@ -514,6 +514,11 @@ def files_for_run(directory, run_id):
     return run_dir
 
 
+def saved_thread(directory):
+    thread = load(directory / "thread.json", {})
+    return thread if thread.get("started", True) and thread.get("thread_id") else None
+
+
 def operator_session_command(args):
     if project_pin().is_file() or plain_repository_marker().is_file():
         from project import WORKSPACE_ROOT_FILE
@@ -552,7 +557,14 @@ def cmd_prepare(args):
         "run_command": cli("run", args.card, run_id, *board),
         "session_command": cli("session", args.card, run_id, *board),
         "result_path": str(run_dir / "result.json"),
+        "codex_session": "new",
     }
+    if thread := saved_thread(directory):
+        prepared["codex_session"] = "resume"
+        if type(thread.get("run_id")) is int:
+            intake = directory / "runs" / str(thread["run_id"]) / "intake.json"
+            if intake.is_file():
+                prepared["previous_intake_path"] = str(intake)
     if plain_repository_workspace(args):
         prepared.update(workspace_mode="single-repository", workspace_path=card["workspace_path"],
                         worktree_branch=card.get("branch_name") or f"wt/{args.card}")
@@ -607,28 +619,24 @@ def read_intake(path, *, plain=False):
     if set(value) == {"instruction", "deliverable", "components"}:
         instruction = value["instruction"]
         deliverable = value["deliverable"]
-        if not isinstance(instruction, str) or not instruction.strip() or deliverable not in ("pr", "other"):
+        if not isinstance(instruction, str) or deliverable not in ("pr", "other"):
             raise WorkflowError("Specify the work and whether the deliverable is a PR or another result")
-        return dict(instruction=instruction.strip(), deliverable=deliverable,
+        return dict(instruction=instruction, deliverable=deliverable,
                     components=intake_components(value["components"], deliverable))
     keys = {"instruction", "repository", "branch", "pr", "deliverable"}
     if plain and {"instruction", "deliverable"} <= set(value) <= keys:
         value = {key: value.get(key) for key in keys}
     if set(value) != keys or not all(item is None or isinstance(item, str) for item in value.values()):
         raise WorkflowError("Intake needs instruction, repository, branch, pr, and deliverable fields")
-    value = {key: (item or "").strip() or None for key, item in value.items()}
-    if not value["instruction"] or value["deliverable"] not in ("pr", "other"):
+    instruction = value["instruction"]
+    value = {key: (item or "").strip() or None for key, item in value.items() if key != "instruction"}
+    if not isinstance(instruction, str) or value["deliverable"] not in ("pr", "other"):
         raise WorkflowError("Specify the work and whether the deliverable is a PR or another result")
-    return value
+    return {**value, "instruction": instruction}
 
 
-def codex_instruction(card, intake, work, adaptation=""):
-    instruction = (
-        f"Implement the task for Hermes Kanban card {card['id']} in the current workspace. "
-        "Keep the work and its verification inside this card's workspace. "
-        "Report a concise factual summary and verification evidence. Use blocked if the task cannot be completed. "
-        "List deliverable files as paths relative to the workspace.\n\n"
-    )
+def codex_workspace_context(work):
+    instruction = ""
     if work.get("workspace_mode") == "single-repository":
         instruction += (f"Use this Hermes card worktree on branch {work['push_branch']}. Read the repository's "
                         "AGENTS.md when present. Keep the worktree on this branch, commit repository changes here, "
@@ -667,13 +675,13 @@ def codex_instruction(card, intake, work, adaptation=""):
         instruction += ("Set top-level pr_url and verification_checkout to null. For each PR component, add a "
                         "pull_requests entry with component name, known PR URL or null, and verification_checkout "
                         "relative to that component's prepared path, or null when you used its prepared checkout.\n\n")
-    elif work["repository"]:
+    elif work.get("repository"):
         instruction += "Leave the task's Git checkout clean and publish any task commits for a PR.\n\n"
     else:
         instruction += "This card uses a standalone scratch directory. Verify the requested deliverable directly.\n\n"
     if "components" not in work:
         instruction += "Set pull_requests to an empty list for this card.\n"
-    if work["target"] and work.get("workspace_mode") != "single-repository":
+    if work.get("target") and work.get("workspace_mode") != "single-repository":
         pr = work.get("verified_pr") or work["initial_pr"]
         target = f"GitHub target {work['target']}, base branch {work['base_branch']}."
         if pr:
@@ -687,9 +695,19 @@ def codex_instruction(card, intake, work, adaptation=""):
             "verification_checkout to its path relative to the primary checkout. Leave both checkouts clean. "
             "Otherwise set verification_checkout to null.\n\n"
         )
-    if adaptation:
-        instruction += adaptation + "\n\n"
-    return instruction + f"Card: {card['title']}\n\n{intake['instruction']}"
+    return instruction.strip()
+
+
+def codex_instruction(card, intake, workspace_context, thread):
+    task = "Continue the task from this conversation." if thread else f"Implement the task {card['title']}."
+    sections = [task + " Work and verify in the current workspace. Return the result to the Developer, who handles "
+                "the Kanban card and review handoff. Report what changed, the PR URLs, and verification evidence. "
+                "Use blocked if the task cannot be completed. List deliverable files relative to the workspace."]
+    if not thread or thread.get("workspace_context") != workspace_context:
+        sections.append(workspace_context)
+    if intake["instruction"].strip():
+        sections.append(intake["instruction"])
+    return "\n\n".join(sections)
 
 
 def wait_for_handoff(client, initial, directory, live):
@@ -944,8 +962,10 @@ def allowlist_block(log_path, error="", *, sandbox=None):
 
 
 def run_codex(directory, run_id, work, instruction, model, log_path, lease, *, network_proxy="inherit", sandbox=None,
-              publication_args=None):
+              publication_args=None, thread=None):
     cwd = Path(work["cwd"])
+    if thread and Path(thread["cwd"]).resolve() != cwd:
+        raise WorkflowError("The saved Codex thread belongs to a different workspace")
     options = {"network_proxy": network_proxy}
     profile = None
     if sandbox:
@@ -963,15 +983,20 @@ def run_codex(directory, run_id, work, instruction, model, log_path, lease, *, n
     with app_server(cwd, codex_env(cwd, managed=bool(sandbox)), log_path, lease_fd=lease.fileno(), **options) as (client, endpoint):
         if publication_args:
             client.tools[PUBLISH_TOOL["name"]] = (PUBLISH_TOOL, publish)
-        thread_id = client.open_thread(cwd, model, permissions=profile)
+        if thread:
+            thread_id = client.resume_thread(thread["thread_id"], cwd, model, permissions=profile)
+        else:
+            thread_id = client.open_thread(cwd, model, permissions=profile)
         if profile and client.permission_profile != profile:
             raise WorkflowError("Codex did not report the configured sandbox profile for this thread")
-        thread = {"thread_id": thread_id, "cwd": str(cwd), "started": False}
+        current = {"thread_id": thread_id, "cwd": str(cwd)}
         if profile:
-            thread["sandbox_profile"] = profile
-        save(directory / "thread.json", thread)
+            current["sandbox_profile"] = profile
+        if not thread:
+            save(directory / "thread.json", {**current, "started": False})
         initial = client.start_turn(cwd, model, instruction)
-        save(directory / "thread.json", {**thread, "started": True})
+        save(directory / "thread.json", {**current, "started": True, "run_id": run_id,
+                                         "workspace_context": codex_workspace_context(work)})
         live = {"run_id": run_id, "thread_id": thread_id, "socket": str(endpoint),
                 "accepting": True, "managed_network_proxy": network_proxy}
         save(directory / "live.json", live)
@@ -1018,9 +1043,12 @@ def cmd_run(args):
                 raise WorkflowError("Choose a Hermes scratch or worktree workspace for this card")
             workspace = Path(card["workspace_path"]).resolve(strict=True)
             previous = load(directory / "work.json")
+            thread = saved_thread(directory)
             source = plain_repository_workspace(args)
             manifest = project_manifest(args) if source is None else None
             intake = read_intake(run_dir / "intake.json", plain=source is not None)
+            if not thread and not intake["instruction"].strip():
+                raise WorkflowError("Supply the relevant source excerpts to start a new Codex task")
             if manifest and not (
                 workspace.is_relative_to(hermes_home() / "kanban")
                 or workspace == project_workspace() / ".worktrees" / args.card
@@ -1042,18 +1070,20 @@ def cmd_run(args):
                                           lambda *pos, **kw: verified_stack_base(args, *pos, **kw))
                 work = {**work, "title": card["title"], "run_id": args.run_id}
             save(directory / "work.json", work)
-            instruction = codex_instruction(card, intake, work, workprompt_context(workprompt_snapshot("developer")))
+            instruction = codex_instruction(card, intake, codex_workspace_context(work), thread)
             network_proxy = take_network_proxy_override(directory / NEXT_NETWORK_PROXY)
             publication_args = args if manifest and any(item["mode"] == "pr" for item in work["components"]) else None
             try:
                 result = run_codex(directory, args.run_id, work, instruction, model, log_path, lease,
-                                   network_proxy=network_proxy, sandbox=sandbox, publication_args=publication_args)
+                                   network_proxy=network_proxy, sandbox=sandbox, publication_args=publication_args,
+                                   thread=thread)
             except RpcError as exc:
                 if model == default_model or not exc.model_rejected:
                     raise
                 fallback_from = model
                 result = run_codex(directory, args.run_id, work, instruction, default_model, log_path, lease,
-                                   network_proxy=network_proxy, sandbox=sandbox, publication_args=publication_args)
+                                   network_proxy=network_proxy, sandbox=sandbox, publication_args=publication_args,
+                                   thread=thread)
         except (WorkflowError, OSError, ValueError, KeyError, WebSocketException) as exc:
             reason = str(exc)
             denial = (allowlist_block(log_path, reason, sandbox=sandbox)

@@ -165,12 +165,25 @@ class CodexClient:
             params["permissions"] = permissions
         if self.tools:
             params["dynamicTools"] = [spec for spec, _ in self.tools.values()]
-        response = self.request("thread/start", params)
+        return self._bind_thread(self.request("thread/start", params))
+
+    def resume_thread(self, thread_id, workspace, model, *, permissions=None):
+        params = {"threadId": thread_id, "cwd": str(workspace), "model": model,
+                  "approvalPolicy": "never", "excludeTurns": True}
+        if permissions:
+            params["permissions"] = permissions
+        # Codex restores the saved tool definitions. This client supplies their current handlers.
+        response = self.request("thread/resume", params)
+        if response["thread"]["id"] != thread_id:
+            raise WorkflowError("Codex did not resume the saved thread")
+        return self._bind_thread(response)
+
+    def _bind_thread(self, response):
         thread = response["thread"]
         self.thread_id = thread["id"]
         self.permission_profile = (response.get("activePermissionProfile") or {}).get("id")
         if thread.get("status", {}).get("type") == "active":
-            raise WorkflowError("The new Codex thread already has an active turn")
+            raise WorkflowError("The Codex thread already has an active turn")
         return self.thread_id
 
     def start_turn(self, workspace, model, instruction):
