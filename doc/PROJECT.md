@@ -201,7 +201,7 @@ An optional `.hermes-kanban-project-workflow/cron.yaml` overrides the system fil
 
 The top-level `modes` mapping gives each mode its tool list. A project can add a mode with any name using lowercase letters, digits, underscores, and hyphens, starting with a letter. It can replace an inherited list by defining the same mode, remove one with `null` or `{}`, or clear them all with `modes: {}`. A mode can list any of the workflow tools available to its profile, including `hermes_kanban_role`, `hermes_kanban_plan`, `hermes_workprompt`, and `hermes_project_memory`. Hermes exposes other tools in named groups, which you can select with `toolset:NAME`. A mode with `[]` asks Hermes for an empty tool selection. Set `mode: null` or leave the mode unset for a new element to use the profile's default tool selection.
 
-Set `check_quota: true` on an element to check the Codex allowance before launching the profile. Architect and Coordinator runs with their board tools load the profile's workflow skill and refresh the configured branch for manifest-based projects.
+Cron runs default to `check_quota: false`. Set `check_quota: true` at the top level of the project `cron.yaml` to check the Codex allowance before each scheduled run. An element's explicit `check_quota` value takes precedence over that default. The Coordinator's dispatch command checks quota before starting workers. Architect and Coordinator runs with their board tools load the profile's workflow skill and refresh the configured branch for manifest-based projects.
 
 ```yaml
 modes:

@@ -1,4 +1,6 @@
 # Copyright (c) 2026
+check_quota: false
+
 modes:
   plan: [hermes_kanban_plan, hermes_project_memory]
   cards: [hermes_kanban_role, hermes_workprompt, hermes_project_memory]
@@ -42,5 +44,4 @@ jobs:
       keep-flowing:
         profile: coordinator
         mode: coordinate
-        check_quota: true
         prompts: [cron-prompts/flow.md]

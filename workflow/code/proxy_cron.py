@@ -71,6 +71,7 @@ def mode_toolsets(tools, where):
 
 
 def effective_jobs(system, project):
+    check_quota = False
     modes = {}
     jobs = {}
     for root in (system, project):
@@ -79,7 +80,9 @@ def effective_jobs(system, project):
             if root == system:
                 raise ValueError(f"Missing system schedule: {root / CONFIG}")
             continue
-        mapping(data, str(root / CONFIG), {"jobs", "modes"})
+        mapping(data, str(root / CONFIG), {"jobs", "modes", "check_quota"})
+        if "check_quota" in data:
+            check_quota = boolean(data["check_quota"], f"{root / CONFIG}.check_quota")
         if "modes" in data:
             mode_overrides = mapping(data["modes"], f"{root / CONFIG}.modes")
             if not mode_overrides:
@@ -118,7 +121,7 @@ def effective_jobs(system, project):
                     continue
                 change = mapping(raw_element, where, ELEMENT_FIELDS)
                 element = job["elements"].setdefault(name, {
-                    "mode": None, "enabled": True, "prompts": [], "check_quota": False,
+                    "mode": None, "enabled": True, "prompts": [],
                 })
                 element.update({key: value for key, value in change.items() if key not in {"prompts", "append_prompts"}})
                 if "prompts" in change:
@@ -140,7 +143,7 @@ def effective_jobs(system, project):
                 raise ValueError(f"{where}.profile must name a workflow profile")
             if mode is not None and not isinstance(mode, str):
                 raise ValueError(f"{where}.mode must be a name or null")
-            boolean(element["check_quota"], f"{where}.check_quota")
+            element["check_quota"] = boolean(element.get("check_quota", check_quota), f"{where}.check_quota")
             if boolean(element["enabled"], f"{where}.enabled") and job["enabled"]:
                 if mode is not None and mode not in modes:
                     raise ValueError(f"{where}.mode refers to an undefined mode: {mode}")

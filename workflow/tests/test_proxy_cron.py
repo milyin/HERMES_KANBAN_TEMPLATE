@@ -62,7 +62,7 @@ jobs:
         flow = jobs["operational"]["elements"]["keep-flowing"]
         self.assertEqual("Project-specific instruction.", flow["prompt"])
         self.assertEqual("hermes_workprompt", flow["toolsets"])
-        self.assertTrue(flow["check_quota"])
+        self.assertFalse(flow["check_quota"])
         self.assertEqual("*/20 * * * *", jobs["operational"]["schedule"])
         self.assertEqual("hermes_kanban_memory,session_search", jobs["housekeeping"]["elements"]["review"]["toolsets"])
 
@@ -118,6 +118,10 @@ jobs:
       coordinator-memory:
         mode: plan
         check_quota: true
+  operational:
+    elements:
+      keep-flowing:
+        check_quota: true
 ''')
         jobs = proxy_cron.effective_jobs(self.system, self.project)
         elements = jobs["strategic"]["elements"]
@@ -142,6 +146,27 @@ jobs:
         chat.assert_called_once()
         self.assertEqual("coordinator", chat.call_args.args[0])
         self.assertEqual("hermes_kanban_memory", chat.call_args.kwargs["toolsets"])
+
+    def test_quota_defaults_and_explicit_element_overrides(self):
+        config = self.project / "cron.yaml"
+        jobs = proxy_cron.effective_jobs(self.system, self.project)
+        self.assertTrue(all(not item["check_quota"] for job in jobs.values() for item in job["elements"].values()))
+
+        config.write_text("""check_quota: true
+jobs:
+  strategic:
+    elements:
+      architect-memory:
+        check_quota: false
+""")
+        jobs = proxy_cron.effective_jobs(self.system, self.project)
+        self.assertTrue(jobs["operational"]["elements"]["keep-flowing"]["check_quota"])
+        self.assertTrue(jobs["strategic"]["elements"]["plan"]["check_quota"])
+        self.assertFalse(jobs["strategic"]["elements"]["architect-memory"]["check_quota"])
+
+        config.write_text('check_quota: "true"\n')
+        with self.assertRaisesRegex(ValueError, r"cron\.yaml\.check_quota must be true or false"):
+            proxy_cron.effective_jobs(self.system, self.project)
 
     def test_clear_modes_and_choose_empty_tools_or_profile_defaults(self):
         config = self.project / "cron.yaml"
