@@ -157,6 +157,8 @@ The updater captures local changes to managed workflow code, profile instruction
 
 The updater also fetches the branch tracked by `.hermes-kanban-project-workflow/` and merges it into that checkout before refreshing Hermes. Local commits, including prompts, memory and project settings, stay on the same local branch. Commit or stash any uncommitted project workflow edits before updating.
 
+After a successful refresh, restart a running gateway with `hermes gateway restart` from the project shell once active runs finish.
+
 Each `workflow/skills/<role>/` directory is installed as a complete Hermes skill under `.hermes-local/profiles/<role>/skills/hermes-kanban-<role>/`. Add scripts, references or assets inside the skill directory to carry them through the next update. The updater captures additions, edits and deletions within these packages.
 
 Shared workflow code is installed under `.hermes-local/kanban-workflow/code/`. A new shared helper there maps to `workflow/code/` in the template. Existing modules keep their source paths, and previously issued commands can still use the corresponding paths under `.hermes-local/kanban-workflow/`. Keep credentials, job state and project memory in their runtime locations outside the managed packages. Generated Python bytecode stays local.

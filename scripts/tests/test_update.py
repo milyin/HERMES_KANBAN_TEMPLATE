@@ -313,13 +313,25 @@ else:
         self.assertEqual(self.old, self.git(self.template, "rev-parse", "refs/remotes/origin/release"))
         self.assertFalse(self.receipt.exists())
 
-    def test_removed_policy_option_is_rejected_without_fetching(self):
+    def test_invalid_arguments_are_rejected_without_fetching(self):
         self.next_release()
-        result = self.run_update("--project-policy")
-        self.assertNotEqual(0, result.returncode)
-        self.assertIn("Unknown option: --project-policy", result.stderr)
-        self.assertEqual(self.old, self.git(self.template, "rev-parse", "refs/remotes/origin/release"))
-        self.assertFalse(self.receipt.exists())
+        cases = [
+            (("--project-policy",), "Unknown option: --project-policy"),
+            (("--help", "--project-policy"), "Unknown option: --project-policy"),
+            (("--create-pr", "yes"), "Unknown option: yes"),
+            (("--deployment-root",), "--deployment-root requires a directory"),
+            (("--deployment-root", "--create-pr"), "--deployment-root requires a directory"),
+            (("--deployment-root", ".", "--deployment-root", ".."), "Duplicate option: --deployment-root"),
+        ]
+        for args, message in cases:
+            with self.subTest(args=args):
+                result = self.run_update(*args)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn(message, result.stderr)
+                self.assertIn("./update.sh --help", result.stderr)
+                self.assertNotIn("Usage:", result.stdout)
+                self.assertEqual(self.old, self.git(self.template, "rev-parse", "refs/remotes/origin/release"))
+                self.assertFalse(self.receipt.exists())
 
     def test_standalone_update_follows_current_tracking_branch_and_runs_new_installer(self):
         runtime = self.runtime(self.template)
