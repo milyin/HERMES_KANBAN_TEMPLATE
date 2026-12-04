@@ -17,6 +17,7 @@ import project
 CREATED = {job: "created" for job, _, _ in cron_setup.DEFAULT_JOBS}
 REUSED = dict.fromkeys(CREATED, "reused")
 SCHEDULES = ["*/5 * * * *"]
+PROJECT_NAME = "Example Project"
 
 
 class CronSetupTest(unittest.TestCase):
@@ -55,12 +56,12 @@ class CronSetupTest(unittest.TestCase):
 
     def test_creates_one_proxy_and_reuses_it(self):
         with patch.object(cron_setup, "hermes", side_effect=self.create_job) as hermes:
-            self.assertEqual(CREATED, cron_setup.ensure_default_jobs(self.workspace))
-            self.assertEqual(REUSED, cron_setup.ensure_default_jobs(self.workspace))
+            self.assertEqual(CREATED, cron_setup.ensure_default_jobs(self.workspace, PROJECT_NAME))
+            self.assertEqual(REUSED, cron_setup.ensure_default_jobs(self.workspace, "Renamed Project"))
             hermes.assert_called_once()
         jobs = cron_setup._scheduled_jobs(self.home)
         self.assertEqual(SCHEDULES, [job["schedule"] for job in jobs])
-        self.assertEqual("Kanban Schedule Proxy", jobs[0]["name"])
+        self.assertEqual("Example Project Kanban Schedule", jobs[0]["name"])
 
     def test_preserves_paused_proxy_and_unrelated_jobs(self):
         self.record([
@@ -70,7 +71,7 @@ class CronSetupTest(unittest.TestCase):
         ])
         before = self.jobs.read_bytes()
         with patch.object(cron_setup, "hermes") as hermes:
-            self.assertEqual(REUSED, cron_setup.ensure_default_jobs(self.workspace))
+            self.assertEqual(REUSED, cron_setup.ensure_default_jobs(self.workspace, PROJECT_NAME))
             hermes.assert_not_called()
         self.assertEqual(before, self.jobs.read_bytes())
 
@@ -83,26 +84,27 @@ class CronSetupTest(unittest.TestCase):
         ]
         self.record(existing)
         with patch.object(cron_setup, "hermes", side_effect=self.create_job) as hermes:
-            self.assertEqual(CREATED, cron_setup.ensure_default_jobs(self.workspace))
+            self.assertEqual(CREATED, cron_setup.ensure_default_jobs(self.workspace, PROJECT_NAME))
             hermes.assert_called_once()
         self.assertEqual(existing, cron_setup._scheduled_jobs(self.home)[:len(existing)])
 
     def test_refuses_missing_readback_or_corrupt_registry(self):
         with patch.object(cron_setup, "hermes") as hermes:
             with self.assertRaisesRegex(ValueError, "did not register the cron job"):
-                cron_setup.ensure_default_jobs(self.workspace)
+                cron_setup.ensure_default_jobs(self.workspace, PROJECT_NAME)
             hermes.assert_called_once()
             self.jobs.write_text('{"jobs":null}')
             with self.assertRaisesRegex(ValueError, "Unexpected Hermes cron schedule records"):
-                cron_setup.ensure_default_jobs(self.workspace)
+                cron_setup.ensure_default_jobs(self.workspace, PROJECT_NAME)
             hermes.assert_called_once()
 
     @unittest.skipUnless(os.environ.get("TEST_HERMES_PROJECT_CLI") == "1", "requires installed Hermes CLI")
     def test_native_five_minute_proxy_is_script_only(self):
         (self.home / "config.yaml").write_text("security:\n  allow_lazy_installs: false\ntimezone: Europe/Paris\n")
-        self.assertEqual(CREATED, cron_setup.ensure_default_jobs(self.workspace))
-        self.assertEqual(REUSED, cron_setup.ensure_default_jobs(self.workspace))
+        self.assertEqual(CREATED, cron_setup.ensure_default_jobs(self.workspace, PROJECT_NAME))
+        self.assertEqual(REUSED, cron_setup.ensure_default_jobs(self.workspace, PROJECT_NAME))
         (job,) = cron_setup._scheduled_jobs(self.home)
         self.assertTrue(job["no_agent"])
         self.assertEqual("*/5 * * * *", job["schedule"]["expr"])
         self.assertEqual("hermes-kanban-proxy.sh", job["script"])
+        self.assertEqual("Example Project Kanban Schedule", job["name"])

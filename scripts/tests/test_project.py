@@ -597,8 +597,9 @@ class InstallRootLauncherTest(unittest.TestCase):
             registration = stack.enter_context(patch.object(install, "register_workspace", side_effect=register_workspace))
             manifest_repos = stack.enter_context(patch.object(install, "prepare_repositories"))
 
-            def ensure_cron(workspace):
+            def ensure_cron(workspace, project_name):
                 self.assertEqual(self.workspace, workspace)
+                self.assertEqual("Workspace", project_name)
                 refresh.assert_called_once()
                 registration.assert_called_once_with(workspace)
                 self.assertTrue((self.home / install.FRESH_INSTALL_PENDING).is_file())
@@ -608,7 +609,7 @@ class InstallRootLauncherTest(unittest.TestCase):
             output = stack.enter_context(redirect_stdout(StringIO()))
             install.install(self.workspace, None, "init", True, False, None, workprompts=workflow)
         registration.assert_called_once_with(self.workspace)
-        cron.assert_called_once_with(self.workspace)
+        cron.assert_called_once_with(self.workspace, "Workspace")
         app.assert_not_called()
         self.assertIn("Created the Proxy cron job.", output.getvalue())
         self.assertIn("start it to run the scheduled jobs", output.getvalue())
@@ -649,7 +650,7 @@ class InstallRootLauncherTest(unittest.TestCase):
             jobs = stack.enter_context(patch.object(install, "configure_cron_jobs"))
             install.install(self.workspace, None, "init", False, False, None)
         app.assert_called_once_with(self.workspace, self.home, None)
-        jobs.assert_called_once_with(self.workspace)
+        jobs.assert_called_once_with(self.workspace, None)
 
     def test_update_refreshes_existing_plain_deployment_without_registering_board_again(self):
         git(self.workspace, "init", "-b", "main")
@@ -673,7 +674,7 @@ class InstallRootLauncherTest(unittest.TestCase):
             install.install(self.workspace, None, "update", False, False, None)
         register.assert_not_called()
         app.assert_not_called()
-        cron.assert_called_once_with(self.workspace)
+        cron.assert_called_once_with(self.workspace, "Workspace")
         self.assertIn("Reused the Proxy cron job.", output.getvalue())
         self.assertIn("start it to run the scheduled jobs", output.getvalue())
         protect.assert_called_once_with(self.template, self.workspace, self.home)
@@ -756,7 +757,7 @@ class InstallRootLauncherTest(unittest.TestCase):
                 workflow = self.prepare_workflow_checkout() if mode == "init" else None
                 install.install(self.workspace, MANIFEST, mode, True, False, "refs/remotes/origin/main",
                                 workprompts=workflow)
-                cron.assert_called_once_with(self.workspace)
+                cron.assert_called_once_with(self.workspace, MANIFEST["name"])
                 self.assertEqual("HERMES_DASHBOARD_ACCESS=local\n", (self.home / "dashboard.env").read_text())
                 self.assertTrue(self.launcher.is_file())
                 self.assertTrue(self.update_launcher.is_file())

@@ -9,7 +9,7 @@ from project import deployment_home, hermes
 
 
 DEFAULT_JOBS = (
-    ("proxy", "*/5 * * * *", "Kanban Schedule Proxy"),
+    ("proxy", "*/5 * * * *", "Kanban Schedule"),
 )
 
 
@@ -64,7 +64,7 @@ def _has_recurring_job(home, runner):
     return any(_matches_runner(job, runner) and _is_recurring(job) for job in _scheduled_jobs(home))
 
 
-def ensure_default_jobs(workspace):
+def ensure_default_jobs(workspace, project_name):
     """Create missing workflow schedules while the caller holds its deployment lock."""
     workspace = Path(workspace).resolve()
     home = deployment_home(workspace)
@@ -85,7 +85,7 @@ def ensure_default_jobs(workspace):
         # invoke the relevant profiles against the bound project without an outer agent turn.
         # With no --timezone, Hermes uses its configured timezone or the host timezone.
         hermes(workspace, "cron", "create", schedule, "--script", runner.name, "--no-agent",
-               "--name", name, "--deliver", "local", "--workdir", home.parent, profile="default")
+               "--name", f"{project_name} {name}", "--deliver", "local", "--workdir", home.parent, profile="default")
         if not _has_recurring_job(home, runner):
             raise ValueError(f"Hermes did not register the cron job for {runner.name}")
         results[role] = "created"

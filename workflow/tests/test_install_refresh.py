@@ -102,7 +102,7 @@ class InstallRefreshTest(unittest.TestCase):
                     patch.object(kanban.os, "umask"):
                 self.assertEqual(0, kanban.main())
 
-        project = {"board": "example", "repositories": [{"path": "missing-component"}]}
+        project = {"name": "Example project", "board": "example", "repositories": [{"path": "missing-component"}]}
         env = {**environment(workspace), "HERMES_TEMPLATE_UPDATE_COMMIT": "a" * 40}
         preflight = Mock()
         with ExitStack() as context:

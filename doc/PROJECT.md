@@ -189,7 +189,7 @@ bash "$HERMES_HOME"/scripts/hermes-kanban-architect.sh
 bash "$HERMES_HOME"/scripts/hermes-kanban-coordinator.sh
 ```
 
-Project setup registers **Kanban Schedule Proxy** in the default Hermes profile. It runs one script every five minutes. The system `workflow/code/cron.yaml` defines three jobs in the deployment's timezone.
+Project setup registers one cron job in the default Hermes profile using the project's display name, for example **Prebindgen Kanban Schedule**. It runs one script every five minutes. The system `workflow/code/cron.yaml` defines three jobs in the deployment's timezone.
 
 | Job | Default schedule | Purpose |
 | --- | --- | --- |

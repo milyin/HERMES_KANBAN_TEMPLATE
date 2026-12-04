@@ -476,8 +476,9 @@ def check_deployment(workspace, manifest):
     return verify_workspace_registration(workspace)
 
 
-def configure_cron_jobs(workspace):
-    for job, status in ensure_default_jobs(workspace).items():
+def configure_cron_jobs(workspace, manifest):
+    settings = manifest if manifest is not None else plain_workspace(workspace)
+    for job, status in ensure_default_jobs(workspace, settings["name"]).items():
         print(f"{status.capitalize()} the {job.replace('-', ' ').capitalize()} cron job.")
     print("View the schedules and next run times in the project shell with `hermes -p default cron list`.")
 
@@ -519,7 +520,7 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, 
             install_root_launcher(workspace, home, script="session.sh")
             protect_if_deployed(TEMPLATE, workspace, home)
             if not legacy:
-                configure_cron_jobs(workspace)
+                configure_cron_jobs(workspace, manifest)
         print(f"Updated managed workflow files in {home}")
         print("\nOpen the project shell.")
         print(f"  {shell_entry_command(workspace, launcher)}")
@@ -583,7 +584,7 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, 
         install_root_launcher(workspace, home, script="session.sh")
         protect_if_deployed(TEMPLATE, workspace, home)
         if not legacy:
-            configure_cron_jobs(workspace)
+            configure_cron_jobs(workspace, manifest)
         if workprompts is not None:
             pending.unlink()
     show_next_steps(workspace, settings_file, not legacy, launcher)
