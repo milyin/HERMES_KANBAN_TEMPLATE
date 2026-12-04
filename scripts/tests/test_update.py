@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -64,6 +65,7 @@ class TemplateUpdateTest(unittest.TestCase):
         shutil.copyfile(ROOT / "scripts" / "project.py", self.source / "scripts" / "project.py")
         shutil.copy2(ROOT / "scripts/template_guard.py", self.source / "scripts/template_guard.py")
         shutil.copy2(ROOT / "scripts/template_update.py", self.source / "scripts/template_update.py")
+        shutil.copy2(ROOT / "scripts/workprompts.py", self.source / "scripts/workprompts.py")
         (self.source / "scripts/runtime_sources.py").write_text(CAPTURE_FIXTURE)
         (self.source / "managed-source").write_text("upstream baseline\n")
         (self.source / "managed-extra").write_text("extra baseline\n")
@@ -108,6 +110,26 @@ class TemplateUpdateTest(unittest.TestCase):
         (path / "memory").write_bytes(b"preserve local memory")
         return path
 
+    def project_workflow(self, runtime):
+        source = self.area / "project upstream"
+        source.mkdir()
+        self.git(source, "init", "-b", "project-config")
+        (source / "developer.md").write_text("Starting project prompt\n")
+        self.git(source, "add", "developer.md")
+        self.git(source, "commit", "-m", "Set up project prompts")
+        checkout = self.area / ".hermes-kanban-project-workflow"
+        self.git(self.area, "clone", "-o", "project-origin", "--", str(source), str(checkout))
+        markers = runtime / "kanban-workflow"
+        markers.mkdir(exist_ok=True)
+        (markers / "workprompts-root").write_text(str(checkout) + "\n")
+        return source, checkout
+
+    def commit_workflow_file(self, checkout, name, content):
+        (checkout / name).write_text(content)
+        self.git(checkout, "add", "--", name)
+        self.git(checkout, "commit", "-m", f"Update {name}")
+        return self.git(checkout, "rev-parse", "HEAD")
+
     def run_update(self, *args, install_status=None, partial_copy=False, extra_env=None):
         env = dict(os.environ, UPDATE_TEST_RECEIPT=str(self.receipt))
         if extra_env:
@@ -129,10 +151,14 @@ class TemplateUpdateTest(unittest.TestCase):
         git.write_text(
             "#!/usr/bin/env bash\n"
             'if [[ "${4-}" == remote && "${5-}" == get-url ]]; then\n'
-            "    printf '%s\\n' 'https://github.com/example/workflow.git'\n"
+            '    if [[ "${3##*/}" == .hermes-kanban-project-workflow ]]; then\n'
+            "        printf '%s\\n' 'https://github.com/example/project.git'\n"
+            "    else\n"
+            "        printf '%s\\n' 'https://github.com/example/workflow.git'\n"
+            "    fi\n"
             "    exit 0\n"
             "fi\n"
-            'exec "$UPDATE_TEST_REAL_GIT" "$@"\n'
+            f'exec {shlex.quote(shutil.which("git"))} "$@"\n'
         )
         gh = commands / "gh"
         gh.write_text("""#!/usr/bin/env python3
@@ -146,10 +172,13 @@ args = sys.argv[1:]
 previous = log.read_text().splitlines() if log.exists() else []
 with log.open("a") as out:
     print(json.dumps(args), file=out)
-url = "https://github.com/example/workflow/pull/42"
+repo, head, base = args[-5], args[-3], args[-1]
+number = 43 if repo == "github.com/example/project" else 42
+url = f"https://{repo}/pull/{number}"
 if args[:2] == ["pr", "list"]:
-    created = any(json.loads(line)[:2] == ["pr", "create"] for line in previous)
-    print(json.dumps([{"url": url, "baseRefName": "release", "headRefName": "hermes-local/template-checkout",
+    created = any(call[:2] == ["pr", "create"] and call[-6:] == args[-6:]
+                  for call in map(json.loads, previous))
+    print(json.dumps([{"url": url, "baseRefName": base, "headRefName": head,
                        "isCrossRepository": False}] if created else []))
 elif args[:2] == ["pr", "create"]:
     if not sys.stdin.read().strip():
@@ -161,7 +190,6 @@ else:
         git.chmod(0o700)
         gh.chmod(0o700)
         return state, {"PATH": f"{commands}{os.pathsep}{os.environ['PATH']}",
-                       "UPDATE_TEST_REAL_GIT": shutil.which("git"),
                        "UPDATE_TEST_GITHUB_REQUESTS": str(state)}
 
     def test_create_pr_publishes_and_reuses_the_installation_branch(self):
@@ -189,13 +217,84 @@ else:
             self.assertEqual(["--repo", "github.com/example/workflow", "--head", branch, "--base", "release"], command[-6:])
 
     def test_create_pr_skips_an_empty_diff(self):
-        self.runtime(self.template)
+        source, checkout = self.project_workflow(self.runtime(self.template))
+        upstream = self.commit_workflow_file(source, "developer.md", "Upstream-only prompt edit\n")
         log, env = self.fake_github()
         result = self.run_update("--create-pr", extra_env=env)
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn("No local workflow changes to publish.", result.stdout)
+        self.assertIn("No local project workflow changes to publish.", result.stdout)
+        self.assertEqual(upstream, self.git(checkout, "rev-parse", "HEAD"))
         self.assertFalse(log.exists())
         self.assertEqual("", self.git(self.source, "for-each-ref", "refs/heads/hermes-local"))
+        self.assertEqual("", self.git(source, "for-each-ref", "refs/heads/hermes-project"))
+
+    def test_project_workflow_update_preserves_local_commits_and_fetches_the_tracked_branch(self):
+        source, checkout = self.project_workflow(self.runtime(self.template))
+        local = self.commit_workflow_file(checkout, "reviewer.memory.md", "Remember the local regression\n")
+        upstream = self.commit_workflow_file(source, "developer.md", "New upstream project prompt\n")
+
+        updated = self.run_update()
+
+        self.assertEqual(0, updated.returncode, updated.stderr)
+        self.assertIn("Fetching the project workflow from project-origin/project-config.", updated.stdout)
+        self.assertEqual("project-config", self.git(checkout, "branch", "--show-current"))
+        self.assertEqual([local, upstream], self.git(checkout, "show", "-s", "--format=%P", "HEAD").split())
+        self.assertEqual("New upstream project prompt", self.git(checkout, "show", "HEAD:developer.md"))
+        self.assertEqual("Remember the local regression", self.git(checkout, "show", "HEAD:reviewer.memory.md"))
+        self.assertEqual(upstream, self.git(source, "rev-parse", "project-config"))
+
+    def test_create_pr_publishes_project_edits_and_reuses_the_head_without_switching_branches(self):
+        runtime = self.runtime(self.template)
+        source, checkout = self.project_workflow(runtime)
+        base = self.git(source, "rev-parse", "HEAD")
+        local = self.commit_workflow_file(checkout, "reviewer.memory.md", "Remember the local regression\n")
+        log, env = self.fake_github()
+        branch = "hermes-project/template-checkout"
+        url = "https://github.com/example/project/pull/43"
+
+        created = self.run_update("--create-pr", extra_env=env)
+        self.assertEqual(0, created.returncode, created.stderr)
+        self.assertIn("No local workflow changes to publish.", created.stdout)
+        self.assertIn(f"Project workflow pull request: {url}", created.stdout)
+        self.assertEqual(local, self.git(source, "rev-parse", branch))
+        self.assertEqual(base, self.git(source, "rev-parse", "project-config"))
+        self.assertEqual("project-config", self.git(checkout, "branch", "--show-current"))
+        self.assertEqual("project-origin/project-config", self.git(checkout, "rev-parse", "--abbrev-ref", "@{upstream}"))
+
+        newer = self.commit_workflow_file(checkout, "reviewer.memory.md", "New verification procedure\n")
+        (runtime / "managed-source").write_text("local template edit\n")
+        repeated = self.run_update("--create-pr", extra_env=env)
+        self.assertEqual(0, repeated.returncode, repeated.stderr)
+        self.assertIn(f"Project workflow pull request: {url}", repeated.stdout)
+        self.assertIn("Workflow pull request: https://github.com/example/workflow/pull/42", repeated.stdout)
+        self.assertEqual(newer, self.git(source, "rev-parse", branch))
+        requests = [json.loads(line) for line in log.read_text().splitlines()]
+        project = [args for args in requests if "github.com/example/project" in args]
+        self.assertEqual(["list", "create", "list"], [args[1] for args in project])
+        for args in project:
+            self.assertEqual(["--repo", "github.com/example/project", "--head", branch, "--base", "project-config"], args[-6:])
+
+    def test_project_workflow_conflict_stops_the_refresh_and_preserves_local_commits(self):
+        source, checkout = self.project_workflow(self.runtime(self.template))
+        local = self.commit_workflow_file(checkout, "developer.md", "Local prompt decision\n")
+        upstream = self.commit_workflow_file(source, "developer.md", "Upstream prompt decision\n")
+        log, env = self.fake_github()
+
+        failed = self.run_update("--create-pr", extra_env=env)
+
+        self.assertNotEqual(0, failed.returncode)
+        self.assertIn(f"A project workflow merge is unresolved at {checkout}", failed.stderr)
+        self.assertEqual(local, self.git(checkout, "rev-parse", "HEAD"))
+        self.assertEqual(upstream, self.git(checkout, "rev-parse", "MERGE_HEAD"))
+        self.assertFalse(self.receipt.exists())
+        self.assertFalse(log.exists())
+
+        resolved = self.commit_workflow_file(checkout, "developer.md", "Resolved prompt decision\n")
+        refreshed = self.run_update()
+        self.assertEqual(0, refreshed.returncode, refreshed.stderr)
+        self.assertEqual(resolved, self.git(checkout, "rev-parse", "HEAD"))
+        self.assertTrue(self.receipt.exists())
 
     def test_create_pr_skips_publication_after_failed_refresh(self):
         runtime = self.runtime(self.template)
