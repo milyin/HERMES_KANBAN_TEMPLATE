@@ -675,6 +675,8 @@ class InstallRootLauncherTest(unittest.TestCase):
         app.assert_not_called()
         cron.assert_called_once_with(self.workspace)
         self.assertIn("Reused the Proxy cron job.", output.getvalue())
+        self.assertIn("restart it after active runs finish", output.getvalue())
+        self.assertIn("hermes gateway restart", output.getvalue())
         self.assertIn("start it to run the scheduled jobs", output.getvalue())
         protect.assert_called_once_with(self.template, self.workspace, self.home)
         self.assertEqual(before, binding.read_bytes())

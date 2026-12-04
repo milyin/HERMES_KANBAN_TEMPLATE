@@ -523,6 +523,8 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, 
         print(f"Updated managed workflow files in {home}")
         print("\nOpen the project shell.")
         print(f"  {shell_entry_command(workspace, launcher)}")
+        print("\nIf the Hermes gateway is running, restart it after active runs finish.")
+        print("  hermes gateway restart")
         if not legacy:
             print("\nIf the workspace gateway is stopped, start it to run the scheduled jobs.")
             print("  hermes gateway run")
