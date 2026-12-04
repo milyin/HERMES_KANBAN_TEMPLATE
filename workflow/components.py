@@ -322,8 +322,9 @@ def checked_component(workspace, component, declaration, *, host_publication, ex
 
     declared = declaration.get("verification_checkout", component.get("verification_checkout"))
     proposed = declaration.get("pr_url")
+    known_pr = component.get("verified_pr") or component["initial_pr"]
     evidence.update(base_branch=component["base_branch"], base_sha=component["base_sha"],
-                    push_branch=component["push_branch"], pr_url=component.get("verified_pr") or component["initial_pr"])
+                    push_branch=component["push_branch"], pr_url=known_pr)
     if component.get("stack_parent"):
         for key in ("stack_parent", "stack_base", "stack_retargeted"):
             if key in component:
@@ -346,7 +347,7 @@ def checked_component(workspace, component, declaration, *, host_publication, ex
                 raise WorkflowError(f"Component {name} tested commit {tested['head_sha']} does not include {ancestor}") from error
         if tested["head_sha"] == component["base_sha"]:
             raise WorkflowError(f"Component {name} has no commit to publish relative to its approved base")
-        if proposed and (not component["initial_pr"] or proposed.rstrip("/") != component["initial_pr"].rstrip("/")):
+        if proposed is not None and (not known_pr or proposed.rstrip("/") != known_pr.rstrip("/")):
             raise WorkflowError(f"Component {name} reports an unexpected PR; use the host publisher")
         evidence.update(tested, checkout=str(checkout), verification_checkout=str(checkout))
     else:

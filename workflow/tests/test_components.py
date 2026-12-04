@@ -8,13 +8,17 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import github_app
 import kanban
 import repository
+import roles
+from test_publication import DraftRemote
 
 
 CARD = "t_a123"
@@ -143,7 +147,7 @@ class ProjectHandoffTest(unittest.TestCase):
         return code, json.loads(output.getvalue())
 
     def run_candidate(self, *, write_names=("client", "server"), pins=("shared",), dirty_pin=False,
-                      overrides=None, merge_final=False):
+                      overrides=None, merge_final=False, reported_urls=None):
         specs = [{"name": name, "repository": f"example/{name}", "mode": "pr", "branch": "main"}
                  for name in write_names]
         for item in specs:
@@ -172,7 +176,7 @@ class ProjectHandoffTest(unittest.TestCase):
             client.messages["turn"] = json.dumps(dict(
                 status="ready", summary="Changes ready", verification="Tests run",
                 pr_url=None, verification_checkout=None, artifacts=["tests.log"],
-                pull_requests=[dict(component=name, pr_url=None, verification_checkout=None)
+                pull_requests=[dict(component=name, pr_url=(reported_urls or {}).get(name), verification_checkout=None)
                                for name in write_names],
             ))
             return "turn"
@@ -284,6 +288,108 @@ class ProjectHandoffTest(unittest.TestCase):
         self.assertEqual(ready["status"], "ready")
         self.assertEqual(ready["metadata"]["pr_url"], "https://github.com/example/client/pull/11")
         self.assertEqual(ready["metadata"]["verification_checkout"], str(self.workspace / "repos/client"))
+
+    def test_candidate_accepts_only_the_authoritative_saved_pr(self):
+        self.run_candidate(write_names=("client",), pins=())
+        work = kanban.load(self.directory / "work.json")
+        (component,) = work["components"]
+        draft = "https://github.com/example/client/pull/7"
+        older = "https://github.com/example/client/pull/8"
+        unrelated = "https://github.com/example/other/pull/7"
+        for description, initial, verified, reported, allowed in [
+            ("first publication", None, None, None, True),
+            ("invented PR", None, None, draft, False),
+            ("empty PR string", None, None, "", False),
+            ("rework with verified draft", None, draft, draft, True),
+            ("rework with null", None, draft, None, True),
+            ("unrelated PR", None, draft, unrelated, False),
+            ("superseded intake PR", older, draft, older, False),
+            ("adopted existing PR", draft, None, draft, True),
+        ]:
+            with self.subTest(description=description):
+                saved = {**work, "components": [{**component, "initial_pr": initial, "verified_pr": verified}]}
+                declaration = {"client": {"pr_url": reported, "verification_checkout": None}}
+                if allowed:
+                    (evidence,) = kanban.check_components(saved, declaration)
+                    self.assertEqual(verified or initial, evidence["pr_url"])
+                    self.assertNotIn("published_head_sha", evidence)
+                else:
+                    with self.assertRaisesRegex(kanban.WorkflowError, "unexpected PR"):
+                        kanban.check_components(saved, declaration)
+
+    def test_review_rework_updates_the_same_draft_and_requests_fresh_review(self):
+        first = self.run_candidate(write_names=("client",), pins=())
+        self.assertEqual("awaiting_publication", first["status"])
+        (initial,) = first["metadata"]["components"]
+        old_head = initial["head_sha"]
+        self.publish(first, "client", 7)
+        self.assertEqual("ready", self.invoke("handoff")[1]["status"])
+        saved = kanban.load(self.directory / "work.json")
+        draft = self.published["example/client"]["url"]
+        self.assertIsNone(saved["components"][0]["initial_pr"])
+        self.assertEqual(draft, saved["components"][0]["verified_pr"])
+
+        self.next_run()
+        revised = self.run_candidate(write_names=("client",), pins=(), reported_urls={"client": draft})
+        self.assertEqual("awaiting_publication", revised["status"])
+        self.assertEqual([], revised["metadata"]["pull_requests"])
+        (candidate,) = revised["metadata"]["components"]
+        new_head = candidate["head_sha"]
+        self.assertNotEqual(old_head, new_head)
+        self.assertEqual(draft, candidate["pr_url"])
+        self.assertEqual(old_head, self.published["example/client"]["headRefOid"])
+        work = kanban.load(self.directory / "work.json")
+        self.assertEqual(saved["component_plans"], work["component_plans"])
+        self.assertEqual(old_head, work["components"][0]["verified_head_sha"])
+        self.assertEqual(new_head, work["components"][0]["candidate_head_sha"])
+
+        remote = DraftRemote(candidate["base_sha"], "example/client", branch=f"kanban/{CARD}")
+        remote.head = old_head
+        remote.create_draft()
+        task = {**self.card(), "status": "blocked"}
+        run = {"profile": "developer", "id": int(self.run_id), "ended_at": 1}
+        review_updates = []
+
+        def push(checkout, repo, sha, branch, token):
+            remote.push(checkout, repo, sha, branch, token)
+            self.published[repo]["headRefOid"] = sha
+
+        def inspect_handoff(argv):
+            self.assertEqual(["handoff", CARD, int(self.run_id), "--board", BOARD], argv[2:])
+            code, result = self.invoke("handoff")
+            self.assertEqual(0, code)
+            return json.dumps(result)
+
+        def board(action, *args):
+            if action == "unblock":
+                task["status"] = "ready"
+                return ""
+            self.assertEqual("request-review", action)
+            self.assertEqual(("--reviewer", "reviewer"), args[:2])
+            review_updates.append(json.loads(next(item.removeprefix("--metadata=") for item in args
+                                                  if item.startswith("--metadata="))))
+            task.update(status="review", assignee="reviewer")
+            return ""
+
+        with patch.object(roles, "policy", return_value=self.manifest), \
+                patch.object(roles, "show", return_value={"task": task, "runs": [run]}), \
+                patch.object(roles, "kanban", side_effect=board), \
+                patch.object(roles, "command", side_effect=inspect_handoff), \
+                patch.object(roles, "preserve_artifacts", return_value=[]), \
+                patch.object(github_app, "load_config", return_value={"slug": "example-app"}), \
+                patch.object(github_app, "installation_token", return_value="token"), \
+                patch.object(github_app, "api", side_effect=remote.request), \
+                patch.object(github_app, "push_candidate", side_effect=push):
+            published = roles.publish(SimpleNamespace(card=CARD, run_id=int(self.run_id)))
+
+        self.assertEqual([("push", new_head)], remote.writes)
+        self.assertEqual(draft, published["published"][0]["pr_url"])
+        self.assertEqual("review", published["card"]["status"])
+        (review,) = review_updates
+        (reviewed_candidate,) = review["pull_requests"]
+        self.assertEqual(draft, reviewed_candidate["pr_url"])
+        self.assertEqual(new_head, reviewed_candidate["head_sha"])
+        self.assertEqual(new_head, reviewed_candidate["published_head_sha"])
 
     def test_read_only_investigation_and_modified_pin(self):
         ready = self.run_candidate(write_names=())

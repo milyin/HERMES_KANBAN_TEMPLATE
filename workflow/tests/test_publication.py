@@ -33,11 +33,12 @@ def reference(branch, sha):
 
 
 class DraftRemote:
-    def __init__(self, base, repo=REPO):
+    def __init__(self, base, repo=REPO, *, branch=BRANCH):
         self.base = base
         self.base_branch = "main"
         self.predecessor = None
         self.repo = repo
+        self.branch = branch
         self.head = None
         self.pr = None
         self.writes = []
@@ -49,9 +50,9 @@ class DraftRemote:
             return reference(self.base_branch, self.base)
         if path == f"{prefix}/pulls/9" and self.predecessor:
             return self.predecessor
-        if path == f"{prefix}/git/ref/heads/{BRANCH}":
+        if path == f"{prefix}/git/ref/heads/{self.branch}":
             if self.head:
-                return reference(BRANCH, self.head)
+                return reference(self.branch, self.head)
             raise github_app.GitHubError(path, 404)
         if path.startswith(f"{prefix}/pulls?"):
             return [{"number": 7}] if self.pr is not None else []
@@ -66,7 +67,7 @@ class DraftRemote:
         raise AssertionError(path)
 
     def push(self, checkout, repository, sha, branch, token):
-        if repository != self.repo or branch != BRANCH:
+        if repository != self.repo or branch != self.branch:
             raise AssertionError((repository, branch))
         self.writes.append(("push", sha))
         self.head = sha
@@ -78,7 +79,7 @@ class DraftRemote:
             "number": 7, "html_url": f"https://github.com/{self.repo}/pull/7",
             "state": "open", "draft": True, "user": {"login": "example-app[bot]", "type": "Bot"},
             "base": {"ref": self.base_branch, "sha": self.base, "repo": {"full_name": self.repo}},
-            "head": {"ref": BRANCH, "sha": self.head, "repo": {"full_name": self.repo}},
+            "head": {"ref": self.branch, "sha": self.head, "repo": {"full_name": self.repo}},
         }
 
 
