@@ -1,4 +1,12 @@
 # Copyright (c) 2026
+check_quota: false
+
+modes:
+  plan: [hermes_kanban_plan, hermes_project_memory]
+  cards: [hermes_kanban_role, hermes_workprompt, hermes_project_memory]
+  coordinate: [hermes_kanban_role, hermes_workprompt, hermes_project_memory]
+  memory: [hermes_project_memory]
+
 jobs:
   strategic:
     schedule: "5 3 * * *"

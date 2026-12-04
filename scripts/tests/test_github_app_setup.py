@@ -14,8 +14,7 @@ import github_app_setup
 import workprompts
 
 
-SETTINGS = {"app_id": "123", "slug": "workflow-app", "repositories": ["example/project"],
-            "wiki_repository": "example/project"}
+SETTINGS = {"app_id": "123", "slug": "workflow-app", "repositories": ["example/project"]}
 
 
 def git(checkout, *args):
@@ -85,7 +84,7 @@ class GitHubAppSetupTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "RSA private key") as error:
             self.setup_app(changed, key_path=invalid_key)
         self.assertNotIn("DO NOT LOG ME", str(error.exception))
-        with self.assertRaisesRegex(ValueError, "optional wiki_repository"):
+        with self.assertRaisesRegex(ValueError, "accepts app_id, slug, and repositories"):
             self.setup_app({**changed, "private_key": str(self.source)}, key_path=self.source)
         self.assertEqual(original_settings, self.settings.read_bytes())
         self.settings.write_text('{"operator":"draft"}')

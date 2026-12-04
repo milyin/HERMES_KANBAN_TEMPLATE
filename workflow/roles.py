@@ -3,10 +3,7 @@
 
 import argparse
 import base64
-from datetime import datetime, timezone
-from hashlib import sha256
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -19,24 +16,29 @@ from urllib.parse import quote
 
 from websockets.exceptions import WebSocketException
 
-from codex_session import WorkflowError, app_server
-from kanban import (CARD_PATTERN, codex_env, emit, hermes_home, load, lock, references_db, save,
-                    workprompt_context, workprompt_repository, workprompt_snapshot, write_file)
+from codex_session import WorkflowError
+from kanban import (CARD_PATTERN, emit, hermes_home, load, lock, references_db, save,
+                    workprompt_context, workprompt_repository, workprompt_snapshot)
 from references import add_references
 from repository import PR_PATTERN, command, git, github_repo
 from role_evidence import archive_done, preserve_artifacts, referenced_attachments
 
 
 MEMORY_TOOLSET = "hermes_kanban_memory"
-ROLE_TOOLSETS = f"hermes_kanban_role,{MEMORY_TOOLSET}"
-PLAN_TOOLSET = "hermes_kanban_planning"
+WORKFLOW_TOOLSETS = {
+    "hermes_kanban_role": "hermes_kanban_role",
+    "hermes_kanban_plan": "hermes_kanban_planning",
+    "hermes_project_memory": MEMORY_TOOLSET,
+    "hermes_workprompt": "hermes_workprompt",
+}
+ROLE_TOOLSETS = f"hermes_kanban_role,hermes_workprompt,{MEMORY_TOOLSET}"
 PROJECT_DOCUMENT_ACTIONS = {"workprompt-read", "workprompt-commit", "memory-read", "memory-commit"}
 ROLE_PROFILES = {"architect", "coordinator", "developer", "reviewer"}
-ARCHITECT = {"project", "document", "list", "show", "github", "previous-report",
+ARCHITECT = {"project", "document", "list", "show", "github",
              "comment", "create"}
 COORDINATOR = {"project", "document", "list", "show", "github", "attachments",
                "comment", "assign", "edit", "link", "specify", "promote", "schedule", "unblock", "reopen-review",
-               "escalate", "clear-escalation", "quota", "dispatch", "publish", "ready", "draft", "retarget", "merge", "archive"}
+               "escalate", "clear-escalation", "dispatch", "publish", "ready", "draft", "retarget", "merge", "archive"}
 SHA = re.compile(r"[0-9a-f]{40}")
 MARKER = "NEEDS YOU: "
 AUTOMATION_SIGNATURE = re.compile(
@@ -76,9 +78,6 @@ def policy_and_revision():
         guidance = git(root, "ls-tree", revision, "--", "AGENTS.md")
         manifest = {**metadata, "mode": "repository", "workspace": repository,
                     "authoritative_docs": ["AGENTS.md"] if guidance.startswith(("100644 blob ", "100755 blob ")) else []}
-    pinned = os.environ.get("HERMES_KANBAN_APPROVED_SHA")
-    if pinned and pinned != revision:
-        raise WorkflowError("The approved project revision changed during this role pass; reconcile on the next pass")
     return manifest, revision
 
 
@@ -145,74 +144,11 @@ def pull_request(url):
     return repository, number, data
 
 
-def quota_timestamp(value):
-    seconds = math.ceil(value)
-    try:
-        utc = datetime.fromtimestamp(seconds, timezone.utc).isoformat(timespec="seconds")
-    except (OverflowError, OSError, ValueError) as error:
-        raise WorkflowError("Codex returned an invalid quota timestamp") from error
-    return seconds, utc.replace("+00:00", "Z")
-
-
-def quota_windows(result, limit_id, checked_at, quota_policy="paced"):
-    buckets = result.get("rateLimitsByLimitId") or {}
-    limits = buckets.get(limit_id)
-    if not limits:
-        fallback = result.get("rateLimits")
-        if fallback and fallback.get("limitId", "codex") in (limit_id, None) and (
-            fallback.get("limitId") is not None or limit_id == "codex"
-        ):
-            limits = fallback
-    if not isinstance(limits, dict):
-        raise WorkflowError(f"Codex quota bucket {limit_id!r} is unavailable")
-    windows = []
-    for name in ("primary", "secondary"):
-        window = limits.get(name)
-        if window is None:
-            continue
-        if not isinstance(window, dict):
-            raise WorkflowError(f"Invalid Codex quota window {name}")
-        used, duration, reset = (window.get(key) for key in ("usedPercent", "windowDurationMins", "resetsAt"))
-        if any(type(value) not in (int, float) or not math.isfinite(value) for value in (used, duration, reset)):
-            raise WorkflowError(f"Codex quota window {name} has incomplete measurements")
-        seconds = duration * 60
-        if not (0 <= used <= 100 and 0 < seconds < math.inf and checked_at < reset <= checked_at + seconds + 2):
-            raise WorkflowError(f"Codex quota window {name} is stale or invalid")
-        elapsed = max(0, 100 * (1 - (reset - checked_at) / seconds))
-        catch_up = reset - seconds * ((100 - used) / 100)
-        resets_at, resets_at_utc = quota_timestamp(reset)
-        catches_up_at, catches_up_at_utc = quota_timestamp(catch_up)
-        windows.append({"window": name, "used_percent": used, "elapsed_percent": round(elapsed, 2),
-                        "resets_at": resets_at, "resets_at_utc": resets_at_utc,
-                        "catches_up_at": catches_up_at, "catches_up_at_utc": catches_up_at_utc, "admitted": (
-                            used < 100 and (quota_policy == "exhaustion" or used == 0 or checked_at >= catch_up)
-                        )})
-    if not windows:
-        raise WorkflowError("Codex returned no applicable quota windows")
-    latest = max(windows, key=lambda window: window["catches_up_at"])
-    return {"admitted": all(window["admitted"] for window in windows),
-            "catches_up_at": latest["catches_up_at"], "catches_up_at_utc": latest["catches_up_at_utc"], "windows": windows}
-
-
-def read_quota():
-    with tempfile.TemporaryDirectory(prefix="hermes-quota-") as directory:
-        path = Path(directory)
-        with (path / "lease").open("a") as lease:
-            with app_server(workspace(), codex_env(), path / "probe.log", lease_fd=lease.fileno()) as (client, _):
-                result = client.request("account/rateLimits/read", {}, timeout=20)
-    manifest = policy()
-    return quota_windows(result, manifest.get("quota_limit_id", "codex"), time.time(),
-                         manifest.get("quota_policy", "exhaustion"))
-
-
 def dispatcher(args):
     with lock(hermes_home() / "kanban-workflow" / "dispatch.lock"):
         if command(["hermes", "-p", "default", "config", "get", "kanban.dispatch_in_gateway", "--json"],
                    env={**os.environ, "HERMES_HOME": str(hermes_home())}) != "false":
-            raise WorkflowError("Disable gateway Kanban dispatch and restart the gateway before quota-checked dispatch")
-        quota = read_quota()
-        if not quota["admitted"]:
-            return {"status": "paused", **quota}
+            raise WorkflowError("Disable gateway Kanban dispatch and restart the gateway before dispatch")
         return {"status": "dispatched", "dispatch": json.loads(kanban("dispatch", "--max", str(args.max), "--json"))}
 
 
@@ -773,59 +709,6 @@ def publish(args):
         return publish_locked(args)
 
 
-def previous_report():
-    reports = sorted(report_directory().glob("Architect-*.md"))
-    if reports:
-        return {"name": reports[-1].name, "report": reports[-1].read_text()}
-    return {}
-
-
-def report_directory(manifest=None):
-    slug = (manifest or policy())["slug"]
-    return hermes_home() / "project-state" / slug / "architect-reports"
-
-
-def report_destination(manifest):
-    repository = manifest["workspace"]
-    return {"repository": github_repo(repository["url"]), "branch": repository.get("base_branch"),
-            "path": manifest.get("report_path")}
-
-
-def architect_wiki_repository(home):
-    from github_app import private_file, read_project_config, valid_repo
-    from project_policy import read_yaml, recorded_repository
-
-    if recorded_repository(home) is not None:
-        return (read_project_config(home) or {}).get("wiki_repository")
-    path = home / "kanban-workflow" / "architect-wiki.yaml"
-    if not path.exists() and not path.is_symlink():
-        return None
-    if path.parent.resolve() != path.parent:
-        raise WorkflowError("Store Architect Wiki settings in the deployment's kanban-workflow directory")
-    value = read_yaml(private_file(path))
-    if not value or set(value) != {"repository"} or not valid_repo(value["repository"]):
-        raise WorkflowError("Set the Architect Wiki repository to a GitHub owner/repo name")
-    return value["repository"].lower()
-
-
-def publish_wiki_report(repository, name, content):
-    from wiki_reports import publish_report
-
-    config = hermes_home() / "kanban-workflow" / "github-app.yaml"
-    return publish_report(repository, name, content, config_path=config)
-
-
-def scheduled_revision_path(home, role):
-    return home / "kanban-workflow" / f"{role}-scheduled-revision.json"
-
-
-def scheduled_revision(home, role):
-    value = load(scheduled_revision_path(home, role))
-    if value is not None and (not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", value)):
-        raise WorkflowError(f"Invalid saved governing revision for the {role} scheduled pass")
-    return value
-
-
 def private_role_directory(home, root):
     temporary_root = (home / "cache" / "scratch").resolve()
     if (not temporary_root.is_relative_to(home) or temporary_root.is_relative_to(root)
@@ -837,7 +720,7 @@ def private_role_directory(home, root):
 
 def fresh_role_chat(role, context, instructions, env, *, toolsets, skill=None, timeout=900):
     argv = ["hermes", "-p", role, "chat", "--in", str(context)]
-    if toolsets:
+    if toolsets is not None:
         argv.extend(["--toolsets", toolsets])
     if skill:
         argv.extend(["--skills", skill])
@@ -864,20 +747,6 @@ def fresh_role_chat(role, context, instructions, env, *, toolsets, skill=None, t
     return final["text"].strip() + "\n"
 
 
-def scheduled_chat(home, root, role, revision, instructions, env, *, toolsets=ROLE_TOOLSETS):
-    pin_path = scheduled_revision_path(home, role)
-    pending = scheduled_revision(home, role)
-    if pending and pending != revision:
-        raise WorkflowError(f"The previous {role} pass did not confirm completion at {pending}. "
-                            f"Verify that it stopped before clearing {pin_path}")
-    with private_role_directory(home, root) as directory:
-        save(pin_path, revision)
-        content = fresh_role_chat(role, Path(directory), instructions, env, toolsets=toolsets,
-                                  skill=f"hermes-kanban-{role}")
-    pin_path.unlink()
-    return content
-
-
 def refresh_memory():
     from project import environment
 
@@ -886,7 +755,7 @@ def refresh_memory():
     if workprompt_repository() is None:
         raise WorkflowError("No project workflow repository is registered for memory review")
     env = {**environment(root, home=home), "HERMES_ENABLE_PROJECT_PLUGINS": "0"}
-    for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME", "HERMES_KANBAN_APPROVED_SHA"):
+    for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME"):
         env.pop(name, None)
     instructions = (
         "Review your project's saved memory using hermes_project_memory. Read the current notes and revision. "
@@ -911,7 +780,7 @@ def refresh_memory():
     return results
 
 
-def scheduled_run(role, prompt=None, *, purpose=None):
+def scheduled_run(role, prompt=None, *, toolsets=ROLE_TOOLSETS):
     home = hermes_home()
     root = workspace()
     from project import approved_ref, environment
@@ -919,7 +788,7 @@ def scheduled_run(role, prompt=None, *, purpose=None):
     with lock(home / "kanban-workflow" / f"{role}.lock", blocking=False) as lease:
         if lease is None:
             raise WorkflowError(f"A {role} run is already active")
-        manifest, revision = policy_and_revision()
+        manifest = policy()
         if manifest.get("mode") != "repository":
             if github_repo(git(root, "remote", "get-url", "origin")) != github_repo(
                 manifest["workspace"].get("source_url", manifest["workspace"]["url"])
@@ -930,110 +799,21 @@ def scheduled_run(role, prompt=None, *, purpose=None):
             with lock(home / "kanban-workflow" / "project-fetch.lock"):
                 git(root, "fetch", "--no-tags", "--no-recurse-submodules", "origin",
                     f"refs/heads/{branch}:{ref}")
-                manifest, revision = policy_and_revision()
-        wiki = architect_wiki_repository(home) if role == "architect" else None
-        if role == "coordinator":
-            try:
-                quota = read_quota()
-            except (WorkflowError, OSError, WebSocketException):
-                quota = {"windows": []}
-            if any(window["used_percent"] >= 100 for window in quota["windows"]):
-                return {"status": "paused", "summary": "Codex allowance is exhausted. New work will be checked on the next scheduled pass."}
+                policy()
         instructions = {
-            "architect": ("Read the approved project documents, the latest report and the live board. "
-                          "Record actionable direction on verified cards and return the operator's complete Markdown report."),
+            "architect": ("Read the approved project documents and the live board. "
+                          "Record actionable direction on verified cards and summarize the next priorities."),
             "coordinator": ("Reconcile the current board and review every parked card. "
                             "Route new work, resolve or escalate blockers, reconcile existing PRs and apply "
-                            "the quota-checked dispatch command to eligible work. Summarize actual changes and operator requests."),
+                            "the dispatch command to eligible work. Summarize actual changes and operator requests."),
         }
-        env = {**environment(root, home=home), "HERMES_ENABLE_PROJECT_PLUGINS": "0",
-               "HERMES_KANBAN_APPROVED_SHA": revision}
+        env = {**environment(root, home=home), "HERMES_ENABLE_PROJECT_PLUGINS": "0"}
         for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME"):
             env.pop(name, None)
-        if purpose == "plan":
-            content = scheduled_chat(home, root, role, revision, prompt, env, toolsets=PLAN_TOOLSET)
-        else:
-            content = scheduled_chat(home, root, role, revision, prompt or instructions[role], env)
-        if role == "coordinator" or purpose == "cards":
-            if policy_and_revision()[1] != revision:
-                raise WorkflowError("The governing revision changed during the role pass; reconcile the board before rerunning")
-            return {"status": "reconciled", "summary": content}
-        name = f"Architect-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.md"
-        destination = report_directory(manifest) / name
-        plain = manifest.get("mode") == "repository"
-        if plain:
-            if not wiki and policy_and_revision()[1] != revision:
-                raise WorkflowError("Repository HEAD changed during planning. Reconcile the board before reporting.")
-            content = f"Repository revision `{revision}`\n\n" + content
-        else:
-            source_repo = manifest["workspace"]
-            repository = github_repo(source_repo.get("source_url", source_repo["url"]))
-            content = f"Approved workspace revision [`{revision}`](https://github.com/{repository}/commit/{revision})\n\n" + content
-        write_file(destination, content)
-        if plain and not wiki:
-            return {"status": "reported", "path": str(destination), "report": content}
-        try:
-            receipt = {"revision": revision}
-            if wiki:
-                data = content.encode("utf-8")
-                receipt.update(destination={"wiki_repository": wiki}, sha256=sha256(data).hexdigest())
-            else:
-                receipt["destination"] = report_destination(manifest)
-            save(destination.with_suffix(".json"), receipt)
-            if policy_and_revision()[1] != revision:
-                raise WorkflowError("The governing revision changed during the role pass. Verify the saved report before retrying publication")
-            if architect_wiki_repository(home) != wiki:
-                raise WorkflowError("The wiki destination changed during planning. Verify the saved report with the operator")
-            if wiki:
-                url = publish_wiki_report(wiki, name, data)
-            else:
-                from publication import publish_report
-
-                url = publish_report(manifest, revision, name, content)
-        except (WorkflowError, ValueError, OSError, RuntimeError) as exc:
-            return {"status": "publication_blocked", "report": str(destination), "reason": str(exc)}
-        return {"status": "published", "url": url, "report": content}
-
-
-def trusted_report_revision(saved, current):
-    revision = saved.get("revision")
-    if not isinstance(revision, str) or not SHA.fullmatch(revision) or git(workspace(), "merge-base", revision, current) != revision:
-        raise WorkflowError("The report does not come from a trusted ancestor of the approved project revision")
-    return revision
-
-
-def retry_report(name):
-    if not re.fullmatch(r"Architect-[0-9]{8}T[0-9]{6}Z\.md", name):
-        raise WorkflowError("Provide a saved Architect report name")
-
-    home = hermes_home()
-    with lock(home / "kanban-workflow" / "architect.lock", blocking=False) as lease:
-        if lease is None:
-            raise WorkflowError("An architect run is already active")
-        manifest, current = policy_and_revision()
-        directory = report_directory(manifest)
-        wiki = architect_wiki_repository(home)
-        if not wiki and manifest.get("mode") == "repository":
-            raise WorkflowError("Wiki publication is disabled. Saved reports are available locally in " + str(directory))
-        path = directory / name
-        receipt = path.with_suffix(".json")
-        if path.is_symlink() or receipt.is_symlink():
-            raise WorkflowError("Use the saved local Architect report and its regular publication receipt")
-        saved = load(receipt)
-        target = {"wiki_repository": wiki} if wiki else report_destination(manifest)
-        if not isinstance(saved, dict) or saved.get("destination") != target:
-            raise WorkflowError("The saved report has no publication receipt for the configured destination")
-        revision = trusted_report_revision(saved, current)
-        content = path.read_bytes()
-        if wiki:
-            if saved.get("sha256") != sha256(content).hexdigest():
-                raise WorkflowError("The saved report bytes do not match the publication receipt")
-            url = publish_wiki_report(wiki, name, content)
-        else:
-            from publication import publish_report
-
-            url = publish_report(manifest, revision, name, content)
-        return {"status": "published", "url": url}
+        with private_role_directory(home, root) as directory:
+            content = fresh_role_chat(role, Path(directory), prompt or instructions[role], env,
+                                      toolsets=toolsets, skill=f"hermes-kanban-{role}")
+        return {"status": "reconciled", "summary": content}
 
 
 def positive(value):
@@ -1075,7 +855,7 @@ def parser():
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     cli.add_argument("--role", choices=sorted(ROLE_PROFILES | {"operator"}), default="operator")
     sub = cli.add_subparsers(dest="action", required=True)
-    for action in sorted(ARCHITECT | COORDINATOR | PROJECT_DOCUMENT_ACTIONS | {"run", "retry-report", "refresh-memory"}):
+    for action in sorted(ARCHITECT | COORDINATOR | PROJECT_DOCUMENT_ACTIONS | {"run", "refresh-memory"}):
         p = sub.add_parser(action, allow_abbrev=False)
         if action in {"show", "attachments", "comment", "assign", "edit", "link", "specify", "promote",
                       "schedule", "unblock", "reopen-review", "escalate", "clear-escalation", "publish", "ready", "draft", "retarget", "merge", "archive"}:
@@ -1125,8 +905,6 @@ def parser():
             p.add_argument("--parent", action="append", default=[], type=card_id)
         elif action == "run":
             p.add_argument("profile", choices=("architect", "coordinator"))
-        elif action == "retry-report":
-            p.add_argument("name")
     return cli
 
 
@@ -1146,14 +924,10 @@ def perform(args):
         return project_document(args)
     if action == "github":
         return github(args)
-    if action == "previous-report":
-        return previous_report()
     if action == "create":
         return create(args)
     if action in {"escalate", "clear-escalation"}:
         return escalate(args)
-    if action == "quota":
-        return read_quota()
     if action == "dispatch":
         return dispatcher(args)
     if action == "publish":
@@ -1166,8 +940,6 @@ def perform(args):
         return retarget_draft(args)
     if action == "run":
         return scheduled_run(args.profile)
-    if action == "retry-report":
-        return retry_report(args.name)
     if action == "refresh-memory":
         return refresh_memory()
     return board_action(args)
@@ -1178,19 +950,9 @@ def main():
     home = hermes_home()
     os.environ.update(HERMES_HOME=str(home), HERMES_KANBAN_HOME=str(home))
     try:
-        if args.role in {"architect", "coordinator"} and (revision := scheduled_revision(home, args.role)):
-            os.environ["HERMES_KANBAN_APPROVED_SHA"] = revision
         result = perform(args)
         if args.action == "run":
-            if result["status"] == "publication_blocked":
-                print(f"Architect report saved at {result['report']}. Publication blocked: {result['reason']}")
-                return 1
-            if result["status"] == "published":
-                print(result["report"].rstrip() + "\n\n[Published report](" + result["url"] + ")")
-            elif result["status"] == "reported":
-                print(result["report"].rstrip())
-            else:
-                print(result["summary"].rstrip())
+            print(result["summary"].rstrip())
         elif args.action == "refresh-memory":
             for role, review in result.items():
                 print(f"{role} ({review['status']}) | {review['summary']}")

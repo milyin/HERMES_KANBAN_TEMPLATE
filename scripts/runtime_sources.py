@@ -10,7 +10,7 @@ import stat
 import subprocess
 import tempfile
 
-from runtime_packages import BUILTINS, CODE_ROOT, ROLES, SKILL_ROOTS, ignored, managed_source, read_state
+from runtime_packages import BUILTINS, CODE_ROOT, RETIRED_BUILTINS, ROLES, SKILL_ROOTS, ignored, managed_source, read_state
 
 
 SCHEDULED = ("coordinator", "architect")
@@ -212,6 +212,8 @@ def _capture_builtins(changes, template, root, entries, other_entries, state):
         if linked and canonical is None:
             raise ValueError(f"Managed runtime file {code} is missing. Restore or reconcile it before updating.")
         if last and not linked and legacy is None:
+            if name in RETIRED_BUILTINS and other_entries is not None and attempted is None and canonical is None:
+                continue
             raise ValueError(f"Managed runtime file {flat} is missing. Restore or reconcile it before updating.")
         expected = {(entry[0], _source_bytes(template, source, entry, text=False)) for entry in (last, attempted) if entry}
         legacy_expected = {data for _, data in expected}

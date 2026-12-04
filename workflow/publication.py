@@ -1,9 +1,7 @@
-"""Publish launcher-verified candidates and Architect reports from the host."""
+"""Publish launcher-verified candidates from the host."""
 # Copyright (c) 2026
 
-from base64 import b64decode, b64encode
 from dataclasses import dataclass, field, replace
-import hashlib
 from pathlib import Path
 import re
 from typing import Optional
@@ -11,12 +9,11 @@ from urllib.parse import quote, urlencode
 
 from codex_session import WorkflowError
 import github_app
-from project import github_repo, relative_path
+from project import github_repo
 
 
 PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/pull/([1-9][0-9]*)/?")
 CARD_ID = re.compile(r"t_[0-9a-f]+")
-REPORT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.md")
 
 
 @dataclass(frozen=True)
@@ -291,88 +288,3 @@ def publish_candidates(policy, components, card_id, title=None, *, stack_verifie
 
 def publish_candidate(policy, component, card_id, title=None, *, stack_verifier=None):
     return publish_candidates(policy, [component], card_id, title, stack_verifier=stack_verifier)[0]
-
-
-def report_blob(repository, commit, path, token):
-    data = github_app.api(f"/repos/{repository}/git/commits/{commit}", token)
-    tree = (data.get("tree") or {}).get("sha", "")
-    if data.get("sha") != commit or not github_app.COMMIT.fullmatch(tree):
-        raise WorkflowError("GitHub did not return the exact report commit tree")
-    for index, part in enumerate(path.parts):
-        data = github_app.api(f"/repos/{repository}/git/trees/{tree}", token)
-        if data.get("truncated"):
-            raise WorkflowError("GitHub did not return the complete report directory")
-        entry = next((item for item in data["tree"] if item.get("path") == part), None)
-        if not entry:
-            return None
-        tree = entry.get("sha", "")
-        if not github_app.COMMIT.fullmatch(tree) or entry["type"] not in {"tree", "blob"}:
-            raise WorkflowError("The approved report path is not a regular Git file")
-        if entry["type"] == "blob" and index != len(path.parts) - 1:
-            raise WorkflowError("The approved report directory is occupied by a Git file")
-        if entry["type"] == "blob":
-            if entry.get("mode") not in {"100644", "100755"}:
-                raise WorkflowError("The remote report is not a regular Git file")
-            return tree
-    raise WorkflowError("The approved report path is a Git directory")
-
-
-def verified_report(repository, commit, path, token, content):
-    remote = report_blob(repository, commit, path, token)
-    if not remote:
-        return None
-    data = github_app.api(f"/repos/{repository}/git/blobs/{remote}", token)
-    blob = hashlib.sha1(f"blob {len(content)}\0".encode() + content).hexdigest()
-    if data.get("encoding") != "base64" or data.get("sha") != remote or remote != blob:
-        raise WorkflowError("A different report already exists at the approved path")
-    try:
-        actual = b64decode("".join(data["content"].split()), validate=True)
-    except (ValueError, KeyError) as error:
-        raise WorkflowError("GitHub could not verify the remote report bytes") from error
-    if actual != content:
-        raise WorkflowError("A different report already exists at the approved path")
-    return f"https://github.com/{repository}/blob/{commit}/{quote(path.as_posix(), safe='/')}"
-
-
-def publish_report(policy, revision, report_name, content):
-    github_app.host_only()
-    if not github_app.COMMIT.fullmatch(revision) or not REPORT_NAME.fullmatch(report_name):
-        raise WorkflowError("Provide an approved Git revision and a Markdown report filename")
-    workspace = policy["workspace"]
-    base, directory = workspace.get("base_branch"), policy.get("report_path")
-    if not base or not directory:
-        raise WorkflowError("Configure the workspace base branch and report path before publishing")
-    repository = github_repo(workspace["url"])
-    path = relative_path(directory) / report_name
-    if isinstance(content, str):
-        content = content.encode("utf-8")
-    if not isinstance(content, bytes) or not content or len(content) > 1024 * 1024:
-        raise WorkflowError("Publish a non-empty report of at most 1 MiB")
-    token = github_app.installation_token(github_app.load_config(), repository, required_permissions=("contents",))
-    live = branch_sha(repository, base, token)
-    existing = verified_report(repository, live, path, token, content)
-    if existing:
-        return existing
-    endpoint = f"/repos/{repository}/contents/{quote(path.as_posix(), safe='/')}"
-    try:
-        result = github_app.api(endpoint, token, {
-            "message": f"Publish Architect report {report_name}\n\nApproved project revision: {revision}",
-            "branch": base, "content": b64encode(content).decode("ascii"),
-        }, method="PUT")
-    except github_app.GitHubError as error:
-        if error.status not in {None, 409, 422}:
-            raise
-        latest = branch_sha(repository, base, token)
-        verified = verified_report(repository, latest, path, token, content)
-        if verified:
-            return verified
-        raise
-    commit = (result.get("commit") or {}).get("sha", "")
-    if not github_app.COMMIT.fullmatch(commit):
-        raise WorkflowError("GitHub did not identify the report commit")
-    latest = branch_sha(repository, base, token)
-    verified = verified_report(repository, latest, path, token, content)
-    immutable = verified if latest == commit else verified_report(repository, commit, path, token, content)
-    if not verified or not immutable:
-        raise WorkflowError("GitHub did not confirm the report bytes on the approved branch")
-    return immutable

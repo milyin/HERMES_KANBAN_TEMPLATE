@@ -4,7 +4,7 @@
 
 Choose the GitHub repository and branch that contain the project code. Fresh installations place its checkout in `.hermes-kanban-project-workspace/` under the installation root. The installer sets the board’s default working directory and the native project’s primary folder to the installed checkout. Hermes creates one linked worktree of the repository per worktree card, at `<repository>/.worktrees/<card-id>/`. The card checkout uses the source revision at the time Hermes creates it. A first commit is necessary for Git to create a worktree.
 
-Use the conventional `AGENTS.md` for repository guidance if you have it. The installer requires no harness-specific files and adds no policy or ignore rules to an existing checkout. A component list is optional. The Architect saves reports under `$HERMES_HOME/project-state/`. GitHub PR delivery requires a GitHub remote and the relevant authentication. An ordinary checkout alone grants no automated merge authority.
+Use the conventional `AGENTS.md` for repository guidance if you have it. The installer requires no harness-specific files and adds no policy or ignore rules to an existing checkout. A component list is optional. GitHub PR delivery requires a GitHub remote and the relevant authentication. An ordinary checkout alone grants no automated merge authority.
 
 ## Adapt the roles for this project
 
@@ -37,13 +37,9 @@ network:
 
 The developer launcher reads `codex-sandbox.yaml` when it starts a worker process. The operator session launcher also reads it when opening a saved thread. A running process keeps its current permissions. For a blocked card, save the edit before asking the Coordinator to unblock it. [Codex permission profiles](https://learn.chatgpt.com/docs/permissions)
 
-### Publish Architect reports to a GitHub wiki
+### Configure a GitHub App
 
 Interactive `init` offers optional App setup, including when you rerun it on an existing installation. The wizard records the public App ID, slug and repository settings in the project workflow checkout’s local Git history. Provision the private key separately on each host. [GitHub App setup](GITHUB_APP.md)
-
-Set `wiki_repository` in the installed workflow checkout’s `github-app.yaml` and include that repository in `repositories`. The next publication reads the settings from that file. The App needs Contents write and the wiki must already be initialized. Keep the App private key on the host. [App setup guide](GITHUB_APP.md)
-
-The Architect returns the report as Markdown. The host runner saves it locally before publishing the page and its index. If publication fails, preserve the saved file and retry the same report through the operator’s `retry-report` command after resolving the reported failure.
 
 ## Optional manifest-based projects
 
@@ -51,7 +47,7 @@ Existing deployments with a pinned manifest keep their multi-repository workflow
 
 ### Adopt a trusted manifest on an existing board
 
-Use `migrate` to adopt a project definition while keeping the existing Hermes project ID, local project slug, board, cards, and native worktrees. The trusted manifest must name the existing board and match the workspace checkout's GitHub origin. Its declared slug may differ from the installed slug. The deployment pins both values so existing Architect reports and role sessions remain discoverable under their original slug.
+Use `migrate` to adopt a project definition while keeping the existing Hermes project ID, local project slug, board, cards, and native worktrees. The trusted manifest must name the existing board and match the workspace checkout's GitHub origin. Its declared slug may differ from the installed slug. The deployment pins both values so existing project state and role sessions remain discoverable under their original slug.
 
 Fetch the governing branch without switching the workspace checkout. Ensure Git ignores `/.worktrees/` and all manifest component directories from the workspace checkout. `.git/info/exclude` is suitable for local-only patterns. Run the migration with no active card claims, manual dispatch, or role operations. An idle gateway can stay running if it started with `kanban.dispatch_in_gateway=false`.
 
@@ -96,17 +92,16 @@ Add `hermes-project.json` to the workspace repository’s governing branch. The 
   "operator": "example-maintainer",
   "quota_limit_id": "codex",
   "quota_policy": "exhaustion",
-  "authoritative_docs": ["AGENTS.md", "doc/acceptance.md"],
-  "report_path": "reports/architect"
+  "authoritative_docs": ["AGENTS.md", "doc/acceptance.md"]
 }
 ```
 
 - `version`, `slug`, `name`, `board`, and `workspace.url` are required. The slug identifies the Architect's Hermes project. The board is the internal Hermes board ID.
 - `workspace.url` and component `url` values identify GitHub publication targets. Use `owner/repo`, an HTTPS GitHub clone URL, or an SSH GitHub clone URL. An optional `source_url` identifies the checkout's expected `origin` and defaults to `url`. Keep authentication in the machine's Git and GitHub configuration.
 - Each `repositories` entry names a workspace-relative checkout path. The installer clones missing checkouts from the source URL and verifies existing origins. Existing component branches and work are preserved. Set `base_branch` for the working PR base, `final_branch` for the final target, and `approvers` to authorize GitHub review. List mandatory GitHub check names in `required_checks` when the project relies on named CI jobs. Set `operator` to the operator's GitHub login.
-- `authoritative_docs` lists tracked text files in the workspace repository. `report_path` is a workspace-relative directory for reports intended for GitHub. `quota_limit_id` selects which Codex usage limit governs scheduling and defaults to `codex`. With `quota_policy: "exhaustion"` (default), hold new work when an applicable window is exhausted. Use `"paced"` to also hold when the percentage already used exceeds the elapsed percentage of the window. An unreadable allowance holds new dispatch under either policy. The workspace root, checkout paths, and documents have the same relative layout on every machine.
+- `authoritative_docs` lists tracked text files in the workspace repository. `quota_limit_id` selects which Codex usage limit governs scheduling and defaults to `codex`. With `quota_policy: "exhaustion"` (default), the cron quota check holds a run when an applicable window is exhausted. Use `"paced"` to also hold the run when usage exceeds elapsed time. An unreadable allowance prevents a scheduled run with quota checking enabled. The workspace root, checkout paths, and documents have the same relative layout on every machine.
 
-The Coordinator's `quota` command reports `catches_up_at` for each window and the latest of those times for the account. `catches_up_at` and `resets_at` are integer Unix seconds. Their `catches_up_at_utc` and `resets_at_utc` counterparts are readable ISO 8601 times in UTC. Fractional timestamps round up for display, while paced admission uses the exact threshold. A catch-up time is when the elapsed percentage reaches the observed usage percentage, assuming usage stays at its current level. A window at 100% catches up at its reset. The calculator reads Codex account rate-limit metadata and computes the result locally.
+Run `bash "$HERMES_HOME/scripts/hermes-kanban-proxy.sh" --quota` to print the quota status as JSON without running scheduled jobs. It reports `catches_up_at` for each window and the latest of those times for the account. `catches_up_at` and `resets_at` are integer Unix seconds. Their `catches_up_at_utc` and `resets_at_utc` counterparts are readable ISO 8601 times in UTC. Fractional timestamps round up for display, while paced admission uses the exact threshold. A catch-up time is when the elapsed percentage reaches the observed usage percentage, assuming usage stays at its current level. A window at 100% catches up at its reset. The calculator reads Codex account rate-limit metadata and computes the result locally.
 
 Ignore `/.worktrees/` and each component checkout in the workspace repository. If you also use the legacy in-checkout runtime, ignore `/.hermes-local/` there as well.
 
@@ -185,7 +180,7 @@ To refresh an older standalone deployment, point the new template at its origina
 
 ## Run scheduled workflow jobs
 
-Project initialization turns off the gateway's automatic Kanban dispatch so the Coordinator controls quota-aware dispatch. If you adopted a deployment with a running gateway, restart that workspace gateway to load its new setting.
+Project initialization turns off the gateway's automatic Kanban dispatch so the Coordinator controls when cards dispatch. If you adopted a deployment with a running gateway, restart that workspace gateway to load its new setting.
 
 From the project shell, run a single Architect or Coordinator pass:
 
@@ -198,14 +193,24 @@ Project setup registers **Kanban Schedule Proxy** in the default Hermes profile.
 
 | Job | Default schedule | Purpose |
 | --- | --- | --- |
-| `strategic` | 03:05 daily | The Architect makes a plan and publishes the usual report. All four profiles then review their own memory in sequence. |
-| `tactical` | 00:05, 06:05, 12:05, 18:05 | The Architect turns the latest plan into concrete Kanban cards. |
+| `strategic` | 03:05 daily | The Architect sets priorities and records durable decisions in project memory. All four profiles then review their own memory in sequence. |
+| `tactical` | 00:05, 06:05, 12:05, 18:05 | The Architect turns project priorities into concrete Kanban cards. |
 | `operational` | Every ten minutes | The Coordinator advances existing cards, resolves blockers, and escalates issues requiring the operator. |
 
-An optional `.hermes-kanban-project-workflow/cron.yaml` overrides the system file. A job name identifies its schedule and element mapping. An element name identifies its profile, mode, and prompt list. Set only the fields you want to override. Use `prompts` to replace the inherited list or `append_prompts` to add files after it. Prompt paths are relative to the checkout layer that lists them. Use a new name to add a job or element, `null` or `{}` to remove an inherited entry, or `enabled: false` to pause it. `jobs: {}` clears the entire schedule. `elements: {}` clears every step of that job. Omit a mapping to inherit it. Choose any job name independently of its element modes. The `plan`, `cards`, `coordinate`, and `memory` modes use scoped role operations. New elements default to `mode: chat`.
+An optional `.hermes-kanban-project-workflow/cron.yaml` overrides the system file. A job name identifies its schedule and element mapping. An element name identifies its profile, mode, and prompt list. Set only the fields you want to override. Use `prompts` to replace the inherited list or `append_prompts` to add files after it. Prompt paths are relative to the checkout layer that lists them. Use a new name to add a job or element, `null` or `{}` to remove an inherited entry, or `enabled: false` to pause it. `jobs: {}` clears the entire schedule. `elements: {}` clears every step of that job. Omit a mapping to inherit it.
+
+The top-level `modes` mapping gives each mode its tool list. A project can add a mode with any name using lowercase letters, digits, underscores, and hyphens, starting with a letter. It can replace an inherited list by defining the same mode, remove one with `null` or `{}`, or clear them all with `modes: {}`. A mode can list any of the workflow tools available to its profile, including `hermes_kanban_role`, `hermes_kanban_plan`, `hermes_workprompt`, and `hermes_project_memory`. Hermes exposes other tools in named groups, which you can select with `toolset:NAME`. A mode with `[]` asks Hermes for an empty tool selection. Set `mode: null` or leave the mode unset for a new element to use the profile's default tool selection.
+
+Cron runs default to `check_quota: false`. Set `check_quota: true` at the top level of the project `cron.yaml` to check the Codex allowance before each scheduled run. An element's explicit `check_quota` value takes precedence over that default. The cron proxy applies the configured quota policy before launching the profile. Architect and Coordinator runs with their board tools load the profile's workflow skill and refresh the configured branch for manifest-based projects.
 
 ```yaml
+modes:
+  review-notes: [hermes_project_memory]
 jobs:
+  strategic:
+    elements:
+      coordinator-memory:
+        mode: review-notes
   tactical:
     elements:
       cards:
@@ -221,6 +226,8 @@ hermes -p default cron list
 ```
 
 Project updates register the proxy if it is missing. To suspend all project jobs, pause the native proxy. To change one job's cadence or pause it, edit its entry in the project `cron.yaml`.
+
+When updating an existing deployment to configurable modes, restart its gateway after active turns settle so it loads the separate `hermes_workprompt` toolset.
 
 ## Verify template changes
 

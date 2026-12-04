@@ -60,7 +60,9 @@ class WorkpromptRuntimeTest(unittest.TestCase):
             with self.subTest(role=role):
                 plugin = self.plugin(role)
                 tool = plugin.tools[role_plugin.WORKPROMPT]
-                self.assertEqual(role_plugin.NAME, tool["toolset"])
+                self.assertEqual(role_plugin.WORKPROMPT, tool["toolset"])
+                self.assertEqual({role_plugin.WORKPROMPT}, {name for name, tool in plugin.tools.items()
+                                                          if tool["toolset"] == role_plugin.WORKPROMPT})
                 self.assertEqual({role_plugin.MEMORY}, {name for name, tool in plugin.tools.items()
                                                       if tool["toolset"] == role_plugin.MEMORY_TOOLSET})
                 self.assertIn(self.initial[role].strip(), plugin.hooks["pre_llm_call"]()["context"])

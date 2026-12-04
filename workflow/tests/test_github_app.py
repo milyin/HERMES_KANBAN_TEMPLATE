@@ -9,7 +9,6 @@ import unittest
 from unittest.mock import patch
 
 import github_app
-import wiki_reports
 import workprompts
 
 
@@ -24,7 +23,7 @@ class GitHubAppTest(unittest.TestCase):
         checkout = workprompts.initialize(root / ".hermes-kanban-project-workflow")
         workprompts.register(home, checkout)
         settings = checkout / "github-app.yaml"
-        settings.write_text(json.dumps({**CONFIG, "wiki_repository": REPO}))
+        settings.write_text(json.dumps(CONFIG))
         return home, settings
 
     def test_explicit_legacy_config_remains_available_to_unbound_install(self):
@@ -83,16 +82,6 @@ class GitHubAppTest(unittest.TestCase):
             subprocess.run(["git", "init", "--quiet", "--template=", str(home.parent)], check=True)
             with self.assertRaisesRegex(ValueError, "outside Git"):
                 github_app.load_config(path)
-
-    def test_bound_wiki_publisher_requires_current_opt_in_even_for_an_allowed_repo(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            home, settings = self.set_up_bound_project(temporary)
-            path = home / "kanban-workflow/github-app.yaml"
-            settings.write_text(json.dumps(CONFIG))
-            with patch.object(github_app, "installation_token") as token:
-                with self.assertRaisesRegex(ValueError, "no longer configured"):
-                    wiki_reports.publish_report(REPO, "Architect-20261202T183000Z.md", b"Report", config_path=path)
-                token.assert_not_called()
 
     def test_requests_only_selected_repository_and_permissions(self):
         with patch.object(github_app, "sign", return_value="jwt"), patch.object(github_app, "api", side_effect=[

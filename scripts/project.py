@@ -202,10 +202,6 @@ def parse_manifest(contents):
         relative = relative_path(string({"doc": doc}, "doc"))
         if any(relative == repo or repo in relative.parents for repo in paths):
             raise ValueError(f"Authoritative documents must be in the workspace repository: {doc}")
-    if "report_path" in manifest:
-        reports = relative_path(string(manifest, "report_path"))
-        if any(reports == repo or repo in reports.parents or reports in repo.parents for repo in paths):
-            raise ValueError("The report path must be separate from component repositories")
     return manifest
 
 

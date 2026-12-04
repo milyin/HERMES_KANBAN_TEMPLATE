@@ -1,7 +1,5 @@
 # Copyright (c) 2026
 
-import base64
-import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -21,7 +19,6 @@ CARD = "t_a"
 POLICY = {
     "workspace": {"url": WORKSPACE, "base_branch": "main"},
     "repositories": [{"url": REPO, "base_branch": "main"}],
-    "report_path": "reports/architect",
 }
 
 
@@ -269,73 +266,3 @@ class PublishCandidateTest(unittest.TestCase):
             }], CARD, "Card title")
         self.assertFalse(self.installation_token.called)
         self.assertEqual([], self.remote.writes)
-
-
-class ReportRemote:
-    base_commit = "1" * 40
-    report_commit = "2" * 40
-    root_tree = "3" * 40
-    reports_tree = "4" * 40
-    architect_tree = "5" * 40
-    name = "Architect-20261201T120000Z.md"
-
-    def __init__(self, content=None, race=False):
-        self.content = content
-        self.race = race
-        self.puts = []
-
-    def sha(self):
-        return hashlib.sha1(f"blob {len(self.content)}\0".encode() + self.content).hexdigest()
-
-    def request(self, path, token, body=None, *, method=None):
-        prefix = f"/repos/{WORKSPACE}"
-        if path == f"{prefix}/git/ref/heads/main":
-            return reference("main", self.report_commit if self.content is not None else self.base_commit)
-        commit_path = f"{prefix}/git/commits/"
-        if path.startswith(commit_path):
-            return {"sha": path.removeprefix(commit_path), "tree": {"sha": self.root_tree}}
-        if path == f"{prefix}/git/trees/{self.root_tree}":
-            return {"tree": [{"path": "reports", "type": "tree", "sha": self.reports_tree}]}
-        if path == f"{prefix}/git/trees/{self.reports_tree}":
-            return {"tree": [{"path": "architect", "type": "tree", "sha": self.architect_tree}]}
-        if path == f"{prefix}/git/trees/{self.architect_tree}":
-            entry = {"path": self.name, "type": "blob", "mode": "100644", "sha": self.sha()} if self.content else None
-            return {"tree": [entry] if entry else []}
-        if path.startswith(f"{prefix}/git/blobs/"):
-            return {"sha": self.sha(), "encoding": "base64", "content": base64.b64encode(self.content).decode()}
-        if path == f"{prefix}/contents/reports/architect/{self.name}" and method == "PUT":
-            self.puts.append(body)
-            self.content = base64.b64decode(body["content"])
-            if self.race:
-                raise github_app.GitHubError(path, 409)
-            return {"commit": {"sha": self.report_commit}}
-        raise AssertionError((path, method, body))
-
-
-class PublishReportTest(unittest.TestCase):
-    content = "A report with accents é.\r\n\r\n".encode()
-
-    def publish(self, remote):
-        with patch.object(github_app, "load_config"), patch.object(github_app, "installation_token") as token, \
-                patch.object(github_app, "api", side_effect=remote.request):
-            url = publication.publish_report(POLICY, remote.base_commit, remote.name, self.content)
-        token.assert_called_once_with(unittest.mock.ANY, WORKSPACE, required_permissions=("contents",))
-        return url
-
-    def test_report_create_only_and_retry_preserve_exact_local_bytes(self):
-        remote = ReportRemote()
-        expected = f"https://github.com/{WORKSPACE}/blob/{remote.report_commit}/reports/architect/{remote.name}"
-        self.assertEqual(expected, self.publish(remote))
-        self.assertEqual(expected, self.publish(remote))
-        self.assertEqual(self.content, remote.content)
-        self.assertEqual(1, len(remote.puts))
-        self.assertNotIn("sha", remote.puts[0])
-
-    def test_report_already_exists_with_either_conflicting_or_raced_content(self):
-        conflict = ReportRemote(b"Different")
-        with self.assertRaisesRegex(WorkflowError, "different report"):
-            self.publish(conflict)
-        self.assertEqual([], conflict.puts)
-        raced = ReportRemote(race=True)
-        self.assertIn(raced.report_commit, self.publish(raced))
-        self.assertEqual(1, len(raced.puts))

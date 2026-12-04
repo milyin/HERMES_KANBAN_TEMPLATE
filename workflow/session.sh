@@ -55,7 +55,7 @@ if [[ -n "$deployment_root" ]]; then
         export PATH="$workflow_home/bin:$PATH"
     fi
     unset HERMES_KANBAN_DB HERMES_KANBAN_BOARD HERMES_KANBAN_TASK HERMES_KANBAN_RUN_ID \
-          HERMES_KANBAN_WORKSPACES_ROOT HERMES_KANBAN_ATTACHMENTS_ROOT HERMES_KANBAN_APPROVED_SHA
+          HERMES_KANBAN_WORKSPACES_ROOT HERMES_KANBAN_ATTACHMENTS_ROOT
     export HERMES_HOME="$workflow_home" HERMES_KANBAN_HOME="$workflow_home" CODEX_HOME="$workflow_home/codex"
     export HERMES_KANBAN_WORKSPACE="$workspace" HERMES_DASHBOARD_FILES_ROOT="$workspace"
     export HERMES_KANBAN_WORKFLOW_ROOT="$template" HERMES_KANBAN_SHELL_ROOT="$deployment_root" \
