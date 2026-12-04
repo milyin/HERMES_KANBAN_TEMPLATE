@@ -76,6 +76,26 @@ class ProxyCronTest(unittest.TestCase):
                           ("developer", "memory"), ("reviewer", "memory"), ("coordinator", "coordinate")], launches)
         self.assertIn("model unavailable", output.getvalue())
 
+    def test_explicit_empty_mappings_clear_inherited_entries(self):
+        config = self.project / "cron.yaml"
+        config.write_text('''jobs:
+  strategic:
+    elements: {}
+  tactical: {}
+  operational:
+    elements:
+      keep-flowing: {}
+''')
+        jobs = proxy_cron.effective_jobs(self.system, self.project)
+        self.assertEqual({"strategic", "operational"}, set(jobs))
+        self.assertTrue(all(not job["elements"] for job in jobs.values()))
+        with patch.object(proxy_cron, "run_element") as run:
+            self.assertEqual(0, proxy_cron.run_due(jobs, self.state, 1796353500, timezone.utc, run))
+        run.assert_not_called()
+        self.assertFalse(self.state.exists())
+        config.write_text("jobs: {}\n")
+        self.assertEqual({}, proxy_cron.effective_jobs(self.system, self.project))
+
     def test_job_name_does_not_choose_role_behavior(self):
         element = {"profile": "architect", "mode": "cards", "prompt": "Implement the plan."}
         with patch.object(proxy_cron, "scheduled_run", return_value={"status": "reconciled", "summary": "done"}) as run:

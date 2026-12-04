@@ -64,19 +64,29 @@ def effective_jobs(system, project):
                 raise ValueError(f"Missing system schedule: {root / CONFIG}")
             continue
         mapping(data, str(root / CONFIG), {"jobs"})
-        for job_name, raw_job in mapping(data.get("jobs", {}), f"{root / CONFIG}.jobs").items():
+        if "jobs" not in data:
+            continue
+        job_overrides = mapping(data["jobs"], f"{root / CONFIG}.jobs")
+        if not job_overrides:
+            jobs.clear()
+        for job_name, raw_job in job_overrides.items():
             if not re.fullmatch(r"[a-z][a-z0-9_-]*", job_name):
                 raise ValueError(f"Invalid cron job name: {job_name}")
-            if raw_job is None:
+            if raw_job is None or raw_job == {}:
                 jobs.pop(job_name, None)
                 continue
             job = jobs.setdefault(job_name, {"enabled": True, "elements": {}})
             location = f"{root / CONFIG}: {job_name}"
             overrides = mapping(raw_job, location, JOB_FIELDS)
             job.update({key: overrides[key] for key in ("schedule", "enabled") if key in overrides})
-            for name, raw_element in mapping(overrides.get("elements", {}), f"{location}.elements").items():
+            if "elements" not in overrides:
+                continue
+            elements = mapping(overrides["elements"], f"{location}.elements")
+            if not elements:
+                job["elements"].clear()
+            for name, raw_element in elements.items():
                 where = f"{location}.{name}"
-                if raw_element is None:
+                if raw_element is None or raw_element == {}:
                     job["elements"].pop(name, None)
                     continue
                 change = mapping(raw_element, where, ELEMENT_FIELDS)
@@ -92,8 +102,6 @@ def effective_jobs(system, project):
         if not isinstance(expression, str) or len(expression.split()) != 5 or not croniter.is_valid(expression):
             raise ValueError(f"{name}.schedule must be a five-field cron expression")
         enabled(job["enabled"], name)
-        if not job["elements"]:
-            raise ValueError(f"{name} must define at least one element")
         for key, element in job["elements"].items():
             where = f"{name}.{key}"
             if not re.fullmatch(r"[a-z][a-z0-9_-]*", key):
@@ -133,7 +141,7 @@ def run_due(jobs, state_path, now, zone, run):
     failed = False
     boundary = datetime.fromtimestamp(int(now) + 1, zone)
     for name, job in jobs.items():
-        if not job["enabled"]:
+        if not job["enabled"] or not any(item["enabled"] for item in job["elements"].values()):
             continue
         slot = int(croniter(job["schedule"], boundary).get_prev(float))
         previous = state.get(name)
@@ -167,7 +175,10 @@ def main():
         if args.check:
             for name, job in jobs.items():
                 elements = ", ".join(f"{key}={item['profile']}" for key, item in job["elements"].items() if item["enabled"])
-                print(f"{name}: {job['schedule']} | {elements}" if job["enabled"] else f"{name}: disabled")
+                if job["enabled"]:
+                    print(f"{name}: {job['schedule']} | {elements or 'no enabled elements'}")
+                else:
+                    print(f"{name}: disabled")
             return 0
         env = {**environment(root, home=home), "HERMES_ENABLE_PROJECT_PLUGINS": "0"}
         for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME", "HERMES_KANBAN_APPROVED_SHA"):
