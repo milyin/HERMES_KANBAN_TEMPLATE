@@ -37,7 +37,7 @@ class InstallRefreshTest(unittest.TestCase):
             "codex/auth.json": b'{"sentinel": "local Codex credentials"}\n',
             "codex/config.toml": b'default_permissions = "operator-chosen"\n',
             "kanban-workflow/default-codex-model": b"custom-codex-model\n",
-            "kanban-workflow/github-app.json": b'{"sentinel": "local App configuration"}\n',
+            "kanban-workflow/github-app.yaml": b'{"sentinel": "local App configuration"}\n',
             "kanban-workflow/project-ref": b"refs/remotes/origin/main\n",
             "kanban-workflow/project-source": b"example/workspace\n",
             "kanban/boards/example/board.json": b'{"project_id":"p_existing","name":"Project"}\n',

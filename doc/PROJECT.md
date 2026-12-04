@@ -10,7 +10,7 @@ Use the conventional `AGENTS.md` for repository guidance if you have it. The ins
 
 The installer checks out the selected GitHub branch of the **project workflow prompts** repository at `.hermes-kanban-project-workflow/` in the installation directory. The shared template lives beside it at `.hermes-kanban-workflow/`. The board’s source repository is `.hermes-kanban-project-workspace/`.
 
-Setup checks for `developer.md`, `reviewer.md`, `coordinator.md`, `architect.md` and `codex-sandbox.json`. It adds any missing files, commits them together and pushes the commit to the selected workflow branch. Existing files are preserved. For example, put the project's review criteria in `reviewer.md` and the Architect's project priorities in `architect.md`. Keep repository build instructions that apply to everyone in the source checkout's usual `AGENTS.md`.
+Setup checks for `developer.md`, `reviewer.md`, `coordinator.md`, `architect.md` and `codex-sandbox.yaml`. It adds any missing files, commits them together and pushes the commit to the selected workflow branch. Existing files are preserved. For example, put the project's review criteria in `reviewer.md` and the Architect's project priorities in `architect.md`. Keep repository build instructions that apply to everyone in the source checkout's usual `AGENTS.md`.
 
 Hermes reads each role’s committed prompt. For example, ask the Reviewer to remember a project-specific regression check. The Reviewer uses `hermes_workprompt` to read its own instructions and commit the edit. You can also edit the file and commit it yourself. From the installation directory, inspect its history with `git -C .hermes-kanban-project-workflow log -p -- reviewer.md`. Push subsequent role edits when you want to share them. Template updates preserve the project workflow prompts repository.
 
@@ -20,30 +20,28 @@ The base profiles, managed skills and card workflow belong to the template. The 
 
 ### Edit project settings
 
-Edit `codex-sandbox.json` or `github-app.json` at the root of the installed `.hermes-kanban-project-workflow/` checkout. Save the file to make the new settings available to Hermes. Commit the changes to record them in Git. From the project shell, you can also use `hermes -p default chat` and explicitly ask Hermes to update the relevant file and commit the edit. If you make changes in a separate clone, bring them into the installed checkout. Use `git -C .hermes-kanban-project-workflow pull --ff-only` from the installation directory when the workflow branch can fast-forward. Reconcile local commits in Git if the branches diverge.
+Edit `codex-sandbox.yaml` or `github-app.yaml` at the root of the installed `.hermes-kanban-project-workflow/` checkout. Save the file to make the new settings available to Hermes. Commit the changes to record them in Git. From the project shell, you can also use `hermes -p default chat` and explicitly ask Hermes to update the relevant file and commit the edit. If you make changes in a separate clone, bring them into the installed checkout. Use `git -C .hermes-kanban-project-workflow pull --ff-only` from the installation directory when the workflow branch can fast-forward. Reconcile local commits in Git if the branches diverge.
 
 The default Codex worker sandbox allows workspace edits with outbound network disabled. The project file supports a read-only or writable workspace, network enablement, limited or full network mode, local socket binding, and hostname allow/deny rules. A project that needs to download a package can use these settings.
 
-```json
-{
-  "version": 1,
-  "filesystem": "workspace",
-  "network": {
-    "enabled": true,
-    "mode": "limited",
-    "allow_local_binding": false,
-    "domains": {"registry.npmjs.org": "allow"}
-  }
-}
+```yaml
+version: 1
+filesystem: workspace
+network:
+  enabled: true
+  mode: limited
+  allow_local_binding: false
+  domains:
+    registry.npmjs.org: allow
 ```
 
-The developer launcher reads `codex-sandbox.json` when it starts a worker process. The operator session launcher also reads it when opening a saved thread. A running process keeps its current permissions. For a blocked card, save the edit before asking the Coordinator to unblock it. [Codex permission profiles](https://learn.chatgpt.com/docs/permissions)
+The developer launcher reads `codex-sandbox.yaml` when it starts a worker process. The operator session launcher also reads it when opening a saved thread. A running process keeps its current permissions. For a blocked card, save the edit before asking the Coordinator to unblock it. [Codex permission profiles](https://learn.chatgpt.com/docs/permissions)
 
 ### Publish Architect reports to a GitHub wiki
 
 Interactive `init` offers optional App setup, including when you rerun it on an existing installation. The wizard records the public App ID, slug and repository settings in the project workflow checkout’s local Git history. Provision the private key separately on each host. [GitHub App setup](GITHUB_APP.md)
 
-Set `wiki_repository` in the installed workflow checkout’s `github-app.json` and include that repository in `repositories`. The next publication reads the settings from that file. The App needs Contents write and the wiki must already be initialized. Keep the App private key on the host. [App setup guide](GITHUB_APP.md)
+Set `wiki_repository` in the installed workflow checkout’s `github-app.yaml` and include that repository in `repositories`. The next publication reads the settings from that file. The App needs Contents write and the wiki must already be initialized. Keep the App private key on the host. [App setup guide](GITHUB_APP.md)
 
 The Architect returns the report as Markdown. The host runner saves it locally before publishing the page and its index. If publication fails, preserve the saved file and retry the same report through the operator’s `retry-report` command after resolving the reported failure.
 
@@ -196,7 +194,25 @@ bash "$HERMES_HOME"/scripts/hermes-kanban-architect.sh
 bash "$HERMES_HOME"/scripts/hermes-kanban-coordinator.sh
 ```
 
-Project setup installs three recurring Hermes cron jobs in this installation’s default profile. The Coordinator runs every 15 minutes to check quota, blockers and eligible cards. The Architect runs daily at 09:00 to review project direction and produce its report. The **Kanban Memory Refresh** job runs nightly at 03:00. It asks the Architect, Coordinator, Developer and Reviewer in sequence to review their own memory, remove temporary or superseded notes, and consolidate duplicates. Each review starts a fresh chat with only the project memory tool. Changes create local commits in the project workflow repository. The schedules use the default profile’s configured timezone, or the host timezone when none is configured.
+Project setup registers **Kanban Schedule Proxy** in the default Hermes profile. It runs one script every five minutes. The system `workflow/code/cron.yaml` defines three jobs in the deployment's timezone.
+
+| Job | Default schedule | Purpose |
+| --- | --- | --- |
+| `strategic` | 03:05 daily | The Architect makes a plan and publishes the usual report. All four profiles then review their own memory in sequence. |
+| `tactical` | 00:05, 06:05, 12:05, 18:05 | The Architect turns the latest plan into concrete Kanban cards. |
+| `operational` | Every ten minutes | The Coordinator advances existing cards, resolves blockers, and escalates issues requiring the operator. |
+
+An optional `.hermes-kanban-project-workflow/cron.yaml` overrides the system file. A job name identifies its schedule and element mapping. An element name identifies its profile, mode, and prompt list. Set only the fields you want to override. Use `prompts` to replace the inherited list or `append_prompts` to add files after it. Prompt paths are relative to the checkout layer that lists them. Use a new name to add a job or element, `null` to remove an inherited entry, or `enabled: false` to pause it. Choose any job name independently of its element modes. The `plan`, `cards`, `coordinate`, and `memory` modes use scoped role operations. New elements default to `mode: chat`.
+
+```yaml
+jobs:
+  tactical:
+    elements:
+      cards:
+        append_prompts: [cron-prompts/project-card-criteria.md]
+```
+
+Run `bash "$HERMES_HOME/scripts/hermes-kanban-proxy.sh" --check` from the project shell to show the effective schedule without starting agents. The proxy uses `HERMES_TIMEZONE`, then the default profile's configured timezone, then the host timezone. It records claimed runs locally to avoid launching the same slot twice. After downtime it can run the latest missed slot of an existing job once.
 
 After authenticating, run `hermes gateway run` in the project shell and leave it running for unattended processing. To see the next run and job ID for each schedule, use:
 
@@ -204,7 +220,7 @@ After authenticating, run `hermes gateway run` in the project shell and leave it
 hermes -p default cron list
 ```
 
-Project updates add missing default schedules. To suspend a job across updates, use `hermes -p default cron pause JOB_ID`. You can change its cadence with `hermes -p default cron edit JOB_ID --schedule '0 10 * * *'`. The installer preserves existing recurring schedules, including paused and customized jobs. A one-off run does not replace a recurring schedule.
+Project updates register the proxy if it is missing. To suspend all project jobs, pause the native proxy. To change one job's cadence or pause it, edit its entry in the project `cron.yaml`.
 
 ## Verify template changes
 

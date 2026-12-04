@@ -71,6 +71,10 @@ class WorkpromptRuntimeTest(unittest.TestCase):
                     self.assertIsNone(plugin.hooks["pre_tool_call"](tool_name=role_plugin.MEMORY))
                     self.assertEqual("block", plugin.hooks["pre_tool_call"](tool_name="memory")["action"])
                     self.assertEqual("block", plugin.hooks["pre_tool_call"](tool_name="terminal")["action"])
+                    if role == "architect":
+                        planning = plugin.tools[role_plugin.PLAN]
+                        self.assertEqual("hermes_kanban_planning", planning["toolset"])
+                        self.assertEqual("blocked", json.loads(planning["handler"]({"action": "create"}))["status"])
                 else:
                     self.assertEqual({role_plugin.WORKPROMPT, role_plugin.MEMORY}, set(plugin.tools))
                     self.assertNotIn("pre_tool_call", plugin.hooks)

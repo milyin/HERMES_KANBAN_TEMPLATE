@@ -9,9 +9,7 @@ from project import deployment_home, hermes
 
 
 DEFAULT_JOBS = (
-    ("coordinator", "*/15 * * * *", "Kanban Coordinator"),
-    ("architect", "0 9 * * *", "Kanban Architect"),
-    ("memory-refresh", "0 3 * * *", "Kanban Memory Refresh"),
+    ("proxy", "*/5 * * * *", "Kanban Schedule Proxy"),
 )
 
 

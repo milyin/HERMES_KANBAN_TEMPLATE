@@ -242,6 +242,10 @@ def cmd_install(args):
         runner = home / "scripts" / f"hermes-kanban-{name}.sh"
         invocation = shlex.join([sys.executable, str(destination / "roles.py"), *arguments])
         write_file(runner, f"#!/usr/bin/env bash\nset -euo pipefail\nexec {invocation}\n", mode=0o700)
+    if configured_workprompts:
+        runner = home / "scripts" / "hermes-kanban-proxy.sh"
+        invocation = shlex.join([sys.executable, str(destination / "code" / "proxy_cron.py")])
+        write_file(runner, f"#!/usr/bin/env bash\nset -euo pipefail\nexec {invocation} \"$@\"\n", mode=0o700)
     lock_managed_skills(needs_lock, env)
     if not args.refresh:
         command(["hermes", "config", "set", "kanban.auto_decompose", "false"], env=env)

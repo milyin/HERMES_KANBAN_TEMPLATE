@@ -23,7 +23,7 @@ class GitHubAppTest(unittest.TestCase):
         home = root / ".hermes-local"
         checkout = workprompts.initialize(root / ".hermes-kanban-project-workflow")
         workprompts.register(home, checkout)
-        settings = checkout / "github-app.json"
+        settings = checkout / "github-app.yaml"
         settings.write_text(json.dumps({**CONFIG, "wiki_repository": REPO}))
         return home, settings
 
@@ -40,13 +40,13 @@ class GitHubAppTest(unittest.TestCase):
             home, settings = self.set_up_bound_project(temporary)
             settings.unlink()
             legacy = {**CONFIG, "private_key": str(home / "legacy.pem")}
-            deployed = home / "kanban-workflow/github-app.json"
+            deployed = home / "kanban-workflow/github-app.yaml"
             explicit = home / "explicit-config.json"
             for path in (deployed, explicit):
                 path.touch(mode=0o600)
                 path.write_text(json.dumps(legacy))
             with patch.dict(os.environ, {"HERMES_KANBAN_HOME": str(home)}):
-                with self.assertRaisesRegex(ValueError, "has no github-app.json"):
+                with self.assertRaisesRegex(ValueError, "has no github-app.yaml"):
                     github_app.load_config(deployed)
                 with self.assertRaisesRegex(ValueError, "bound project workflow checkout"):
                     github_app.load_config(explicit)
@@ -54,7 +54,7 @@ class GitHubAppTest(unittest.TestCase):
     def test_bound_config_requires_private_credentials_outside_git(self):
         with tempfile.TemporaryDirectory() as temporary:
             home, settings = self.set_up_bound_project(temporary)
-            path = home / "kanban-workflow/github-app.json"
+            path = home / "kanban-workflow/github-app.yaml"
             key = home / github_app.PROJECT_KEY
             with self.assertRaisesRegex(ValueError, "host-only file"):
                 github_app.load_config(path)
@@ -87,7 +87,7 @@ class GitHubAppTest(unittest.TestCase):
     def test_bound_wiki_publisher_requires_current_opt_in_even_for_an_allowed_repo(self):
         with tempfile.TemporaryDirectory() as temporary:
             home, settings = self.set_up_bound_project(temporary)
-            path = home / "kanban-workflow/github-app.json"
+            path = home / "kanban-workflow/github-app.yaml"
             settings.write_text(json.dumps(CONFIG))
             with patch.object(github_app, "installation_token") as token:
                 with self.assertRaisesRegex(ValueError, "no longer configured"):

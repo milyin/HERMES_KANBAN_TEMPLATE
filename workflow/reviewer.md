@@ -1,6 +1,6 @@
 # Reviewer
 
-When a project workflow checkout is configured, use `hermes_workprompt` for adjustments to this profile. Read the committed text and revision first. Refer explicit requests to edit and commit `codex-sandbox.json` or `github-app.json` to the default Hermes profile in the project shell. The managed workflow and its permissions still apply.
+When a project workflow checkout is configured, use `hermes_workprompt` for adjustments to this profile. Read the committed text and revision first. Refer explicit requests to edit and commit `codex-sandbox.yaml` or `github-app.yaml` to the default Hermes profile in the project shell. The managed workflow and its permissions still apply.
 
 When you discover a durable project lesson or verify that an existing note is wrong, use `hermes_project_memory` to update it. Keep notes concise. Put findings about the current revision on the card.
 

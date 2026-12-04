@@ -6,6 +6,7 @@ import stat
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+import yaml
 from unittest.mock import patch
 
 import github_app
@@ -29,7 +30,7 @@ class GitHubAppSetupTest(unittest.TestCase):
         self.home = root / ".hermes-local"
         self.repository = workprompts.initialize(root / ".hermes-kanban-project-workflow")
         workprompts.register(self.home, self.repository)
-        self.settings = self.repository / "github-app.json"
+        self.settings = self.repository / "github-app.yaml"
         self.host_key = self.home / github_app.PROJECT_KEY
         self.source = root / "download.pem"
         self.source.write_bytes(self.generate_key())
@@ -49,14 +50,14 @@ class GitHubAppSetupTest(unittest.TestCase):
         self.assertEqual(self.source, github_app_setup.validate_private_key(self.source))
         commit = self.setup_app(key_path=self.source)
         self.assertEqual(commit, git(self.repository, "rev-parse", "HEAD"))
-        self.assertEqual("github-app.json", git(self.repository, "diff-tree", "--no-commit-id", "--name-only", "-r", commit))
+        self.assertEqual("github-app.yaml", git(self.repository, "diff-tree", "--no-commit-id", "--name-only", "-r", commit))
         self.assertEqual(staged.name, git(self.repository, "diff", "--cached", "--name-only"))
         self.assertEqual("Operator draft", dirty.read_text())
-        self.assertEqual(SETTINGS, json.loads(git(self.repository, "show", "HEAD:github-app.json")))
+        self.assertEqual(SETTINGS, yaml.safe_load(git(self.repository, "show", "HEAD:github-app.yaml")))
         self.assertEqual(0o600, stat.S_IMODE(self.host_key.stat().st_mode))
         self.assertEqual(0o700, stat.S_IMODE(self.host_key.parent.stat().st_mode))
         self.assertTrue(self.host_key.read_bytes() == self.source.read_bytes())
-        self.assertEqual(str(self.host_key), github_app.load_config(self.home / "kanban-workflow/github-app.json")["private_key"])
+        self.assertEqual(str(self.host_key), github_app.load_config(self.home / "kanban-workflow/github-app.yaml")["private_key"])
         self.assertFalse(any(self.repository.glob("*.pem")))
         before = self.host_key.stat()
         self.assertEqual(commit, self.setup_app(key_path=self.source))
@@ -104,10 +105,10 @@ class GitHubAppSetupTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "App ID requires its own PEM"):
             self.setup_app(changed, key_path=self.source)
         self.assertEqual(revision, git(self.repository, "rev-parse", "HEAD"))
-        self.assertEqual(SETTINGS, json.loads(self.settings.read_text()))
+        self.assertEqual(SETTINGS, yaml.safe_load(self.settings.read_text()))
         self.source.write_bytes(self.generate_key())
         self.assertNotEqual(revision, self.setup_app(changed, key_path=self.source))
-        self.assertEqual(changed, json.loads(self.settings.read_text()))
+        self.assertEqual(changed, yaml.safe_load(self.settings.read_text()))
 
     def test_git_commit_failure_keeps_original_key_and_removes_host_stage(self):
         self.setup_app(key_path=self.source)
@@ -117,7 +118,7 @@ class GitHubAppSetupTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "test Git failure"):
                 self.setup_app({**SETTINGS, "slug": "new-app"}, key_path=self.source)
         self.assertTrue(previous == self.host_key.read_bytes())
-        self.assertEqual(SETTINGS, json.loads(self.settings.read_text()))
+        self.assertEqual(SETTINGS, yaml.safe_load(self.settings.read_text()))
         self.assertEqual([self.host_key], list(self.host_key.parent.iterdir()))
 
     def test_credentials_directory_symlink_never_writes_key_into_checkout(self):
@@ -137,6 +138,6 @@ class GitHubAppSetupTest(unittest.TestCase):
                 self.setup_app(changed, key_path=self.source)
         self.assertTrue(previous == self.host_key.read_bytes())
         revision = git(self.repository, "rev-parse", "HEAD")
-        self.assertEqual(changed, json.loads(git(self.repository, "show", "HEAD:github-app.json")))
+        self.assertEqual(changed, yaml.safe_load(git(self.repository, "show", "HEAD:github-app.yaml")))
         self.assertEqual(revision, self.setup_app(changed, key_path=self.source, key_only=True))
         self.assertTrue(self.host_key.read_bytes() == self.source.read_bytes())

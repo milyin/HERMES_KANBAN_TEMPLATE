@@ -21,7 +21,7 @@ class ProjectPolicyTest(unittest.TestCase):
         self.home = self.root / ".hermes-local"
         self.checkout = workprompts.initialize(self.root / ".hermes-kanban-project-workflow")
         workprompts.register(self.home, self.checkout)
-        self.name = "codex-sandbox.json"
+        self.name = "codex-sandbox.yaml"
         self.path = self.checkout / self.name
 
     def read(self):
@@ -45,8 +45,8 @@ class ProjectPolicyTest(unittest.TestCase):
             self.read()
 
     def test_validates_each_file_independently(self):
-        (self.checkout / "github-app.json").write_text("invalid")
-        for text, expected in (("{", "valid JSON"), ("null", "JSON object"), ("[]", "JSON object")):
+        (self.checkout / "github-app.yaml").write_text("invalid")
+        for text, expected in (("{", "valid YAML"), ("null", "YAML mapping"), ("[]", "YAML mapping")):
             with self.subTest(text=text):
                 self.path.write_text(text)
                 with self.assertRaisesRegex(ValueError, expected):
@@ -58,9 +58,9 @@ class ProjectPolicyTest(unittest.TestCase):
         target = self.root / "outside.json"
         target.write_text("{}")
         self.path.symlink_to(target)
-        with self.assertRaisesRegex(ValueError, "regular JSON file"):
+        with self.assertRaisesRegex(ValueError, "regular YAML file"):
             self.read()
         self.path.unlink()
         os.mkfifo(self.path)
-        with self.assertRaisesRegex(ValueError, "regular JSON file"):
+        with self.assertRaisesRegex(ValueError, "regular YAML file"):
             self.read()

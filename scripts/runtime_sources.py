@@ -142,6 +142,12 @@ def _check_generated(root, home):
         if content != f"#!/usr/bin/env bash\nset -euo pipefail\nexec {launcher}\n".encode():
             raise ValueError(f"Generated runtime file {name} has changed or is missing. "
                              "Save any local edits separately and restore the installed version before updating.")
+    name = "scripts/hermes-kanban-proxy.sh"
+    content = _runtime_file(root, name)
+    if content is not None:
+        launcher = shlex.join([str(home / "workflow-venv/bin/python"), str(home / "kanban-workflow/code/proxy_cron.py")])
+        if content != f'#!/usr/bin/env bash\nset -euo pipefail\nexec {launcher} "$@"\n'.encode():
+            raise ValueError(f"Generated runtime file {name} has changed. Save local edits and restore the installed version.")
 
 
 def _source_entries(template, revision):

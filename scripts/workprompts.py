@@ -3,7 +3,6 @@
 
 from contextlib import contextmanager
 import fcntl
-import json
 import os
 from pathlib import Path
 import re
@@ -199,7 +198,9 @@ def default_files(*, templates=None, sandbox_policy=None):
     supplied = {} if templates is None else templates
     defaults = {filename(profile): _content_bytes(text) for profile, text in {**DEFAULT_PROMPTS, **supplied}.items()}
     if sandbox_policy is not None:
-        defaults["codex-sandbox.json"] = _content_bytes(json.dumps(sandbox_policy, indent=2) + "\n")
+        import yaml
+
+        defaults["codex-sandbox.yaml"] = _content_bytes(yaml.safe_dump(sandbox_policy, sort_keys=False))
     return defaults
 
 
@@ -249,9 +250,10 @@ def edit_prompt(path, profile, content, *, expected_commit=None, memory=False):
 def commit_github_app(path, settings, *, key_installation):
     """Commit the public settings locally, then finish the staged host key import."""
     from github_app import validate_project_config
+    import yaml
 
-    name = "github-app.json"
-    desired = (json.dumps(settings, indent=2) + "\n").encode("utf-8")
+    name = "github-app.yaml"
+    desired = yaml.safe_dump(settings, sort_keys=False).encode("utf-8")
     path = _checkout(path)
     with _edit_lock(path):
         head = _head(path)
@@ -262,8 +264,8 @@ def commit_github_app(path, settings, *, key_installation):
         if entry:
             stored = _git(path, "cat-file", "blob", entry[1]).stdout
             try:
-                previous = validate_project_config(json.loads(stored))
-            except ValueError:
+                previous = validate_project_config(yaml.safe_load(stored))
+            except (ValueError, yaml.YAMLError):
                 previous = None
         else:
             previous = None

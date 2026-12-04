@@ -29,6 +29,7 @@ from role_evidence import archive_done, preserve_artifacts, referenced_attachmen
 
 MEMORY_TOOLSET = "hermes_kanban_memory"
 ROLE_TOOLSETS = f"hermes_kanban_role,{MEMORY_TOOLSET}"
+PLAN_TOOLSET = "hermes_kanban_planning"
 PROJECT_DOCUMENT_ACTIONS = {"workprompt-read", "workprompt-commit", "memory-read", "memory-commit"}
 ROLE_PROFILES = {"architect", "coordinator", "developer", "reviewer"}
 ARCHITECT = {"project", "document", "list", "show", "github", "previous-report",
@@ -108,7 +109,7 @@ def installed_command(*args):
 
 def app_gh(repository, *args):
     return command([sys.executable, str(Path(__file__).with_name("github_app.py")), "--config",
-                    str(hermes_home() / "kanban-workflow" / "github-app.json"), "gh", repository, *args])
+                    str(hermes_home() / "kanban-workflow" / "github-app.yaml"), "gh", repository, *args])
 
 
 def gh_api(endpoint, *, paginate=False, key=None):
@@ -792,20 +793,17 @@ def report_destination(manifest):
 
 def architect_wiki_repository(home):
     from github_app import private_file, read_project_config, valid_repo
-    from project_policy import recorded_repository
+    from project_policy import read_yaml, recorded_repository
 
     if recorded_repository(home) is not None:
         return (read_project_config(home) or {}).get("wiki_repository")
-    path = home / "kanban-workflow" / "architect-wiki.json"
+    path = home / "kanban-workflow" / "architect-wiki.yaml"
     if not path.exists() and not path.is_symlink():
         return None
     if path.parent.resolve() != path.parent:
         raise WorkflowError("Store Architect Wiki settings in the deployment's kanban-workflow directory")
-    try:
-        value = json.loads(private_file(path).read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        raise WorkflowError("Architect Wiki settings must be valid JSON") from None
-    if not isinstance(value, dict) or set(value) != {"repository"} or not valid_repo(value["repository"]):
+    value = read_yaml(private_file(path))
+    if not value or set(value) != {"repository"} or not valid_repo(value["repository"]):
         raise WorkflowError("Set the Architect Wiki repository to a GitHub owner/repo name")
     return value["repository"].lower()
 
@@ -813,7 +811,7 @@ def architect_wiki_repository(home):
 def publish_wiki_report(repository, name, content):
     from wiki_reports import publish_report
 
-    config = hermes_home() / "kanban-workflow" / "github-app.json"
+    config = hermes_home() / "kanban-workflow" / "github-app.yaml"
     return publish_report(repository, name, content, config_path=config)
 
 
@@ -838,7 +836,9 @@ def private_role_directory(home, root):
 
 
 def fresh_role_chat(role, context, instructions, env, *, toolsets, skill=None, timeout=900):
-    argv = ["hermes", "-p", role, "chat", "--in", str(context), "--toolsets", toolsets]
+    argv = ["hermes", "-p", role, "chat", "--in", str(context)]
+    if toolsets:
+        argv.extend(["--toolsets", toolsets])
     if skill:
         argv.extend(["--skills", skill])
     argv.extend(["--oneshot", "--format", "stream-json", "-q", instructions])
@@ -864,7 +864,7 @@ def fresh_role_chat(role, context, instructions, env, *, toolsets, skill=None, t
     return final["text"].strip() + "\n"
 
 
-def scheduled_chat(home, root, role, revision, instructions, env):
+def scheduled_chat(home, root, role, revision, instructions, env, *, toolsets=ROLE_TOOLSETS):
     pin_path = scheduled_revision_path(home, role)
     pending = scheduled_revision(home, role)
     if pending and pending != revision:
@@ -872,7 +872,7 @@ def scheduled_chat(home, root, role, revision, instructions, env):
                             f"Verify that it stopped before clearing {pin_path}")
     with private_role_directory(home, root) as directory:
         save(pin_path, revision)
-        content = fresh_role_chat(role, Path(directory), instructions, env, toolsets=ROLE_TOOLSETS,
+        content = fresh_role_chat(role, Path(directory), instructions, env, toolsets=toolsets,
                                   skill=f"hermes-kanban-{role}")
     pin_path.unlink()
     return content
@@ -911,7 +911,7 @@ def refresh_memory():
     return results
 
 
-def scheduled_run(role):
+def scheduled_run(role, prompt=None, *, purpose=None):
     home = hermes_home()
     root = workspace()
     from project import approved_ref, environment
@@ -950,8 +950,11 @@ def scheduled_run(role):
                "HERMES_KANBAN_APPROVED_SHA": revision}
         for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME"):
             env.pop(name, None)
-        content = scheduled_chat(home, root, role, revision, instructions[role], env)
-        if role == "coordinator":
+        if purpose == "plan":
+            content = scheduled_chat(home, root, role, revision, prompt, env, toolsets=PLAN_TOOLSET)
+        else:
+            content = scheduled_chat(home, root, role, revision, prompt or instructions[role], env)
+        if role == "coordinator" or purpose == "cards":
             if policy_and_revision()[1] != revision:
                 raise WorkflowError("The governing revision changed during the role pass; reconcile the board before rerunning")
             return {"status": "reconciled", "summary": content}

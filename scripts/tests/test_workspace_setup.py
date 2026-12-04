@@ -20,7 +20,7 @@ URL = f"https://github.com/{REPO}.git"
 BRANCH = "project/definition"
 FEATURE = f"refs/remotes/origin/{BRANCH}"
 SANDBOX = {"version": 1, "filesystem": "workspace", "network": {"enabled": False}}
-DEFAULTS = sorted([f"{role}.md" for role in workprompts.PROFILES] + ["codex-sandbox.json"])
+DEFAULTS = sorted([f"{role}.md" for role in workprompts.PROFILES] + ["codex-sandbox.yaml"])
 
 
 class WorkspaceSetupTest(unittest.TestCase):
@@ -159,8 +159,8 @@ class WorkspaceSetupTest(unittest.TestCase):
     def test_workflow_publish_only_adds_missing_files_and_retry_does_not_duplicate_commit(self):
         source = self.push_origin(feature=True)
         (source / "architect.md").write_text("Custom architect prompt\n")
-        (source / "github-app.json").write_text('{"owner_supplied":true}\n')
-        git(source, "add", "architect.md", "github-app.json")
+        (source / "github-app.yaml").write_text('{"owner_supplied":true}\n')
+        git(source, "add", "architect.md", "github-app.yaml")
         git(source, "commit", "-m", "Existing custom prompt and data")
         git(source, "push", str(self.bare), BRANCH)
         previous = git(source, "rev-parse", "HEAD")
@@ -171,7 +171,7 @@ class WorkspaceSetupTest(unittest.TestCase):
         self.assertEqual([name for name in DEFAULTS if name != "architect.md"],
                          git(self.bare, "diff", "--name-only", previous, published).splitlines())
         self.assertEqual("Custom architect prompt", git(self.bare, "show", f"{published}:architect.md"))
-        self.assertEqual('{"owner_supplied":true}', git(self.bare, "show", f"{published}:github-app.json"))
+        self.assertEqual('{"owner_supplied":true}', git(self.bare, "show", f"{published}:github-app.yaml"))
         self.assertEqual(published, git(self.workflow, "rev-parse", "HEAD"))
         self.assertEqual(self.workflow, self.publish(BRANCH))
         self.assertEqual(published, git(self.bare, "rev-parse", f"refs/heads/{BRANCH}"))

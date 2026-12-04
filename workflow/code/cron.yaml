@@ -1,0 +1,39 @@
+# Copyright (c) 2026
+jobs:
+  strategic:
+    schedule: "5 3 * * *"
+    elements:
+      plan:
+        profile: architect
+        mode: plan
+        prompts: [cron-prompts/plan.md]
+      architect-memory:
+        profile: architect
+        mode: memory
+        prompts: [cron-prompts/memory.md]
+      coordinator-memory:
+        profile: coordinator
+        mode: memory
+        prompts: [cron-prompts/memory.md]
+      developer-memory:
+        profile: developer
+        mode: memory
+        prompts: [cron-prompts/memory.md]
+      reviewer-memory:
+        profile: reviewer
+        mode: memory
+        prompts: [cron-prompts/memory.md]
+  tactical:
+    schedule: "5 */6 * * *"
+    elements:
+      cards:
+        profile: architect
+        mode: cards
+        prompts: [cron-prompts/cards.md]
+  operational:
+    schedule: "*/10 * * * *"
+    elements:
+      keep-flowing:
+        profile: coordinator
+        mode: coordinate
+        prompts: [cron-prompts/flow.md]
