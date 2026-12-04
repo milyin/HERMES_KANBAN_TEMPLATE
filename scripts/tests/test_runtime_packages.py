@@ -93,16 +93,21 @@ class RuntimePackageTest(unittest.TestCase):
 
     def test_managed_removal_preserves_unknown_and_adopts_exact_matching_assets(self):
         obsolete = self.write(self.template / "workflow/skills/developer/old.txt", b"old")
+        retired_name, retired_source = next(iter(packages.RETIRED_BUILTINS.items()))
         self.install()
         unrelated = self.write(self.skill / "personal.txt", b"local")
         contributed = self.write(self.skill / "contributed.txt", b"captured into source")
         self.write(self.template / "workflow/skills/developer/contributed.txt", contributed.read_bytes())
         obsolete.unlink()
+        (self.template / retired_source).unlink()
         self.install()
         self.assertFalse((self.skill / "old.txt").exists())
         self.assertEqual(b"local", unrelated.read_bytes())
         self.assertEqual(b"captured into source", contributed.read_bytes())
         self.assertIn(contributed.relative_to(self.home).as_posix(), packages.read_ownership(self.home))
+        self.assertFalse((self.code / retired_name).exists())
+        self.assertFalse((self.code.parent / retired_name).is_symlink())
+        self.assertNotIn((packages.CODE_ROOT / retired_name).as_posix(), packages.read_ownership(self.home))
 
     def test_unowned_destination_collision_leaves_state_untouched(self):
         self.install()

@@ -429,18 +429,6 @@ def select_github_app(workspace, home, manifest):
         config["repositories"] = ask("GitHub repositories for App publication (owner/repo, comma-separated)",
                                      ", ".join(allowed), repositories)
 
-        def wiki_repository(value):
-            if not value or value.casefold() == "none":
-                return None
-            repository = github_repo(value)
-            if repository not in config["repositories"]:
-                raise ValueError("Choose an App publication repository or enter none.")
-            return repository
-
-        wiki = ask("Architect Wiki repository (optional, enter none to clear)",
-                   defaults.get("wiki_repository", ""), wiki_repository)
-        if wiki:
-            config["wiki_repository"] = wiki
         config = validate_project_config(config)
         print(f"Install the App for the chosen repositories: https://github.com/apps/{config['slug']}/installations/new")
         print(f"In Install App, select only these repositories: {', '.join(config['repositories'])}.")

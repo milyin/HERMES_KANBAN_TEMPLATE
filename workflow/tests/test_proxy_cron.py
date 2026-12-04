@@ -106,7 +106,7 @@ jobs:
         config.write_text("jobs: {}\n")
         self.assertEqual({}, proxy_cron.effective_jobs(self.system, self.project))
 
-    def test_new_mode_can_publish_and_builtin_name_can_choose_tools_only(self):
+    def test_new_mode_can_use_project_context_and_builtin_name_can_choose_tools_only(self):
         config = self.project / "cron.yaml"
         config.write_text('''modes:
   roadmap: [hermes_kanban_plan]
@@ -123,13 +123,13 @@ jobs:
         plan = elements["plan"]
         notes = elements["coordinator-memory"]
         with patch.object(proxy_cron, "scheduled_run",
-                          return_value={"status": "reported", "report": "Saved plan"}) as run, \
+                          return_value={"status": "reconciled", "summary": "Planned work"}) as run, \
                 patch.object(proxy_cron, "private_role_directory", return_value=TemporaryDirectory()), \
                 patch.object(proxy_cron, "fresh_role_chat", return_value="Reviewed notes") as chat:
-            self.assertEqual("Saved plan", proxy_cron.run_element(plan, None, None, {}))
+            self.assertEqual("Planned work", proxy_cron.run_element(plan, None, None, {}))
             self.assertEqual("Reviewed notes", proxy_cron.run_element(notes, None, None, {}))
         run.assert_called_once_with("architect", plan["prompt"], toolsets="hermes_kanban_planning",
-                                    save_report=True, check_quota=False)
+                                    check_quota=False)
         self.assertEqual("coordinator", chat.call_args.args[0])
         self.assertEqual("hermes_kanban_memory", chat.call_args.kwargs["toolsets"])
 

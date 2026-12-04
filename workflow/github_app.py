@@ -61,8 +61,8 @@ def private_file(path):
 
 def validate_project_config(config):
     required = {"app_id", "slug", "repositories"}
-    if not isinstance(config, dict) or set(config) not in (required, required | {"wiki_repository"}):
-        raise ValueError("Project github-app.yaml accepts app_id, slug, repositories, and an optional wiki_repository")
+    if not isinstance(config, dict) or set(config) != required:
+        raise ValueError("Project github-app.yaml accepts app_id, slug, and repositories")
     app_id = config["app_id"]
     slug = config["slug"]
     allowed = config["repositories"]
@@ -75,13 +75,7 @@ def validate_project_config(config):
     repositories = sorted({repo.casefold() for repo in allowed})
     if len(repositories) != len(allowed):
         raise ValueError("List each GitHub App repository once")
-    result = {"app_id": str(app_id), "slug": slug, "repositories": repositories}
-    if "wiki_repository" in config:
-        wiki = config["wiki_repository"]
-        if not valid_repo(wiki) or wiki.casefold() not in repositories:
-            raise ValueError("The Architect Wiki repository must be in the GitHub App repository list")
-        result["wiki_repository"] = wiki.casefold()
-    return result
+    return {"app_id": str(app_id), "slug": slug, "repositories": repositories}
 
 
 def project_key_location(home, *, create_directory=False):
@@ -135,7 +129,7 @@ def read_project_config(home):
     return None if config is None else validate_project_config(config)
 
 
-def load_config(path=None, *, wiki_repository=None):
+def load_config(path=None):
     host_only()
     from project_policy import read_yaml, recorded_repository
 
@@ -147,8 +141,6 @@ def load_config(path=None, *, wiki_repository=None):
         config = read_project_config(home)
         if config is None:
             raise ValueError("The bound project workflow checkout has no github-app.yaml. See doc/GITHUB_APP.md.")
-        if wiki_repository is not None and config.get("wiki_repository") != wiki_repository.casefold():
-            raise ValueError("The requested repository is no longer configured for Architect Wiki publication")
         return {**config, "private_key": str(_project_key(home))}
     if path != default and recorded_repository(default.parent.parent) is not None:
         raise ValueError("Use github-app.yaml in the bound project workflow checkout for this deployment")

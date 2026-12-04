@@ -22,7 +22,6 @@ COMMON = {
 }
 ROLE_ACTIONS = {
     "architect": {
-        "previous-report": "Read the previous local Architect report.",
         "create": "TITLE --body TEXT --key KEY [--priority N] [--parent CARD] (parent repeatable).",
     },
     "coordinator": {

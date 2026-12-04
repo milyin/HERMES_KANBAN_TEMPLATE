@@ -23,7 +23,7 @@ from workprompts import PROFILES
 CONFIG = "cron.yaml"
 POLL_SECONDS = 300
 JOB_FIELDS = {"schedule", "enabled", "elements"}
-RUN_FLAGS = ("project_context", "save_report", "check_quota")
+RUN_FLAGS = ("project_context", "check_quota")
 ELEMENT_FIELDS = {"profile", "mode", "enabled", "prompts", "append_prompts", *RUN_FLAGS}
 
 
@@ -141,8 +141,6 @@ def effective_jobs(system, project):
                 raise ValueError(f"{where}.mode must be a name or null")
             for flag in RUN_FLAGS:
                 boolean(element[flag], f"{where}.{flag}")
-            if element["save_report"] and profile != "architect":
-                raise ValueError(f"{where}.save_report requires the architect profile")
             if boolean(element["enabled"], f"{where}.enabled") and job["enabled"]:
                 if mode is not None and mode not in modes:
                     raise ValueError(f"{where}.mode refers to an undefined mode: {mode}")
@@ -156,13 +154,7 @@ def effective_jobs(system, project):
 def run_element(element, home, root, env):
     profile, prompt, toolsets = (element[key] for key in ("profile", "prompt", "toolsets"))
     if any(element[flag] for flag in RUN_FLAGS):
-        result = scheduled_run(profile, prompt, toolsets=toolsets, save_report=element["save_report"],
-                               check_quota=element["check_quota"])
-        if result["status"] == "publication_blocked":
-            raise WorkflowError(f"Plan saved at {result['report']}. Publication blocked: {result['reason']}")
-        if result["status"] == "published":
-            return f"{result['report'].rstrip()}\n\nPublished report: {result['url']}"
-        return result.get("summary") or result["report"]
+        return scheduled_run(profile, prompt, toolsets=toolsets, check_quota=element["check_quota"])["summary"]
     with private_role_directory(home, root) as folder:
         return fresh_role_chat(profile, Path(folder), prompt, env, toolsets=toolsets, timeout=300)
 

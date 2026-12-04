@@ -10,7 +10,7 @@ The board uses the selected source checkout as its default working directory. He
 
 | Hermes profile | Work performed |
 | --- | --- |
-| `architect` | Reads approved project documents, plans technical work, files Triage cards and publishes operator reports. |
+| `architect` | Reads approved project documents, plans technical work and files Triage cards. |
 | `coordinator` | Routes existing cards, resolves or escalates blockers, checks quota, and reconciles publication, review, merge and archive. |
 | `developer` | Implements and tests the card in a dedicated Codex session. |
 | `reviewer` | Reviews the deliverable in native Hermes with a fixed model configured on the profile. |

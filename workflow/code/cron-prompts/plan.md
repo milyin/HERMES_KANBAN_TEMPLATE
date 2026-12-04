@@ -1,5 +1,5 @@
 <!-- Copyright (c) 2026 -->
 
-Read the approved project goals and governing documents, the previous Architect report, and current evidence from the board and repositories. Use `hermes_kanban_plan` to gather evidence.
+Read the approved project goals and governing documents, durable planning decisions in project memory, and current evidence from the board and repositories. Use `hermes_kanban_plan` to gather evidence.
 
-Return a Markdown plan for the operator and the next tactical passes. State the current situation, priorities and their rationale, likely dependencies, and decisions that need operator input. Cite the evidence behind significant changes in direction.
+Identify the next priorities, their rationale and dependencies, and decisions that need operator input. Cite the evidence behind significant changes in direction. Record durable priorities and decisions in project memory for later passes.

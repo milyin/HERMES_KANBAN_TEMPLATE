@@ -12,9 +12,10 @@ import unicodedata
 
 WORKFLOW_FILES = (
     "codex_session.py", "repository.py", "kanban.py", "github_app.py", "roles.py", "role_evidence.py",
-    "publication.py", "wiki_reports.py", "references.py", "components.py", "worker_sandbox.py",
+    "publication.py", "references.py", "components.py", "worker_sandbox.py",
 )
 PROJECT_FILES = ("project.py", "project_policy.py", "workprompts.py")
+RETIRED_BUILTINS = {"wiki_reports.py": "workflow/wiki_reports.py"}
 ROLES = {
     "developer": "Runs Codex for Kanban development tasks.",
     "reviewer": "Independently reviews Kanban deliverables.",
@@ -24,7 +25,7 @@ ROLES = {
 CODE_ROOT = Path("kanban-workflow/code")
 OWNERSHIP_FILE = Path("kanban-workflow/runtime-packages.json")
 BUILTINS = {**{name: f"workflow/{name}" for name in WORKFLOW_FILES},
-            **{name: f"scripts/{name}" for name in PROJECT_FILES}}
+            **{name: f"scripts/{name}" for name in PROJECT_FILES}, **RETIRED_BUILTINS}
 SKILL_ROOTS = {role: Path(f"profiles/{role}/skills/hermes-kanban-{role}") for role in ROLES}
 
 
@@ -199,6 +200,8 @@ def prepare(template, home):
 
     for name, source in BUILTINS.items():
         path = template / source
+        if name in RETIRED_BUILTINS and info(path) is None:
+            continue
         check_parents(template, path)
         add(CODE_ROOT / name, path, read_file(path))
     for source_root, destination in ((template / "workflow/code", CODE_ROOT), *(
@@ -225,6 +228,9 @@ def verify_destinations(plan):
         if relative not in plan.claimed and value != plan.files[relative]:
             raise ValueError(f"The managed package would replace an unowned file at {path}")
     for name in BUILTINS:
+        canonical = (CODE_ROOT / name).as_posix()
+        if canonical not in plan.sources and canonical not in plan.claimed and name not in plan.legacy_aliases:
+            continue
         alias = plan.home / CODE_ROOT.parent / name
         check_parents(plan.home, alias)
         if info(alias) is None:
@@ -244,6 +250,11 @@ def deploy(plan):
         write_atomic(plan.home / relative, content, mode)
     for name in BUILTINS:
         alias = plan.home / CODE_ROOT.parent / name
+        canonical = (CODE_ROOT / name).as_posix()
+        if canonical not in plan.sources:
+            if canonical in plan.claimed or name in plan.legacy_aliases:
+                alias.unlink(missing_ok=True)
+            continue
         target = Path("code") / name
         if alias.is_symlink() and alias.readlink() == target:
             continue

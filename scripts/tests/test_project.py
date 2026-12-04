@@ -295,8 +295,7 @@ class InstallerWizardTest(unittest.TestCase):
 
 
 class GitHubAppWizardTest(unittest.TestCase):
-    settings = {"app_id": "123", "slug": "original-app", "repositories": ["example/workspace"],
-                "wiki_repository": "example/workspace"}
+    settings = {"app_id": "123", "slug": "original-app", "repositories": ["example/workspace"]}
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -347,18 +346,17 @@ class GitHubAppWizardTest(unittest.TestCase):
         validate.assert_not_called()
         self.assertIn("publication is unavailable", output)
 
-    def test_configure_keeps_known_app_and_key_and_can_clear_wiki(self):
-        prompt, save, validate, _ = self.choose(("configure", "", "", "", "none", ""),
+    def test_configure_keeps_known_app_and_key(self):
+        prompt, save, validate, _ = self.choose(("configure", "", "", "", ""),
                                                 current=self.settings, has_key=True)
         self.assertIn("[original-app]", prompt.call_args_list[2].args[0])
         self.assertIn("[example/workspace]", prompt.call_args_list[3].args[0])
-        self.assertIn("[example/workspace]", prompt.call_args_list[4].args[0])
-        expected = {key: value for key, value in self.settings.items() if key != "wiki_repository"}
-        save.assert_called_once_with(self.home, expected, key_path=None, key_only=False)
+        self.assertIn("PEM path", prompt.call_args_list[4].args[0])
+        save.assert_called_once_with(self.home, self.settings, key_path=None, key_only=False)
         validate.assert_not_called()
 
     def test_replacing_configured_app_without_its_own_pem_skips_change(self):
-        _, save, validate, output = self.choose(("configure", "999", "another-app", "", "", ""),
+        _, save, validate, output = self.choose(("configure", "999", "another-app", "", ""),
                                                  current=self.settings, has_key=True)
         self.assertIn("A different App ID requires its own PEM", output)
         save.assert_not_called()
@@ -371,7 +369,7 @@ class GitHubAppWizardTest(unittest.TestCase):
         out, err = StringIO(), StringIO()
         with patch.object(install, "read_project_config", side_effect=ValueError("Invalid JSON")), \
                 patch.object(install, "configure_github_app") as save, \
-                patch("builtins.input", side_effect=("configure", "456", "new-app", "", "", "")) as prompt, \
+                patch("builtins.input", side_effect=("configure", "456", "new-app", "", "")) as prompt, \
                 redirect_stdout(out), redirect_stderr(err):
             install.select_github_app(self.workspace, self.home, None)
         self.assertIn("Invalid JSON", err.getvalue())
@@ -382,13 +380,13 @@ class GitHubAppWizardTest(unittest.TestCase):
         self.assertEqual("Existing key fixture", self.host_key.read_text())
 
     def test_reconfiguring_same_app_accepts_a_new_pem(self):
-        _, save, validate, _ = self.choose(("configure", "", "", "", "", str(self.pem)),
+        _, save, validate, _ = self.choose(("configure", "", "", "", str(self.pem)),
                                            current=self.settings, has_key=True)
         validate.assert_called_once_with(self.pem)
         save.assert_called_once_with(self.home, self.settings, key_path=self.pem, key_only=False)
 
     def test_create_guides_browser_steps_and_saves_metadata_when_key_is_deferred(self):
-        prompt, save, validate, output = self.choose(("create", "456", "new-app", "", "", ""), manifest=MANIFEST)
+        prompt, save, validate, output = self.choose(("create", "456", "new-app", "", ""), manifest=MANIFEST)
         self.assertIn("[example/component-fork, example/workspace]", prompt.call_args_list[3].args[0])
         self.assertIn("https://github.com/settings/apps/new", output)
         self.assertIn("Contents and Pull requests read/write", output)
@@ -402,7 +400,7 @@ class GitHubAppWizardTest(unittest.TestCase):
                                      key_path=None, key_only=False)
 
     def test_plain_setup_suggests_github_origin(self):
-        prompt, save, _, _ = self.choose(("configure", "456", "new-app", "", "", ""))
+        prompt, save, _, _ = self.choose(("configure", "456", "new-app", "", ""))
         self.assertIn("[example/workspace]", prompt.call_args_list[3].args[0])
         save.assert_called_once()
 

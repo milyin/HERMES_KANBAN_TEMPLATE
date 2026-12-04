@@ -80,9 +80,9 @@ class ProjectMigrationTest(unittest.TestCase):
 
     def test_adopts_separate_trusted_policy_and_preserves_local_identity(self):
         command = self.mock_registration()
-        evidence = self.home / "project-state" / self.settings["slug"] / "architect-reports" / "existing.md"
+        evidence = self.home / "project-state" / self.settings["slug"] / "notes" / "existing.md"
         evidence.parent.mkdir(parents=True)
-        evidence.write_bytes(b"Current report\n")
+        evidence.write_bytes(b"Current notes\n")
         status = git(self.workspace, "status", "--porcelain=v1")
         self.assertEqual(self.project_id, project.migrate_workspace(self.workspace, self.ref))
         self.assertIsNone(project.plain_workspace(self.workspace))
@@ -92,7 +92,7 @@ class ProjectMigrationTest(unittest.TestCase):
         self.assertEqual(self.working_revision, git(self.workspace, "rev-parse", "HEAD"))
         self.assertEqual(status, git(self.workspace, "status", "--porcelain=v1"))
         self.assertEqual("default", project.configured_board(self.workspace))
-        self.assertEqual(b"Current report\n", evidence.read_bytes())
+        self.assertEqual(b"Current notes\n", evidence.read_bytes())
         self.assertEqual(self.settings, project.project_adoption(self.home)["previous_settings"])
         self.assertEqual(self.project_id, project.migrate_workspace(self.workspace, self.ref))
         self.assertEqual(1, len([item for item in command.call_args_list if item.args[1] == "project"]))

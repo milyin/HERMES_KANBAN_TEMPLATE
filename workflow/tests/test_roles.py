@@ -2,7 +2,6 @@
 # Copyright (c) 2026
 
 from contextlib import nullcontext, redirect_stdout
-from hashlib import sha256
 from io import StringIO
 import os
 from pathlib import Path
@@ -46,14 +45,8 @@ def reviewed_card():
     }
 
 
-def wiki_settings(home, repository):
-    roles.save(home / "kanban-workflow/architect-wiki.yaml", {"repository": repository})
-
-
-def project_app_settings(path, repository="example/shared", *, slug="workflow-app", wiki=True):
+def project_app_settings(path, repository="example/shared", *, slug="workflow-app"):
     settings = {"app_id": "123", "slug": slug, "repositories": [repository]}
-    if wiki:
-        settings["wiki_repository"] = repository
     roles.save(path, settings)
 
 
@@ -73,22 +66,21 @@ class RolesTest(unittest.TestCase):
         gettempdir.start()
         self.addCleanup(gettempdir.stop)
 
-    def test_scheduled_plain_architect_prints_local_report_for_cron(self):
+    def test_scheduled_architect_prints_summary_for_cron(self):
         output = StringIO()
-        report = {"status": "reported", "path": "/test/Architect.md", "report": "# Architecture report\n"}
+        summary = {"status": "reconciled", "summary": "# Architecture plan\n"}
         with patch.object(sys, "argv", ["roles.py", "run", "architect"]), \
                 patch.dict(os.environ), patch.object(roles, "hermes_home", return_value=Path("/test/runtime")), \
-                patch.object(roles, "scheduled_run", return_value=report) as run, redirect_stdout(output):
+                patch.object(roles, "scheduled_run", return_value=summary) as run, redirect_stdout(output):
             self.assertEqual(0, roles.main())
         run.assert_called_once_with("architect")
-        self.assertEqual("# Architecture report\n", output.getvalue())
+        self.assertEqual("# Architecture plan\n", output.getvalue())
 
     def test_role_boundaries(self):
         for role, arguments in [
             ("coordinator", ["create", "work", "--body", "scope", "--key", "scope"]),
             ("architect", ["dispatch"]),
             ("architect", ["merge", "t_a", URL, "--method", "squash"]),
-            ("architect", ["retry-report", "Architect-20261203T120000Z.md"]),
             ("coordinator", ["run", "architect"]),
         ]:
             with self.subTest(role=role, action=arguments[0]):
@@ -220,7 +212,7 @@ class RolesTest(unittest.TestCase):
                         roles.inspect_release(policy, URL, HEAD, merged=False)
         api.assert_not_called()
 
-    def test_plain_repository_plans_from_committed_agents_and_keeps_reports_locally(self):
+    def test_plain_repository_plans_from_committed_agents(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary).resolve() / "source"
             root.mkdir()
@@ -235,166 +227,14 @@ class RolesTest(unittest.TestCase):
                 roles.save(home / project.PLAIN_REPOSITORY_FILE, {"slug": "source", "name": "Source", "board": "default",
                                                                   "evidence_repositories": ["example/shared"]})
             with patch.object(roles, "hermes_home", return_value=home), \
-                    patch.object(roles, "command", return_value='{"type":"result","exit_code":0,"text":"Plan"}'), \
-                    patch.object(roles, "publish_wiki_report") as publisher:
+                    patch.object(roles, "command", return_value='{"type":"result","exit_code":0,"text":"Plan"}'):
                 settings, revision = roles.policy_and_revision()
                 self.assertEqual(["AGENTS.md"], settings["authoritative_docs"])
                 self.assertNotIn("url", settings["workspace"])
                 self.assertEqual("Review the parser first.\n",
                                  roles.project_document(SimpleNamespace(path="AGENTS.md"))["text"])
-                report = roles.scheduled_run("architect")
-                self.assertEqual("reported", report["status"])
-                self.assertIn(revision, Path(report["path"]).read_text())
-                self.assertFalse(Path(report["path"]).with_suffix(".json").exists())
-                self.assertEqual(report["report"], roles.previous_report()["report"])
-                with self.assertRaisesRegex(WorkflowError, "Wiki publication is disabled"):
-                    roles.retry_report(Path(report["path"]).name)
-                publisher.assert_not_called()
-
-    def test_scheduled_plain_architect_saves_exact_wiki_report_before_app_and_retries(self):
-        manifest = {"mode": "repository", "slug": "source", "workspace": {"url": "example/source"}}
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary).resolve() / "source"
-            root.mkdir()
-            with project.installation_lock(root, external=True) as home:
-                project.bind_workspace(root, home)
-            app_settings = bound_app_settings(home)
-            project_app_settings(app_settings, "Example/Shared")
-            current = (manifest, HEAD)
-            url = "https://github.com/example/shared/wiki/Architect-20261203T120000Z"
-
-            def policy():
-                return current
-
-            def publish(repository, name, content, *, config_path):
-                self.assertEqual("example/shared", repository)
-                self.assertEqual(home / "kanban-workflow/github-app.yaml", config_path)
-                path = roles.report_directory(manifest) / name
-                self.assertEqual(content, path.read_bytes())
-                self.assertEqual({"destination": {"wiki_repository": repository}, "revision": HEAD,
-                                  "sha256": sha256(content).hexdigest()}, roles.load(path.with_suffix(".json")))
-                raise ValueError("GitHub App repository unavailable")
-
-            publisher = Mock(side_effect=publish)
-            with patch.dict(sys.modules, {"wiki_reports": SimpleNamespace(publish_report=publisher)}), \
-                    patch.object(roles, "hermes_home", return_value=home), \
-                    patch.object(roles, "policy_and_revision", side_effect=policy), \
-                    patch.object(roles, "command", return_value='{"type":"result","exit_code":0,"text":"Plan"}') as launch, \
-                    patch.object(roles, "git", return_value=HEAD) as git:
-                report = roles.scheduled_run("architect")
-                self.assertEqual("publication_blocked", report["status"])
-                self.assertIn("App repository unavailable", report["reason"])
-                path = Path(report["report"])
-                original = path.read_bytes()
-                expected = f"Repository revision `{HEAD}`\n\nPlan\n".encode()
-                self.assertEqual(expected, original)
-                publisher.side_effect = None
-                publisher.return_value = url
-
-                project_app_settings(app_settings, "example/other")
-                current = (manifest, OLD_HEAD)
-                with self.assertRaisesRegex(WorkflowError, "receipt for the configured destination"):
-                    roles.retry_report(path.name)
-                project_app_settings(app_settings)
-                path.write_bytes(b"edited")
-                with self.assertRaisesRegex(WorkflowError, "bytes do not match"):
-                    roles.retry_report(path.name)
-                path.write_bytes(original)
-                git.return_value = OLD_HEAD
-                with self.assertRaisesRegex(WorkflowError, "trusted ancestor"):
-                    roles.retry_report(path.name)
-                publisher.assert_called_once()
-                git.return_value = HEAD
-                self.assertEqual({"status": "published", "url": url}, roles.retry_report(path.name))
-                git.assert_called_with(root, "merge-base", HEAD, OLD_HEAD)
-                self.assertEqual(publisher.call_args_list[0], publisher.call_args_list[1])
-                launch.assert_called_once()
-
-    def test_scheduled_plain_architect_keeps_report_when_wiki_opt_in_is_revoked(self):
-        plain = {"mode": "repository", "slug": "source", "workspace": {}}
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary).resolve() / "source"
-            root.mkdir()
-            with project.installation_lock(root, external=True) as home:
-                project.bind_workspace(root, home)
-            app_settings = bound_app_settings(home)
-
-            def launch(*args, **kwargs):
-                app_settings.unlink()
-                return '{"type":"result","exit_code":0,"text":"Plan"}'
-
-            with patch.object(roles, "hermes_home", return_value=home), \
-                    patch.object(roles, "policy_and_revision", return_value=(plain, HEAD)), \
-                    patch.object(roles, "command", side_effect=launch), \
-                    patch.object(roles, "publish_wiki_report") as publisher:
-                result = roles.scheduled_run("architect")
-                self.assertEqual("publication_blocked", result["status"])
-                self.assertIn("wiki destination changed", result["reason"])
-                self.assertIn("Plan", Path(result["report"]).read_text())
-                publisher.assert_not_called()
-
-    def test_manifest_wiki_opt_in_replaces_branch_publisher_and_retry_never_redirects(self):
-        manifest = {**MANIFEST, "slug": "example", "report_path": "reports",
-                    "workspace": {**MANIFEST["workspace"], "base_branch": "develop"}}
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary).resolve() / "source"
-            root.mkdir()
-            with project.installation_lock(root, external=True) as home:
-                project.bind_workspace(root, home)
-            wiki_settings(home, "docs/reports")
-            url = "https://github.com/docs/reports/wiki/page"
-            branch = Mock()
-            with patch.dict(sys.modules, {"publication": SimpleNamespace(publish_report=branch)}), \
-                    patch.object(project, "approved_ref", return_value="refs/remotes/origin/main"), \
-                    patch.object(roles, "hermes_home", return_value=home), \
-                    patch.object(roles, "policy_and_revision", return_value=(manifest, HEAD)), \
-                    patch.object(roles, "git", side_effect=["https://github.com/example/project.git", "", HEAD]), \
-                    patch.object(roles, "command", return_value='{"type":"result","exit_code":0,"text":"Plan"}') as launch, \
-                    patch.object(roles, "publish_wiki_report", return_value=url) as wiki:
-                report = roles.scheduled_run("architect")
-                self.assertEqual("published", report["status"])
-                self.assertEqual(url, report["url"])
-                self.assertIn(f"https://github.com/example/project/commit/{HEAD}", report["report"])
-                name = wiki.call_args.args[1]
-                self.assertEqual(("docs/reports", name, report["report"].encode()), wiki.call_args.args)
-                self.assertEqual({"status": "published", "url": url}, roles.retry_report(name))
-                self.assertEqual(wiki.call_args_list[0], wiki.call_args_list[1])
-                (home / "kanban-workflow/architect-wiki.yaml").unlink()
-                with self.assertRaisesRegex(WorkflowError, "receipt for the configured destination"):
-                    roles.retry_report(name)
-                self.assertEqual(2, wiki.call_count)
-                branch.assert_not_called()
-                launch.assert_called_once()
-
-    def test_wiki_opt_in_requires_private_host_file_and_owner_repository(self):
-        with TemporaryDirectory() as temporary:
-            home = Path(temporary).resolve()
-            self.assertIsNone(roles.architect_wiki_repository(home))
-            wiki_settings(home, "https://github.com/docs/reports")
-            with self.assertRaisesRegex(WorkflowError, "GitHub owner/repo"):
-                roles.architect_wiki_repository(home)
-            wiki_settings(home, "docs/reports")
-            path = home / "kanban-workflow/architect-wiki.yaml"
-            path.chmod(0o644)
-            with self.assertRaisesRegex(ValueError, "operator with mode 0600"):
-                roles.architect_wiki_repository(home)
-
-    def test_bound_wiki_reads_live_app_settings_without_falling_back_to_legacy(self):
-        with TemporaryDirectory() as temporary:
-            home = Path(temporary).resolve() / ".hermes-local"
-            wiki_settings(home, "legacy/wiki")
-            self.assertEqual("legacy/wiki", roles.architect_wiki_repository(home))
-            path = bound_app_settings(home)
-            self.assertEqual("example/shared", roles.architect_wiki_repository(home))
-            project_app_settings(path, "Example/Other")
-            self.assertEqual("example/other", roles.architect_wiki_repository(home))
-            project_app_settings(path, wiki=False)
-            self.assertIsNone(roles.architect_wiki_repository(home))
-            path.write_text("{", encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "valid YAML"):
-                roles.architect_wiki_repository(home)
-            path.unlink()
-            self.assertIsNone(roles.architect_wiki_repository(home))
+                self.assertEqual({"status": "reconciled", "summary": "Plan\n"},
+                                 roles.scheduled_run("architect"))
 
     def test_app_only_project_settings_keep_the_default_worker_sandbox(self):
         import kanban
@@ -536,23 +376,6 @@ class RolesTest(unittest.TestCase):
                     patch.object(sys, "argv", ["roles.py", "--role", "coordinator", "project"]), \
                     patch.object(roles, "perform", side_effect=scoped_action), redirect_stdout(StringIO()):
                 self.assertEqual(0, roles.main())
-
-    def test_report_retry_reuses_approved_ancestor_and_preserves_exact_bytes(self):
-        manifest = {**MANIFEST, "slug": "example", "report_path": "reports",
-                    "workspace": {**MANIFEST["workspace"], "base_branch": "develop"}}
-        name = "Architect-20261201T120000Z.md"
-        publish = Mock(return_value="https://github.com/example/project/blob/sha/reports/report.md")
-        metadata = {"revision": OLD_HEAD, "destination": roles.report_destination(manifest)}
-        with TemporaryDirectory() as temporary, \
-                patch.object(roles, "hermes_home", return_value=Path(temporary).resolve()), \
-                patch.object(roles, "lock", return_value=nullcontext(object())), \
-                patch.dict(sys.modules, {"publication": SimpleNamespace(publish_report=publish)}), \
-                patch.object(roles, "policy_and_revision", return_value=(manifest, HEAD)), \
-                patch.object(roles, "git", return_value=OLD_HEAD), \
-                patch.object(roles, "load", return_value=metadata), \
-                patch.object(Path, "read_bytes", return_value=b"saved report\\n"):
-            self.assertEqual(roles.retry_report(name)["status"], "published")
-        publish.assert_called_once_with(manifest, OLD_HEAD, name, b"saved report\\n")
 
     def test_retarget_changes_only_app_draft_base_after_verified_merge(self):
         parent = {"card": "t_b", "pr_url": URL.replace("42", "41"), "head_sha": OLD_HEAD, "branch": "kanban/t_b"}

@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from runtime_packages import CODE_ROOT, SKILL_ROOTS, managed_source, save_state
+from runtime_packages import CODE_ROOT, RETIRED_BUILTINS, SKILL_ROOTS, managed_source, save_state
 from runtime_sources import capture_runtime
 from template_update import PENDING_REF, SOURCE_REF, verify_runtime_capture
 
@@ -92,6 +92,31 @@ class RuntimeSourcesTest(unittest.TestCase):
                      "kanban/kanban.db", "kanban-workflow/default-codex-model", "obsolete.py"):
             write(self.home, name, "host state")
         self.assertEqual(self.baseline, self.capture())
+
+    def test_retired_builtin_captures_local_edits_and_allows_refresh_retry(self):
+        name, source = next(iter(RETIRED_BUILTINS.items()))
+        self.commit_baseline({source: "old module\n"})
+        canonical = CODE_ROOT / name
+        files = self.managed_layout(extra=(canonical,))
+        target = write(self.home, canonical, "old module\n")
+        alias = self.home / CODE_ROOT.parent / name
+        alias.symlink_to(Path("code") / name)
+        self.assertEqual(self.baseline, self.capture())
+
+        target.write_text("local module edit\n")
+        captured = self.capture()
+        self.assertEqual("local module edit", git(self.template, "show", f"{captured}:{source}"))
+        with self.assertRaisesRegex(ValueError, "missing"):
+            target.unlink()
+            self.capture()
+
+        alias.unlink()
+        del files[canonical.as_posix()]
+        save_state(self.home, files, ())
+        git(self.template, "rm", "--", source)
+        git(self.template, "commit", "-m", "Retire managed module")
+        pending = git(self.template, "rev-parse", "HEAD")
+        self.assertEqual(self.baseline, capture_runtime(self.template, self.home, self.baseline, also_installed=pending))
 
     def test_capture_is_allowlisted_and_does_not_change_refs_worktree_or_index(self):
         write(self.home, self.runtime_roles, "local scheduled role edit\n")
