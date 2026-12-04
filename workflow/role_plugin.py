@@ -5,6 +5,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 
@@ -92,14 +93,16 @@ def register(context):
                str(home / "kanban-workflow" / "roles.py"), "--role", role]
     actions = COMMON | ROLE_ACTIONS[role] if role in ROLE_ACTIONS else {}
 
-    def invoke(action, arguments=(), *, data=None):
+    def run_json(argv, *, data=None, timeout=360):
         source = {"stdin": subprocess.DEVNULL} if data is None else {"input": json.dumps(data, ensure_ascii=False)}
         try:
-            result = subprocess.run([*command, action, *arguments], cwd=home, **source,
-                                    capture_output=True, text=True, timeout=360)
+            result = subprocess.run(argv, cwd=home, **source, capture_output=True, text=True, timeout=timeout)
             return json.loads(result.stdout)
         except (ValueError, OSError, subprocess.SubprocessError):
             return {"status": "blocked", "reason": "The workflow operation did not return valid JSON"}
+
+    def invoke(action, arguments=(), *, data=None):
+        return run_json([*command, action, *arguments], data=data)
 
     def read_document(document):
         value = invoke(f"{document}-read")
@@ -144,6 +147,39 @@ def register(context):
         "Keep secrets, personal details, and card status out of the notes."
     ), toolset=MEMORY_TOOLSET)
     context.register_hook("pre_llm_call", load_workprompt)
+
+    if role == "developer":
+        def verify_review_references(tool_name="", args=None, **_):
+            if tool_name != "kanban_request_review":
+                return
+            card = os.environ.get("HERMES_KANBAN_TASK", "")
+            run = os.environ.get("HERMES_KANBAN_RUN_ID", "")
+            board = os.environ.get("HERMES_KANBAN_BOARD", "")
+            arguments = args or {}
+            if (not re.fullmatch(r"t_[0-9a-f]+", card) or not re.fullmatch(r"[1-9][0-9]*", run)
+                    or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", board)
+                    or arguments.get("task_id") not in (None, card)
+                    or arguments.get("board") not in (None, board)):
+                return
+            runtime = home / "kanban-workflow"
+            path = runtime / "cards" / board / card / "runs" / run / "result.json"
+            try:
+                saved = json.loads(path.read_text())
+            except FileNotFoundError:
+                return
+            except (OSError, ValueError):
+                return {"action": "block", "message": "Could not read the Developer's saved handoff"}
+            writeback = saved.get("references_writeback", {})
+            if writeback.get("status") not in {"pending", "failed"}:
+                return
+            result = run_json([command[0], str(runtime / "kanban.py"), "references", card, run, "--board", board],
+                              timeout=20)
+            receipt = result.get("references_writeback", {})
+            if receipt.get("status") != "verified":
+                reason = receipt.get("reason") or result.get("reason") or "No verification receipt"
+                return {"action": "block", "message": f"Could not record the verified PR links. {reason}"}
+
+        context.register_hook("pre_tool_call", verify_review_references)
 
     if role == "reviewer":
         def finish_review(task_id, run_id, **_):

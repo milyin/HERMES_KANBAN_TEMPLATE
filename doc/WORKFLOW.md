@@ -56,11 +56,11 @@ A live connection lets the operator watch, steer, or continue the conversation i
 
 ## Handoff and review
 
-In a project deployment, Codex calls `github_app_publish` during the Developer run to open or update draft PRs for the tested commits. The launcher records their verified links in References, and the Developer calls native `kanban_request_review` with the handoff. The Reviewer checks every published head and uses native `kanban_request_changes` to return a revision directly to the Developer. Reviewer completion marks the accepted drafts ready for the human operator.
+In a project deployment, Codex calls `github_app_publish` during the Developer run to open or update draft PRs for the tested commits. The launcher returns the verified links. The Developer’s native `kanban_request_review` records them in References before handing the card to the Reviewer. The Reviewer checks every published head and uses native `kanban_request_changes` to return a revision directly to the Developer. Reviewer completion marks the accepted drafts ready for the human operator.
 
 A coordinator merge requires authorization for the repository and final branch, current human approval for the exact reviewed head, mergeability and passing checks. A verified merge conflict on a Done card can be returned to its Developer with `rework-conflict`. After merge, the Coordinator verifies that each accepted PR landed on its intended final branch before archiving the card. An operator merge follows the same archive reconciliation. Genuinely local deliverables can finish at review with their evidence attached.
 
-If publication succeeds but References writeback fails, retry the writeback from the saved handoff. Preserve the existing card body, operator edits, session command and run evidence.
+If publication succeeds but References writeback fails, retry the native review handoff using the saved result. The operator’s `references` command can also restore the links from that result. Preserve the existing card body, operator edits, session command and run evidence.
 
 For standalone deployments, the launcher returns the final evidence and relevant decisions from the operator’s conversation to the developer. The developer summarizes them in `kanban_request_review` with `reviewer="reviewer"`. For a PR, the launcher verifies the open PR and its final head commit and reports CI status for that revision. Pending CI is recorded in the handoff. For other tasks, the handoff identifies the deliverable and how to verify it. If the requested result is missing or intended changes exist only locally, the developer blocks with a concrete reason.
 

@@ -103,6 +103,53 @@ class WorkpromptRuntimeTest(unittest.TestCase):
             complete(task_id="t_a", run_id=2)
             self.assertEqual(["--role", "reviewer", "finish-review", "t_a", "2"], run.call_args.args[0][-5:])
 
+    def test_developer_records_pending_references_before_reviewing_its_card(self):
+        before_review = self.plugin("developer").hooks["pre_tool_call"]
+        result_path = self.runtime / "kanban-workflow/cards/default/t_a/runs/2/result.json"
+        kanban.save(result_path, {"status": "ready", "references_writeback": {"status": "pending"}})
+        worker = {"HERMES_KANBAN_TASK": "t_a", "HERMES_KANBAN_RUN_ID": "2", "HERMES_KANBAN_BOARD": "default"}
+        with patch.dict(os.environ, worker), patch.object(role_plugin.subprocess, "run") as run:
+            before_review(tool_name="terminal")
+            before_review(tool_name="kanban_request_review", args={"task_id": "t_b"})
+            run.assert_not_called()
+            run.return_value.stdout = '{"references_writeback":{"status":"failed","reason":"Card moved"}}'
+            blocked = before_review(tool_name="kanban_request_review", args={})
+            self.assertEqual("block", blocked["action"])
+            self.assertIn("Card moved", blocked["message"])
+            run.return_value.stdout = '{"references_writeback":{"status":"verified"}}'
+            self.assertIsNone(before_review(tool_name="kanban_request_review", args={}))
+            self.assertEqual(["references", "t_a", "2", "--board", "default"], run.call_args.args[0][-5:])
+
+    @unittest.skipUnless(os.environ.get("TEST_HERMES_PROJECT_CLI") == "1", "requires native Hermes")
+    def test_developer_hook_writes_references_on_a_native_board(self):
+        from hermes_cli import kanban_db as board, kanban_db_connect
+
+        home = self.runtime
+        database = home / "kanban.db"
+        workspace = home / "fixture-workspace"
+        workspace.mkdir()
+        env = {"HERMES_HOME": str(home), "HERMES_KANBAN_HOME": str(home), "HERMES_ENABLE_PROJECT_PLUGINS": "0",
+               "HERMES_KANBAN_BOARD": "default", "HERMES_KANBAN_DB": str(database)}
+        with patch.dict(os.environ, env), kanban_db_connect.connect_closing(db_path=database) as connection:
+            card = board.create_task(connection, title="Fixture development card", body="Keep this specification.",
+                                     assignee="developer", workspace_kind="scratch", workspace_path=str(workspace))
+            run = board.claim_task(connection, card).current_run_id
+            result_path = home / f"kanban-workflow/cards/default/{card}/runs/{run}/result.json"
+            url = "https://github.com/example/project/pull/42"
+            sha = "a" * 40
+            kanban.save(result_path, {"status": "ready", "metadata": {
+                "pull_requests": [{"pr_url": url, "head_sha": sha, "published_head_sha": sha}],
+            }, "references_writeback": {"status": "pending", "urls": [url]}})
+            before_review = self.plugin("developer").hooks["pre_tool_call"]
+            with patch.dict(os.environ, {"HERMES_KANBAN_TASK": card, "HERMES_KANBAN_RUN_ID": str(run)}):
+                self.assertIsNone(before_review(tool_name="kanban_request_review", args={"reviewer": "reviewer"}))
+                self.assertEqual("verified", kanban.load(result_path)["references_writeback"]["status"])
+                self.assertIn(f"Keep this specification.\n\n## References\n\n- <{url}>",
+                              board.get_task(connection, card).body)
+                self.assertTrue(board.request_review(connection, card, reviewer="reviewer", summary="Fixture verified",
+                                                     expected_run_id=run))
+                self.assertEqual("review", board.get_task(connection, card).status)
+
     def test_all_profiles_get_current_committed_context_under_the_managed_rules(self):
         for role in workprompts.PROFILES:
             with self.subTest(role=role):
@@ -127,7 +174,7 @@ class WorkpromptRuntimeTest(unittest.TestCase):
                         self.assertEqual("blocked", json.loads(planning["handler"]({"action": "create"}))["status"])
                 else:
                     self.assertEqual({role_plugin.WORKPROMPT, role_plugin.MEMORY}, set(plugin.tools))
-                    self.assertNotIn("pre_tool_call", plugin.hooks)
+                    self.assertEqual(role == "developer", "pre_tool_call" in plugin.hooks)
 
     def test_role_can_commit_its_own_workprompt_and_next_turn_gets_it(self):
         plugin = self.plugin("coordinator")

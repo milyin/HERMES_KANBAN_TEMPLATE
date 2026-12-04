@@ -105,6 +105,13 @@ class GitHubAppTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "outside the worker"):
                 github_app.load_config("/nonexistent/config")
 
+    def test_publication_callback_accepts_the_developer_terminal_environment(self):
+        with patch.dict(os.environ, {"HERMES_DELEGATED_CHILD_CONTEXT": "/project/.hermes-local"}):
+            with github_app.app_callback():
+                github_app.host_only()
+            with self.assertRaisesRegex(ValueError, "outside the worker"):
+                github_app.host_only()
+
     def test_github_cli_receives_only_app_authentication(self):
         personal = {
             "GH_TOKEN": "personal", "GITHUB_TOKEN": "personal2", "GH_CONFIG_DIR": "/personal",

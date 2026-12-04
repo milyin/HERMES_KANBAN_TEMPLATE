@@ -45,15 +45,15 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def host_only():
-    if os.environ.get("HERMES_DELEGATED_CHILD_CONTEXT") or (
-        os.environ.get("HERMES_KANBAN_TASK") and not APP_CALLBACK.get()
+    if not APP_CALLBACK.get() and (
+        os.environ.get("HERMES_DELEGATED_CHILD_CONTEXT") or os.environ.get("HERMES_KANBAN_TASK")
     ):
         raise ValueError("GitHub App publication must run from the project host outside the worker")
 
 
 @contextmanager
 def app_callback():
-    """Use App credentials in a trusted launcher or review callback."""
+    """Allow App authentication while the launcher or reviewer handles its verified PR."""
     state = APP_CALLBACK.set(True)
     try:
         yield
