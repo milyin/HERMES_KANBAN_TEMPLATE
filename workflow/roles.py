@@ -199,6 +199,10 @@ def latest_review(card, *, require_done=True):
     return normalized
 
 
+def handoff_pr_url(item):
+    return item.get("pr_url") or item.get("url")
+
+
 def all_reviewed_prs(card, *, allow_stacked=False, require_done=True):
     inputs = latest_review(card, require_done=require_done)
     handoff = developer_handoff(card)
@@ -210,8 +214,8 @@ def all_reviewed_prs(card, *, allow_stacked=False, require_done=True):
         item.get("stack_parent") and not item.get("stack_retargeted") for item in stack_evidence
     ):
         raise WorkflowError("The dependent PR requires a new developer handoff and review against its final branch")
-    expected = {item["pr_url"].rstrip("/").lower(): item.get("head_sha")
-                for item in metadata.get("pull_requests", []) if item.get("pr_url")}
+    expected = {url.rstrip("/").lower(): item.get("head_sha")
+                for item in metadata.get("pull_requests", []) if (url := handoff_pr_url(item))}
     if metadata.get("pr_url"):
         expected[metadata["pr_url"].rstrip("/").lower()] = metadata.get("head_sha")
     if set(expected) != set(inputs):
@@ -230,7 +234,7 @@ def require_reviewed_base(card, url, pr):
     metadata = developer_handoff(card).get("metadata") or {}
     candidates = metadata.get("pull_requests") or [metadata]
     tested = next((item.get("base_branch") for item in candidates
-                   if (item.get("pr_url") or "").rstrip("/").lower() == url.rstrip("/").lower()), None)
+                   if (handoff_pr_url(item) or "").rstrip("/").lower() == url.rstrip("/").lower()), None)
     if tested and tested != pr["baseRefName"]:
         raise WorkflowError("The live pull request base differs from the verified developer handoff")
 
@@ -548,7 +552,8 @@ def finish_review(args):
     card = show(args.card)
     if card["task"]["status"] != "done" or (completion_event(card) or {}).get("run_id") != args.run_id:
         raise WorkflowError("The Review completion changed before PR readiness")
-    if not (developer_handoff(card).get("metadata") or {}).get("pull_requests"):
+    metadata = developer_handoff(card).get("metadata") or {}
+    if not (metadata.get("pull_requests") or metadata.get("pr_url")):
         return {"status": "skipped"}
     with app_callback():
         return {"status": "ready", "pull_requests": [

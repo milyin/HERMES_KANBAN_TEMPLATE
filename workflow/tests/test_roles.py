@@ -152,6 +152,34 @@ class RolesTest(unittest.TestCase):
                 roles.perform(args)
             self.assertEqual(1, release.call_count)
 
+    def test_reviewer_completion_readies_a_draft_from_a_url_handoff(self):
+        card = reviewed_card()
+        card["runs"][1]["metadata"]["pull_requests"] = [
+            {"url": URL, "head_sha": HEAD, "base_branch": "develop"},
+        ]
+        pull = {"isDraft": True, "headRefOid": HEAD, "baseRefName": "main", "state": "OPEN"}
+        args = roles.parser().parse_args(["--role", "reviewer", "finish-review", "t_a", "2"])
+
+        def mark_ready(*_):
+            pull["isDraft"] = False
+
+        with patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_a", "HERMES_KANBAN_RUN_ID": "2"}), \
+                patch.object(roles, "policy", return_value=MANIFEST), patch.object(roles, "show", return_value=card), \
+                patch.object(roles, "lock", return_value=nullcontext()), \
+                patch.object(roles, "pull_request", return_value=("example/project", "42", pull)), \
+                patch.object(roles, "app_gh", side_effect=mark_ready) as app:
+            with self.assertRaisesRegex(WorkflowError, "base differs"):
+                roles.perform(args)
+            pull.update(baseRefName="develop", headRefOid=OLD_HEAD)
+            with self.assertRaisesRegex(WorkflowError, "no longer matches"):
+                roles.perform(args)
+            app.assert_not_called()
+            pull["headRefOid"] = HEAD
+            ready = roles.perform(args)["pull_requests"][0]
+            self.assertEqual({"status": "ready", "url": URL, "head": HEAD, "changed": True}, ready)
+            self.assertFalse(roles.perform(args)["pull_requests"][0]["changed"])
+            app.assert_called_once_with("example/project", "pr", "ready", "42")
+
     def test_stacked_candidate_needs_fresh_final_base_evidence(self):
         card = reviewed_card()
         component = card["runs"][1]["metadata"]["pull_requests"][0]
