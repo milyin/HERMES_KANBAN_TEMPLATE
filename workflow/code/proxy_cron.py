@@ -2,22 +2,26 @@
 # Copyright (c) 2026
 
 import argparse
-from datetime import datetime
+from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
+import tempfile
 import time
 from zoneinfo import ZoneInfo
 
 from croniter import croniter
 from dateutil.tz import tzlocal
+from websockets.exceptions import WebSocketException
 
+from codex_session import WorkflowError, app_server
+from kanban import codex_env
 from project import environment
 from project_policy import read_yaml
-from roles import (QUOTA_PAUSED, WORKFLOW_TOOLSETS, WorkflowError, command, fresh_role_chat,
-                   hermes_home, load, lock, private_role_directory, quota_exhausted, save, scheduled_run,
-                   workspace, workprompt_repository)
+from roles import (WORKFLOW_TOOLSETS, command, fresh_role_chat, hermes_home, load, lock, policy,
+                   private_role_directory, save, scheduled_run, workspace, workprompt_repository)
 from workprompts import PROFILES
 
 
@@ -154,12 +158,72 @@ def effective_jobs(system, project):
     return jobs
 
 
+def quota_timestamp(value):
+    seconds = math.ceil(value)
+    try:
+        utc = datetime.fromtimestamp(seconds, timezone.utc).isoformat(timespec="seconds")
+    except (OverflowError, OSError, ValueError) as error:
+        raise WorkflowError("Codex returned an invalid quota timestamp") from error
+    return seconds, utc.replace("+00:00", "Z")
+
+
+def quota_windows(result, limit_id, checked_at, quota_policy="paced"):
+    buckets = result.get("rateLimitsByLimitId") or {}
+    limits = buckets.get(limit_id)
+    if not limits:
+        fallback = result.get("rateLimits")
+        if fallback and fallback.get("limitId", "codex") in (limit_id, None) and (
+            fallback.get("limitId") is not None or limit_id == "codex"
+        ):
+            limits = fallback
+    if not isinstance(limits, dict):
+        raise WorkflowError(f"Codex quota bucket {limit_id!r} is unavailable")
+    windows = []
+    for name in ("primary", "secondary"):
+        window = limits.get(name)
+        if window is None:
+            continue
+        if not isinstance(window, dict):
+            raise WorkflowError(f"Invalid Codex quota window {name}")
+        used, duration, reset = (window.get(key) for key in ("usedPercent", "windowDurationMins", "resetsAt"))
+        if any(type(value) not in (int, float) or not math.isfinite(value) for value in (used, duration, reset)):
+            raise WorkflowError(f"Codex quota window {name} has incomplete measurements")
+        seconds = duration * 60
+        if not (0 <= used <= 100 and 0 < seconds < math.inf and checked_at < reset <= checked_at + seconds + 2):
+            raise WorkflowError(f"Codex quota window {name} is stale or invalid")
+        elapsed = max(0, 100 * (1 - (reset - checked_at) / seconds))
+        catch_up = reset - seconds * ((100 - used) / 100)
+        resets_at, resets_at_utc = quota_timestamp(reset)
+        catches_up_at, catches_up_at_utc = quota_timestamp(catch_up)
+        windows.append({"window": name, "used_percent": used, "elapsed_percent": round(elapsed, 2),
+                        "resets_at": resets_at, "resets_at_utc": resets_at_utc,
+                        "catches_up_at": catches_up_at, "catches_up_at_utc": catches_up_at_utc, "admitted": (
+                            used < 100 and (quota_policy == "exhaustion" or used == 0 or checked_at >= catch_up)
+                        )})
+    if not windows:
+        raise WorkflowError("Codex returned no applicable quota windows")
+    latest = max(windows, key=lambda window: window["catches_up_at"])
+    return {"admitted": all(window["admitted"] for window in windows),
+            "catches_up_at": latest["catches_up_at"], "catches_up_at_utc": latest["catches_up_at_utc"], "windows": windows}
+
+
+def read_quota():
+    with tempfile.TemporaryDirectory(prefix="hermes-quota-") as directory:
+        path = Path(directory)
+        with (path / "lease").open("a") as lease:
+            with app_server(workspace(), codex_env(), path / "probe.log", lease_fd=lease.fileno()) as (client, _):
+                result = client.request("account/rateLimits/read", {}, timeout=20)
+    manifest = policy()
+    return quota_windows(result, manifest.get("quota_limit_id", "codex"), time.time(),
+                         manifest.get("quota_policy", "exhaustion"))
+
+
 def run_element(element, home, root, env):
     profile, prompt, toolsets = (element[key] for key in ("profile", "prompt", "toolsets"))
+    if element["check_quota"] and not read_quota()["admitted"]:
+        return "Codex quota paused this scheduled run. The proxy will check again on the next scheduled pass."
     if profile in {"architect", "coordinator"} and (toolsets is None or BOARD_TOOLSETS.intersection(toolsets.split(","))):
-        return scheduled_run(profile, prompt, toolsets=toolsets, check_quota=element["check_quota"])["summary"]
-    if element["check_quota"] and quota_exhausted():
-        return QUOTA_PAUSED
+        return scheduled_run(profile, prompt, toolsets=toolsets)["summary"]
     with private_role_directory(home, root) as folder:
         return fresh_role_chat(profile, Path(folder), prompt, env, toolsets=toolsets, timeout=300)
 
@@ -186,7 +250,7 @@ def run_due(jobs, state_path, now, zone, run):
                 label = f"{name}/{key} ({element['profile']})"
                 try:
                     print(f"{label}\n{run(element).strip()}", flush=True)
-                except (WorkflowError, OSError, ValueError) as error:
+                except (WorkflowError, OSError, ValueError, WebSocketException) as error:
                     print(f"{label} failed: {error}", flush=True)
                     failed = True
     return int(failed)
@@ -194,9 +258,14 @@ def run_due(jobs, state_path, now, zone, run):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="show effective schedules without running jobs")
+    diagnostics = parser.add_mutually_exclusive_group()
+    diagnostics.add_argument("--check", action="store_true", help="show effective schedules without running jobs")
+    diagnostics.add_argument("--quota", action="store_true", help="show Codex quota and catch-up times as JSON")
     args = parser.parse_args()
     try:
+        if args.quota:
+            print(json.dumps(read_quota()))
+            return 0
         home, root = hermes_home(), workspace()
         project = workprompt_repository()
         if project is None:
@@ -217,12 +286,12 @@ def main():
         with lock(runtime / "proxy-cron.lock", blocking=False) as lease:
             if lease is None:
                 return 0
-            timezone = env.get("HERMES_TIMEZONE") or json.loads(
+            timezone_name = env.get("HERMES_TIMEZONE") or json.loads(
                 command(["hermes", "-p", "default", "config", "get", "timezone", "--json"], env=env))
-            zone = ZoneInfo(timezone) if timezone else tzlocal()
+            zone = ZoneInfo(timezone_name) if timezone_name else tzlocal()
             return run_due(jobs, runtime / "proxy-cron-state.json", time.time(), zone,
                            lambda element: run_element(element, home, root, env))
-    except (OSError, KeyError, ValueError, WorkflowError) as error:
+    except (OSError, KeyError, ValueError, WorkflowError, WebSocketException) as error:
         parser.exit(1, f"Kanban cron: {error}\n")
 
 

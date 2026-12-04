@@ -1,13 +1,14 @@
 # Copyright (c) 2026
 
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from datetime import datetime, timezone
 from io import StringIO
+import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 WORKFLOW = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(WORKFLOW / "code"), str(WORKFLOW), str(WORKFLOW.parent / "scripts")]
@@ -24,6 +25,68 @@ class ProxyCronTest(unittest.TestCase):
         self.project.mkdir()
         self.system = WORKFLOW / "code"
         self.state = root / "state.json"
+
+    def test_all_applicable_windows_admit(self):
+        result = {"rateLimitsByLimitId": {"codex": {
+            "primary": {"usedPercent": 40, "windowDurationMins": 60, "resetsAt": 2800},
+            "secondary": {"usedPercent": 60, "windowDurationMins": 120, "resetsAt": 4600},
+        }}}
+        quota = proxy_cron.quota_windows(result, "codex", 1000)
+        self.assertFalse(quota["admitted"])
+        self.assertEqual([640, 1720], [window["catches_up_at"] for window in quota["windows"]])
+        self.assertEqual(1720, quota["catches_up_at"])
+        self.assertEqual("1970-01-01T00:28:40Z", quota["catches_up_at_utc"])
+        exhaustion = proxy_cron.quota_windows(result, "codex", 1000, "exhaustion")
+        self.assertTrue(exhaustion["admitted"])
+        self.assertEqual(quota["catches_up_at"], exhaustion["catches_up_at"])
+        self.assertTrue(proxy_cron.quota_windows(result, "codex", quota["catches_up_at"])["admitted"])
+        with self.assertRaisesRegex(proxy_cron.WorkflowError, "stale"):
+            proxy_cron.quota_windows(result, "codex", 3000)
+        with self.assertRaisesRegex(proxy_cron.WorkflowError, "unavailable"):
+            proxy_cron.quota_windows(result, "other-account", 1000)
+
+    def test_quota_catch_up_uses_precise_usage_and_includes_exhausted_windows(self):
+        window = {"usedPercent": 33.25, "windowDurationMins": 1, "resetsAt": 2060}
+        result = {"rateLimits": {"primary": window}}
+        quota = proxy_cron.quota_windows(result, "codex", 2010)
+        self.assertEqual(2020, quota["catches_up_at"])
+        self.assertFalse(proxy_cron.quota_windows(result, "codex", 2019.949)["admitted"])
+        self.assertTrue(proxy_cron.quota_windows(result, "codex", 2019.95)["admitted"])
+        window["usedPercent"] = 100
+        window["resetsAt"] = 2060.75
+        quota = proxy_cron.quota_windows(result, "codex", 2010, "exhaustion")
+        self.assertEqual(2061, quota["catches_up_at"])
+        self.assertEqual(2061, quota["windows"][0]["resets_at"])
+        self.assertFalse(quota["admitted"])
+
+    def test_quota_output_pairs_integer_unix_seconds_with_readable_utc_times(self):
+        result = {"rateLimits": {"primary": {"usedPercent": 8, "windowDurationMins": 10080, "resetsAt": 1796888773}}}
+        quota = proxy_cron.quota_windows(result, "codex", 1796322500)
+        window = quota["windows"][0]
+        for data in (quota, window):
+            self.assertIs(int, type(data["catches_up_at"]))
+            self.assertEqual(1796332357, data["catches_up_at"])
+            self.assertEqual("2026-12-03T21:12:37Z", data["catches_up_at_utc"])
+        self.assertIs(int, type(window["resets_at"]))
+        self.assertEqual(1796888773, window["resets_at"])
+        self.assertEqual("2026-12-10T07:46:13Z", window["resets_at_utc"])
+
+    def test_quota_diagnostic_only_requests_account_rate_limits(self):
+        client = Mock(spec=["request"])
+        client.request.return_value = {"rateLimits": {"primary": {
+            "usedPercent": 50, "windowDurationMins": 60, "resetsAt": 4000,
+        }}}
+        with patch.object(proxy_cron, "workspace", return_value=Path("/test/workspace")), \
+                patch.object(proxy_cron, "codex_env", return_value={}), \
+                patch.object(proxy_cron, "app_server", return_value=nullcontext((client, None))), \
+                patch.object(proxy_cron, "policy", return_value={"quota_policy": "paced"}), \
+                patch.object(proxy_cron.time, "time", return_value=1500), \
+                patch.object(sys, "argv", ["proxy_cron.py", "--quota"]), redirect_stdout(StringIO()) as output:
+            self.assertEqual(0, proxy_cron.main())
+        quota = json.loads(output.getvalue())
+        client.request.assert_called_once_with("account/rateLimits/read", {}, timeout=20)
+        self.assertEqual(2200, quota["catches_up_at"])
+        self.assertFalse(quota["admitted"])
 
     def test_partial_overrides_append_replace_remove_and_add_arbitrary_jobs(self):
         (self.project / "extra.md").write_text("Project-specific instruction.\n")
@@ -105,7 +168,7 @@ jobs:
         config.write_text("jobs: {}\n")
         self.assertEqual({}, proxy_cron.effective_jobs(self.system, self.project))
 
-    def test_board_skill_selection_follows_tools_and_quota_is_independent(self):
+    def test_cron_checks_quota_before_launching_board_and_memory_profiles(self):
         config = self.project / "cron.yaml"
         config.write_text('''modes:
   roadmap: [hermes_kanban_plan]
@@ -132,17 +195,24 @@ jobs:
                           return_value={"status": "reconciled", "summary": "Planned work"}) as run, \
                 patch.object(proxy_cron, "private_role_directory", return_value=TemporaryDirectory()), \
                 patch.object(proxy_cron, "fresh_role_chat", return_value="Reviewed notes") as chat, \
-                patch.object(proxy_cron, "quota_exhausted", side_effect=[True, False]) as quota:
+                patch.object(proxy_cron, "read_quota", side_effect=[
+                    {"admitted": False}, {"admitted": True}, {"admitted": False}, {"admitted": True},
+                    proxy_cron.WorkflowError("Quota unavailable"),
+                ]) as quota:
             self.assertEqual("Planned work", proxy_cron.run_element(plan, None, None, {}))
-            self.assertEqual(proxy_cron.QUOTA_PAUSED, proxy_cron.run_element(notes, None, None, {}))
+            quota.assert_not_called()
+            self.assertIn("paused", proxy_cron.run_element(notes, None, None, {}))
             chat.assert_not_called()
             self.assertEqual("Reviewed notes", proxy_cron.run_element(notes, None, None, {}))
+            self.assertIn("paused", proxy_cron.run_element(flow, None, None, {}))
             self.assertEqual("Planned work", proxy_cron.run_element(flow, None, None, {}))
+            with self.assertRaisesRegex(proxy_cron.WorkflowError, "Quota unavailable"):
+                proxy_cron.run_element(flow, None, None, {})
         self.assertEqual([
-            call("architect", plan["prompt"], toolsets="hermes_kanban_planning", check_quota=False),
-            call("coordinator", flow["prompt"], toolsets=flow["toolsets"], check_quota=True),
+            call("architect", plan["prompt"], toolsets="hermes_kanban_planning"),
+            call("coordinator", flow["prompt"], toolsets=flow["toolsets"]),
         ], run.call_args_list)
-        self.assertEqual(2, quota.call_count)
+        self.assertEqual(5, quota.call_count)
         chat.assert_called_once()
         self.assertEqual("coordinator", chat.call_args.args[0])
         self.assertEqual("hermes_kanban_memory", chat.call_args.kwargs["toolsets"])

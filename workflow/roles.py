@@ -3,9 +3,7 @@
 
 import argparse
 import base64
-from datetime import datetime, timezone
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -18,8 +16,8 @@ from urllib.parse import quote
 
 from websockets.exceptions import WebSocketException
 
-from codex_session import WorkflowError, app_server
-from kanban import (CARD_PATTERN, codex_env, emit, hermes_home, load, lock, references_db, save,
+from codex_session import WorkflowError
+from kanban import (CARD_PATTERN, emit, hermes_home, load, lock, references_db, save,
                     workprompt_context, workprompt_repository, workprompt_snapshot)
 from references import add_references
 from repository import PR_PATTERN, command, git, github_repo
@@ -34,14 +32,13 @@ WORKFLOW_TOOLSETS = {
     "hermes_workprompt": "hermes_workprompt",
 }
 ROLE_TOOLSETS = f"hermes_kanban_role,hermes_workprompt,{MEMORY_TOOLSET}"
-QUOTA_PAUSED = "Codex allowance is exhausted. New work will be checked on the next scheduled pass."
 PROJECT_DOCUMENT_ACTIONS = {"workprompt-read", "workprompt-commit", "memory-read", "memory-commit"}
 ROLE_PROFILES = {"architect", "coordinator", "developer", "reviewer"}
 ARCHITECT = {"project", "document", "list", "show", "github",
              "comment", "create"}
 COORDINATOR = {"project", "document", "list", "show", "github", "attachments",
                "comment", "assign", "edit", "link", "specify", "promote", "schedule", "unblock", "reopen-review",
-               "escalate", "clear-escalation", "quota", "dispatch", "publish", "ready", "draft", "retarget", "merge", "archive"}
+               "escalate", "clear-escalation", "dispatch", "publish", "ready", "draft", "retarget", "merge", "archive"}
 SHA = re.compile(r"[0-9a-f]{40}")
 MARKER = "NEEDS YOU: "
 AUTOMATION_SIGNATURE = re.compile(
@@ -147,74 +144,11 @@ def pull_request(url):
     return repository, number, data
 
 
-def quota_timestamp(value):
-    seconds = math.ceil(value)
-    try:
-        utc = datetime.fromtimestamp(seconds, timezone.utc).isoformat(timespec="seconds")
-    except (OverflowError, OSError, ValueError) as error:
-        raise WorkflowError("Codex returned an invalid quota timestamp") from error
-    return seconds, utc.replace("+00:00", "Z")
-
-
-def quota_windows(result, limit_id, checked_at, quota_policy="paced"):
-    buckets = result.get("rateLimitsByLimitId") or {}
-    limits = buckets.get(limit_id)
-    if not limits:
-        fallback = result.get("rateLimits")
-        if fallback and fallback.get("limitId", "codex") in (limit_id, None) and (
-            fallback.get("limitId") is not None or limit_id == "codex"
-        ):
-            limits = fallback
-    if not isinstance(limits, dict):
-        raise WorkflowError(f"Codex quota bucket {limit_id!r} is unavailable")
-    windows = []
-    for name in ("primary", "secondary"):
-        window = limits.get(name)
-        if window is None:
-            continue
-        if not isinstance(window, dict):
-            raise WorkflowError(f"Invalid Codex quota window {name}")
-        used, duration, reset = (window.get(key) for key in ("usedPercent", "windowDurationMins", "resetsAt"))
-        if any(type(value) not in (int, float) or not math.isfinite(value) for value in (used, duration, reset)):
-            raise WorkflowError(f"Codex quota window {name} has incomplete measurements")
-        seconds = duration * 60
-        if not (0 <= used <= 100 and 0 < seconds < math.inf and checked_at < reset <= checked_at + seconds + 2):
-            raise WorkflowError(f"Codex quota window {name} is stale or invalid")
-        elapsed = max(0, 100 * (1 - (reset - checked_at) / seconds))
-        catch_up = reset - seconds * ((100 - used) / 100)
-        resets_at, resets_at_utc = quota_timestamp(reset)
-        catches_up_at, catches_up_at_utc = quota_timestamp(catch_up)
-        windows.append({"window": name, "used_percent": used, "elapsed_percent": round(elapsed, 2),
-                        "resets_at": resets_at, "resets_at_utc": resets_at_utc,
-                        "catches_up_at": catches_up_at, "catches_up_at_utc": catches_up_at_utc, "admitted": (
-                            used < 100 and (quota_policy == "exhaustion" or used == 0 or checked_at >= catch_up)
-                        )})
-    if not windows:
-        raise WorkflowError("Codex returned no applicable quota windows")
-    latest = max(windows, key=lambda window: window["catches_up_at"])
-    return {"admitted": all(window["admitted"] for window in windows),
-            "catches_up_at": latest["catches_up_at"], "catches_up_at_utc": latest["catches_up_at_utc"], "windows": windows}
-
-
-def read_quota():
-    with tempfile.TemporaryDirectory(prefix="hermes-quota-") as directory:
-        path = Path(directory)
-        with (path / "lease").open("a") as lease:
-            with app_server(workspace(), codex_env(), path / "probe.log", lease_fd=lease.fileno()) as (client, _):
-                result = client.request("account/rateLimits/read", {}, timeout=20)
-    manifest = policy()
-    return quota_windows(result, manifest.get("quota_limit_id", "codex"), time.time(),
-                         manifest.get("quota_policy", "exhaustion"))
-
-
 def dispatcher(args):
     with lock(hermes_home() / "kanban-workflow" / "dispatch.lock"):
         if command(["hermes", "-p", "default", "config", "get", "kanban.dispatch_in_gateway", "--json"],
                    env={**os.environ, "HERMES_HOME": str(hermes_home())}) != "false":
-            raise WorkflowError("Disable gateway Kanban dispatch and restart the gateway before quota-checked dispatch")
-        quota = read_quota()
-        if not quota["admitted"]:
-            return {"status": "paused", **quota}
+            raise WorkflowError("Disable gateway Kanban dispatch and restart the gateway before dispatch")
         return {"status": "dispatched", "dispatch": json.loads(kanban("dispatch", "--max", str(args.max), "--json"))}
 
 
@@ -813,14 +747,6 @@ def fresh_role_chat(role, context, instructions, env, *, toolsets, skill=None, t
     return final["text"].strip() + "\n"
 
 
-def quota_exhausted():
-    try:
-        quota = read_quota()
-    except (WorkflowError, OSError, WebSocketException):
-        return False
-    return any(window["used_percent"] >= 100 for window in quota["windows"])
-
-
 def refresh_memory():
     from project import environment
 
@@ -854,13 +780,11 @@ def refresh_memory():
     return results
 
 
-def scheduled_run(role, prompt=None, *, toolsets=ROLE_TOOLSETS, check_quota=None):
+def scheduled_run(role, prompt=None, *, toolsets=ROLE_TOOLSETS):
     home = hermes_home()
     root = workspace()
     from project import approved_ref, environment
 
-    if check_quota is None:
-        check_quota = role == "coordinator"
     with lock(home / "kanban-workflow" / f"{role}.lock", blocking=False) as lease:
         if lease is None:
             raise WorkflowError(f"A {role} run is already active")
@@ -876,14 +800,12 @@ def scheduled_run(role, prompt=None, *, toolsets=ROLE_TOOLSETS, check_quota=None
                 git(root, "fetch", "--no-tags", "--no-recurse-submodules", "origin",
                     f"refs/heads/{branch}:{ref}")
                 policy()
-        if check_quota and quota_exhausted():
-            return {"status": "paused", "summary": QUOTA_PAUSED}
         instructions = {
             "architect": ("Read the approved project documents and the live board. "
                           "Record actionable direction on verified cards and summarize the next priorities."),
             "coordinator": ("Reconcile the current board and review every parked card. "
                             "Route new work, resolve or escalate blockers, reconcile existing PRs and apply "
-                            "the quota-checked dispatch command to eligible work. Summarize actual changes and operator requests."),
+                            "the dispatch command to eligible work. Summarize actual changes and operator requests."),
         }
         env = {**environment(root, home=home), "HERMES_ENABLE_PROJECT_PLUGINS": "0"}
         for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME"):
@@ -1006,8 +928,6 @@ def perform(args):
         return create(args)
     if action in {"escalate", "clear-escalation"}:
         return escalate(args)
-    if action == "quota":
-        return read_quota()
     if action == "dispatch":
         return dispatcher(args)
     if action == "publish":

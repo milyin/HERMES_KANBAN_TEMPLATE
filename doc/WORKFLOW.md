@@ -11,11 +11,11 @@ The board uses the selected source checkout as its default working directory. He
 | Hermes profile | Work performed |
 | --- | --- |
 | `architect` | Reads approved project documents, plans technical work and files Triage cards. |
-| `coordinator` | Routes existing cards, resolves or escalates blockers, checks quota, and reconciles publication, review, merge and archive. |
+| `coordinator` | Routes existing cards, resolves or escalates blockers, and reconciles publication, review, merge and archive. |
 | `developer` | Implements and tests the card in a dedicated Codex session. |
 | `reviewer` | Reviews the deliverable in native Hermes with a fixed model configured on the profile. |
 
-Each profile receives its committed `<profile>.md` from the installed project workflow checkout. Those instructions specialize the shared workflow within the role’s existing permissions. For example, the Coordinator can adapt how it reports quota pressure and remains responsible for the flow of existing cards. Changes to shared responsibilities belong in the template. Commit role adaptations to record them in the workflow checkout’s history. For sandbox or App settings, use the default Hermes profile from the project shell when you want Hermes to make and commit an explicit edit. [Project settings](PROJECT.md#edit-project-settings)
+Each profile receives its committed `<profile>.md` from the installed project workflow checkout. Those instructions specialize the shared workflow within the role’s existing permissions. For example, the Coordinator can adapt how it handles project-specific blockers and handoffs. Changes to shared responsibilities belong in the template. Commit role adaptations to record them in the workflow checkout’s history. For sandbox or App settings, use the default Hermes profile from the project shell when you want Hermes to make and commit an explicit edit. [Project settings](PROJECT.md#edit-project-settings)
 
 The developer uses its configured Hermes model to manage Codex. When launching a Codex run, the launcher checks for a standalone `model: MODEL` line in the card description, then the operator's latest standalone `model: MODEL` comment, then the Codex default chosen during installation. An empty operator comment containing only `model:` clears the comment override. If Codex rejects an override, the launcher retries once with the configured default.
 
@@ -27,7 +27,7 @@ Use the native Hermes worktree when the card has one. Otherwise, use the Hermes 
 
 ## Manifest-based multi-repository work
 
-The Architect creates unassigned Triage cards from the profile that owns the Hermes project registry. The board and cards are shared. Workers receive the card's resolved workspace. The Coordinator admits work according to the project's quota windows and dependency order. Cards can combine PR-producing repositories and pinned, read-only consumer checkouts in the same test run. Record the tested revisions separately for each repository.
+The Architect creates unassigned Triage cards from the profile that owns the Hermes project registry. The board and cards are shared. Workers receive the card's resolved workspace. The Coordinator routes work according to dependencies. The cron proxy applies quota policy to scheduled runs that enable the check. Cards can combine PR-producing repositories and pinned, read-only consumer checkouts in the same test run. Record the tested revisions separately for each repository.
 
 The project workspace checkout contains the governing documents. A card's component checkouts are separate from the operator's working trees. Preserve the sibling directory layout for builds that use relative dependencies, and retain artifacts with the card. A multi-repository card must account for each required PR and every tested read-only revision in its handoff.
 
