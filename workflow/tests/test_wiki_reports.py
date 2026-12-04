@@ -49,7 +49,7 @@ class WikiReportTest(unittest.TestCase):
         git(self.operator, "add", "--", ".gitattributes")
         git(self.operator, "commit", "-m", "Operator-owned wiki")
         git(self.operator, "push", "origin", "wiki-pages")
-        self.config_path = self.root / "github-app.json"
+        self.config_path = self.root / "github-app.yaml"
         self.pushes = []
 
     def offline(self, directory, token, operation, *args):

@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import site
 import subprocess
 import sys
 import tempfile
@@ -210,6 +211,7 @@ def initialize_workflow(workspace, env):
         [str(venv_python), "-m", "pip", "install", "-r", str(TEMPLATE / "workflow" / "requirements.txt")],
         env=env, check=True,
     )
+    site.addsitedir(str(venv / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"))
 
 
 def install_root_launcher(workspace, home, *, script="env.sh"):
@@ -492,7 +494,7 @@ def configure_cron_jobs(workspace):
     print("View the schedules and next run times in the project shell with `hermes -p default cron list`.")
 
 
-def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, workprompts=None):
+def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, workprompts=None, workflow_branch=None):
     external = not legacy and mode == "init" and workspace != TEMPLATE
     home = deployment_home(workspace, external=external)
     if mode == "init":
@@ -548,6 +550,10 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, 
             approved_ref(workspace, project_ref)
         if external:
             env = check_prerequisites(workspace)
+        initialize_workflow(workspace, env)
+        if workprompts is not None and workflow_branch is not None:
+            publish_workprompts(workprompts, workflow_branch, sandbox_policy=default_sandbox_policy())
+            print(f"Project workspace for card worktrees is {workspace}.")
         if not legacy:
             configure_workprompts(workspace, home, workprompts)
             if not non_interactive:
@@ -559,7 +565,6 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, 
             settings.setdefault("HERMES_DASHBOARD_ACCESS", "local")
         else:
             select_dashboard(settings)
-        initialize_workflow(workspace, env)
         env = environment(workspace)
         check_hermes_features(env, not legacy)
         models, codex_model = model_settings(home, env, non_interactive)
@@ -762,10 +767,10 @@ def main(argv=None):
             manifest, revision = approved_manifest(workspace, ref=project_ref)
             for doc in manifest.get("authoritative_docs", []):
                 approved_file(workspace, revision, doc)
-        if prompts is not None:
-            publish_workprompts(prompts, workflow_branch, sandbox_policy=default_sandbox_policy())
-            print(f"Project workspace for card worktrees is {workspace}.")
-        install(workspace, manifest, args.mode or "init", not interactive, legacy, project_ref, workprompts=prompts)
+        options = {"workprompts": prompts}
+        if workflow_branch is not None:
+            options["workflow_branch"] = workflow_branch
+        install(workspace, manifest, args.mode or "init", not interactive, legacy, project_ref, **options)
     except (EOFError, KeyboardInterrupt):
         print("\nInstallation cancelled.", file=sys.stderr)
         return 1

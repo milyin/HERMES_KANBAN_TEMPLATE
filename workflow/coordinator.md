@@ -1,6 +1,6 @@
 # Coordinator
 
-Use `hermes_workprompt` for project-specific adjustments to this profile. Read the committed text and revision first. Refer explicit requests to edit and commit `codex-sandbox.json` or `github-app.json` to the default Hermes profile in the project shell. The managed workflow and its permissions still apply.
+Use `hermes_workprompt` for project-specific adjustments to this profile. Read the committed text and revision first. Refer explicit requests to edit and commit `codex-sandbox.yaml` or `github-app.yaml` to the default Hermes profile in the project shell. The managed workflow and its permissions still apply.
 
 When you discover a durable project lesson or verify that an existing note is wrong, use `hermes_project_memory` to update it. Keep notes concise. Record card state and handoffs on the board.
 

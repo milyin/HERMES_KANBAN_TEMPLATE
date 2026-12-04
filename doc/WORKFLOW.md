@@ -62,7 +62,7 @@ If publication succeeds but References writeback fails, retry the writeback from
 
 For standalone deployments, the launcher returns the final evidence and relevant decisions from the operator’s conversation to the developer. The developer summarizes them in `kanban_request_review` with `reviewer="reviewer"`. For a PR, the launcher verifies the open PR and its final head commit and reports CI status for that revision. Pending CI is recorded in the handoff. For other tasks, the handoff identifies the deliverable and how to verify it. If the requested result is missing or intended changes exist only locally, the developer blocks with a concrete reason.
 
-If the Codex network allowlist rejects a hostname, the Developer blocks the card and asks the operator to add the exact hostname to the installed workflow checkout’s `codex-sandbox.json`. After the operator saves the edit, the next worker launch reads the new settings. A running worker keeps its current permissions.
+If the Codex network allowlist rejects a hostname, the Developer blocks the card and asks the operator to add the exact hostname to the installed workflow checkout’s `codex-sandbox.yaml`. After the operator saves the edit, the next worker launch reads the new settings. A running worker keeps its current permissions.
 
 The reviewer checks the final deliverable and evidence. A PR must be mergeable at the revision reviewed. For any Git workspace, the reviewer returns staged or unstaged changes, untracked files that Git does not ignore, and unpushed commits to the developer as concrete findings.
 

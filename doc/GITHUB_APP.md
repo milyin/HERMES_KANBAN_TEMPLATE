@@ -11,18 +11,16 @@ During interactive installation, choose to create an App, configure an existing 
 3. Generate or locate a PEM private key for the App. In the current GitHub interface, open **Credentials** → **Key pairs** and choose **New key**. Your GitHub account handles registration and installation in the browser. At runtime, the Hermes host uses the key to sign a JWT and request short-lived installation tokens. [Manage App private keys](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/managing-private-keys-for-github-apps) · [Authenticate as an App installation](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)
 4. Return to the wizard and enter the App ID, slug and allowed repositories. Give it the path to a PEM already on the Hermes host, or defer key setup. If your browser downloaded the PEM to another machine, transfer it to the host before importing it. Keep the key outside Git and enter only its path. App publication becomes available once the host has a valid key and GitHub grants access.
 
-The wizard saves only the public settings to `github-app.json` at the root of the installed `.hermes-kanban-project-workflow/` checkout and commits the edit locally. The slug omits the `[bot]` suffix. Set `wiki_repository` to an initialized GitHub wiki’s repository and include it in `repositories` to publish Architect reports there.
+The wizard saves only the public settings to `github-app.yaml` at the root of the installed `.hermes-kanban-project-workflow/` checkout and commits the edit locally. The slug omits the `[bot]` suffix. Set `wiki_repository` to an initialized GitHub wiki’s repository and include it in `repositories` to publish Architect reports there.
 
-```json
-{
-  "app_id": "123456",
-  "slug": "example-project-app",
-  "repositories": ["example/workspace", "example/component"],
-  "wiki_repository": "example/workspace"
-}
+```yaml
+app_id: "123456"
+slug: example-project-app
+repositories: [example/workspace, example/component]
+wiki_repository: example/workspace
 ```
 
-The publisher reads the current `github-app.json` when it runs. Commit edits to record them in Git. The App’s GitHub installation grants, repository allowlist and project delivery rules all apply. [Project settings](PROJECT.md#edit-project-settings)
+The publisher reads the current `github-app.yaml` when it runs. Commit edits to record them in Git. The App’s GitHub installation grants, repository allowlist and project delivery rules all apply. [Project settings](PROJECT.md#edit-project-settings)
 
 If you deferred the key, rerun interactive `init` and choose `import`. You can also provision it manually from a local PEM in the project shell. The installer stores imported keys in the same private host directory (mode `0700`) with file mode `0600`.
 
@@ -34,8 +32,8 @@ install -m 0600 /path/to/app.pem "$HERMES_KANBAN_HOME/kanban-workflow/credential
 From the project shell, check the installation on each PR publication target.
 
 ```sh
-python3 "$HERMES_KANBAN_HOME/kanban-workflow/github_app.py" check example/workspace
-python3 "$HERMES_KANBAN_HOME/kanban-workflow/github_app.py" check example/component
+"$HERMES_HOME/workflow-venv/bin/python" "$HERMES_HOME/kanban-workflow/github_app.py" check example/workspace
+"$HERMES_HOME/workflow-venv/bin/python" "$HERMES_HOME/kanban-workflow/github_app.py" check example/component
 ```
 
 The check requests a short-lived installation token with Contents and Pull requests write access scoped to one repository. Publication uses the configured App and stops if App authentication fails.

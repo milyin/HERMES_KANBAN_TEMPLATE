@@ -47,7 +47,7 @@ def reviewed_card():
 
 
 def wiki_settings(home, repository):
-    roles.save(home / "kanban-workflow/architect-wiki.json", {"repository": repository})
+    roles.save(home / "kanban-workflow/architect-wiki.yaml", {"repository": repository})
 
 
 def project_app_settings(path, repository="example/shared", *, slug="workflow-app", wiki=True):
@@ -60,7 +60,7 @@ def project_app_settings(path, repository="example/shared", *, slug="workflow-ap
 def bound_app_settings(home):
     repository = workprompts.initialize(home.parent / ".hermes-kanban-project-workflow")
     workprompts.register(home, repository)
-    path = repository / "github-app.json"
+    path = repository / "github-app.yaml"
     project_app_settings(path)
     return path
 
@@ -268,7 +268,7 @@ class RolesTest(unittest.TestCase):
 
             def publish(repository, name, content, *, config_path):
                 self.assertEqual("example/shared", repository)
-                self.assertEqual(home / "kanban-workflow/github-app.json", config_path)
+                self.assertEqual(home / "kanban-workflow/github-app.yaml", config_path)
                 path = roles.report_directory(manifest) / name
                 self.assertEqual(content, path.read_bytes())
                 self.assertEqual({"destination": {"wiki_repository": repository}, "revision": HEAD,
@@ -359,7 +359,7 @@ class RolesTest(unittest.TestCase):
                 self.assertEqual(("docs/reports", name, report["report"].encode()), wiki.call_args.args)
                 self.assertEqual({"status": "published", "url": url}, roles.retry_report(name))
                 self.assertEqual(wiki.call_args_list[0], wiki.call_args_list[1])
-                (home / "kanban-workflow/architect-wiki.json").unlink()
+                (home / "kanban-workflow/architect-wiki.yaml").unlink()
                 with self.assertRaisesRegex(WorkflowError, "receipt for the configured destination"):
                     roles.retry_report(name)
                 self.assertEqual(2, wiki.call_count)
@@ -374,7 +374,7 @@ class RolesTest(unittest.TestCase):
             with self.assertRaisesRegex(WorkflowError, "GitHub owner/repo"):
                 roles.architect_wiki_repository(home)
             wiki_settings(home, "docs/reports")
-            path = home / "kanban-workflow/architect-wiki.json"
+            path = home / "kanban-workflow/architect-wiki.yaml"
             path.chmod(0o644)
             with self.assertRaisesRegex(ValueError, "operator with mode 0600"):
                 roles.architect_wiki_repository(home)
@@ -391,7 +391,7 @@ class RolesTest(unittest.TestCase):
             project_app_settings(path, wiki=False)
             self.assertIsNone(roles.architect_wiki_repository(home))
             path.write_text("{", encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "valid JSON"):
+            with self.assertRaisesRegex(ValueError, "valid YAML"):
                 roles.architect_wiki_repository(home)
             path.unlink()
             self.assertIsNone(roles.architect_wiki_repository(home))
@@ -430,7 +430,7 @@ class RolesTest(unittest.TestCase):
                 path.unlink()
                 with patch("sys.stderr", new_callable=StringIO) as error:
                     self.assertEqual(1, roles.app_gh("example/other", "pr", "ready", "8"))
-                self.assertIn("has no github-app.json", error.getvalue())
+                self.assertIn("has no github-app.yaml", error.getvalue())
                 self.assertEqual(2, gh.call_count)
 
     def test_scheduled_role_uses_a_clean_context_outside_the_dirty_workspace(self):

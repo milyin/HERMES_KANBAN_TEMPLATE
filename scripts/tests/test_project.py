@@ -11,6 +11,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+import yaml
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -66,7 +67,7 @@ class InstallerWizardTest(unittest.TestCase):
         self.addCleanup(callback.stop)
         self.workflow = self.root / install.WORKPROMPTS_NAME
 
-    def run_installer(self, argv=(), answers=(), *, tty=True, status=0, managed=False, publish_error=None):
+    def run_installer(self, argv=(), answers=(), *, tty=True, status=0, managed=False):
         out, err = StringIO(), StringIO()
         calls = []
         with ExitStack() as stack:
@@ -88,12 +89,6 @@ class InstallerWizardTest(unittest.TestCase):
             publish = stack.enter_context(patch.object(install, "publish_workprompts"))
             create = stack.enter_context(patch.object(install, "create_workspace", return_value=self.workspace))
 
-            def publish_workflow(*args, **kwargs):
-                calls.append("publish")
-                if publish_error:
-                    raise publish_error
-
-            publish.side_effect = publish_workflow
             stack.enter_context(redirect_stdout(out))
             stack.enter_context(redirect_stderr(err))
             self.assertEqual(status, install.main(list(argv)), err.getvalue())
@@ -110,10 +105,11 @@ class InstallerWizardTest(unittest.TestCase):
         self.assertEqual(4, len(labels))
         source.assert_called_once_with(self.root, "https://github.com/Example/code.git", "main")
         workflow.assert_called_once_with(self.workflow, "git@github.com:Example/roles.git", "main")
-        publish.assert_called_once_with(self.workflow, "main", sandbox_policy=install.default_sandbox_policy())
+        publish.assert_not_called()
         create.assert_not_called()
-        self.assertEqual(["workspace", "workflow", "publish", "install"], calls)
-        install_call.assert_called_once_with(self.workspace, None, "init", False, False, None, workprompts=self.workflow)
+        self.assertEqual(["workspace", "workflow", "install"], calls)
+        install_call.assert_called_once_with(self.workspace, None, "init", False, False, None,
+                                             workprompts=self.workflow, workflow_branch="main")
         self.assertIn(project.WORKSPACE_NAME, output)
         self.assertIn(install.WORKPROMPTS_NAME, output)
         self.assertIn("commits and pushes missing role prompts and sandbox settings", output)
@@ -154,9 +150,10 @@ class InstallerWizardTest(unittest.TestCase):
         prompt.assert_not_called()
         source.assert_called_once_with(self.root, "https://github.com/Example/code.git", "develop")
         workflow.assert_called_once_with(self.workflow, "https://github.com/Example/roles.git", "policy/stable")
-        publish.assert_called_once_with(self.workflow, "policy/stable", sandbox_policy=install.default_sandbox_policy())
-        installer.assert_called_once_with(self.workspace, None, "init", True, False, None, workprompts=self.workflow)
-        self.assertEqual(["workspace", "workflow", "publish", "install"], calls)
+        publish.assert_not_called()
+        installer.assert_called_once_with(self.workspace, None, "init", True, False, None,
+                                           workprompts=self.workflow, workflow_branch="policy/stable")
+        self.assertEqual(["workspace", "workflow", "install"], calls)
 
     def test_workspace_and_workflow_branches_are_checked_out_and_workflow_defaults_are_pushed(self):
         shared_url = "https://github.com/example/shared.git"
@@ -170,15 +167,20 @@ class InstallerWizardTest(unittest.TestCase):
         before = git(origin, "rev-parse", "refs/heads/main")
         env = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"url.{origin.as_uri()}.insteadOf",
                "GIT_CONFIG_VALUE_0": shared_url, "HERMES_INSTALL_PARENT": ""}
-        with patch.dict(os.environ, env), patch.object(install, "install") as install_call, redirect_stdout(StringIO()):
+        def publish_inside_install(*args, workprompts, workflow_branch):
+            install.publish_workprompts(workprompts, workflow_branch, sandbox_policy=install.default_sandbox_policy())
+
+        with patch.dict(os.environ, env), patch.object(install, "install", side_effect=publish_inside_install) as install_call, \
+                redirect_stdout(StringIO()):
             self.assertEqual(0, install.main(["init", "--non-interactive", "--workspace-repo", "example/shared",
                                              "--workflow-repo", "example/shared", "--workflow-branch", "workflow"]))
-        install_call.assert_called_once_with(self.workspace, None, "init", True, False, None, workprompts=self.workflow)
+        install_call.assert_called_once_with(self.workspace, None, "init", True, False, None,
+                                             workprompts=self.workflow, workflow_branch="workflow")
         self.assertEqual("main", git(self.workspace, "branch", "--show-current"))
         self.assertEqual("workflow", git(self.workflow, "branch", "--show-current"))
         self.assertEqual(before, git(origin, "rev-parse", "refs/heads/main"))
         self.assertEqual(git(self.workflow, "rev-parse", "HEAD"), git(origin, "rev-parse", "refs/heads/workflow"))
-        self.assertEqual({"codex-sandbox.json", *(f"{role}.md" for role in install.ROLES)},
+        self.assertEqual({"codex-sandbox.yaml", *(f"{role}.md" for role in install.ROLES)},
                          set(git(origin, "ls-tree", "--name-only", "refs/heads/workflow").splitlines()))
 
     def test_fresh_setup_rejects_positional_local_workspace_and_file_repo_before_cloning(self):
@@ -207,14 +209,6 @@ class InstallerWizardTest(unittest.TestCase):
         self.assertIn("Installation cancelled", declined[-1])
         declined[5].assert_not_called()
         declined[3].assert_not_called()
-
-    def test_publication_failure_leaves_setup_unbound(self):
-        result = self.run_installer(self.flags, tty=False, status=1,
-                                    publish_error=RuntimeError("GitHub protected branch rejected the commit"))
-        self.assertIn("GitHub protected branch", result[-1])
-        self.assertEqual(["workspace", "workflow", "publish"], result[6])
-        result[1].assert_not_called()
-        self.assertFalse((self.root / project.HOME_NAME).exists())
 
     def bind_existing(self, *, manifest=False):
         checkout(self.workspace, "example/workspace")
@@ -274,7 +268,8 @@ class InstallerWizardTest(unittest.TestCase):
         ref = "refs/remotes/origin/governing-policy"
         git(self.workspace, "update-ref", ref, "HEAD")
         result = self.run_installer(["--project-ref", ref, *self.flags], tty=False, managed=True)
-        result[1].assert_called_once_with(self.workspace, MANIFEST, "init", True, False, ref, workprompts=self.workflow)
+        result[1].assert_called_once_with(self.workspace, MANIFEST, "init", True, False, ref,
+                                         workprompts=self.workflow, workflow_branch="policy/stable")
         with patch.object(install, "approved_manifest", side_effect=ValueError("Invalid project definition")):
             rejected = self.run_installer(["--project-ref", ref, *self.flags], tty=False, managed=True, status=1)
         self.assertIn("Invalid project definition", rejected[-1])
@@ -293,8 +288,9 @@ class InstallerWizardTest(unittest.TestCase):
         home = self.bind_existing()
         (home / install.FRESH_INSTALL_PENDING).write_text("pending\n")
         result = self.run_installer(["init", *self.flags], tty=False)
-        self.assertEqual(["workspace", "workflow", "publish", "install"], result[6])
-        result[1].assert_called_once_with(self.workspace, None, "init", True, False, None, workprompts=self.workflow)
+        self.assertEqual(["workspace", "workflow", "install"], result[6])
+        result[1].assert_called_once_with(self.workspace, None, "init", True, False, None,
+                                         workprompts=self.workflow, workflow_branch="policy/stable")
         self.assertIn("Finish the interrupted setup", self.run_installer(["check"], status=1)[-1])
 
 
@@ -608,7 +604,7 @@ class InstallRootLauncherTest(unittest.TestCase):
                 refresh.assert_called_once()
                 registration.assert_called_once_with(workspace)
                 self.assertTrue((self.home / install.FRESH_INSTALL_PENDING).is_file())
-                return {"coordinator": "created", "architect": "created"}
+                return {"proxy": "created"}
 
             cron = stack.enter_context(patch.object(install, "ensure_default_jobs", side_effect=ensure_cron))
             output = stack.enter_context(redirect_stdout(StringIO()))
@@ -616,8 +612,7 @@ class InstallRootLauncherTest(unittest.TestCase):
         registration.assert_called_once_with(self.workspace)
         cron.assert_called_once_with(self.workspace)
         app.assert_not_called()
-        self.assertIn("Created the Coordinator cron job.", output.getvalue())
-        self.assertIn("Created the Architect cron job.", output.getvalue())
+        self.assertIn("Created the Proxy cron job.", output.getvalue())
         self.assertIn("start it to run the scheduled jobs", output.getvalue())
         manifest_repos.assert_not_called()
         for path in (".gitignore", project.MANIFEST_FILE):
@@ -625,7 +620,7 @@ class InstallRootLauncherTest(unittest.TestCase):
         self.assertFalse((self.home / project.PROJECT_REF_FILE).exists())
         prompts = workprompts.registered_repository(self.home)
         self.assertEqual(self.root / install.WORKPROMPTS_NAME, prompts)
-        self.assertEqual(install.default_sandbox_policy(), json.loads(git(prompts, "show", "HEAD:codex-sandbox.json")))
+        self.assertEqual(install.default_sandbox_policy(), yaml.safe_load(git(prompts, "show", "HEAD:codex-sandbox.yaml")))
         self.assertTrue(self.launcher.is_file())
         self.assertTrue(self.update_launcher.is_file())
         self.assertFalse((self.home / install.FRESH_INSTALL_PENDING).exists())
@@ -648,7 +643,7 @@ class InstallRootLauncherTest(unittest.TestCase):
             app = stack.enter_context(patch.object(install, "select_github_app"))
 
             def initialize(workspace, env):
-                app.assert_called_once_with(self.workspace, self.home, None)
+                app.assert_not_called()
                 self.assertEqual(self.workspace, workspace)
                 self.assertEqual(workflow, workprompts.registered_repository(self.home))
 
@@ -674,21 +669,20 @@ class InstallRootLauncherTest(unittest.TestCase):
             app = stack.enter_context(patch.object(install, "select_github_app"))
             protect = stack.enter_context(patch.object(install, "protect_if_deployed"))
             cron = stack.enter_context(patch.object(install, "ensure_default_jobs", return_value={
-                "coordinator": "reused", "architect": "created",
+                "proxy": "reused",
             }))
             output = stack.enter_context(redirect_stdout(StringIO()))
             install.install(self.workspace, None, "update", False, False, None)
         register.assert_not_called()
         app.assert_not_called()
         cron.assert_called_once_with(self.workspace)
-        self.assertIn("Reused the Coordinator cron job.", output.getvalue())
-        self.assertIn("Created the Architect cron job.", output.getvalue())
+        self.assertIn("Reused the Proxy cron job.", output.getvalue())
         self.assertIn("start it to run the scheduled jobs", output.getvalue())
         protect.assert_called_once_with(self.template, self.workspace, self.home)
         self.assertEqual(before, binding.read_bytes())
         prompts = workprompts.registered_repository(self.home)
         self.assertEqual(self.root / install.WORKPROMPTS_NAME, prompts)
-        self.assertEqual(sorted(["codex-sandbox.json", *(f"{role}.md" for role in install.ROLES)]),
+        self.assertEqual(sorted(["codex-sandbox.yaml", *(f"{role}.md" for role in install.ROLES)]),
                          git(prompts, "ls-tree", "--name-only", "HEAD").splitlines())
         self.assertEqual("", git(self.workspace, "status", "--porcelain"))
 

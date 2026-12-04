@@ -7,6 +7,7 @@ import subprocess
 
 
 NAME = "hermes_kanban_role"
+PLAN = "hermes_kanban_plan"
 MEMORY_TOOLSET = "hermes_kanban_memory"
 WORKPROMPT = "hermes_workprompt"
 MEMORY = "hermes_project_memory"
@@ -67,15 +68,6 @@ def register(context):
         except (ValueError, OSError, subprocess.SubprocessError):
             return {"status": "blocked", "reason": "The workflow operation did not return valid JSON"}
 
-    def handle(args, **_):
-        action = args.get("action")
-        arguments = args.get("arguments", [])
-        if (not isinstance(action, str) or action not in actions or not isinstance(arguments, list)
-                or len(arguments) > 40 or any(not isinstance(value, str) for value in arguments)
-                or sum(len(value) for value in arguments) > 120_000):
-            return json.dumps({"status": "blocked", "reason": "Invalid action or arguments for this profile"})
-        return json.dumps(invoke(action, arguments), ensure_ascii=False)
-
     def read_document(document):
         value = invoke(f"{document}-read")
         if not isinstance(value, dict):
@@ -122,16 +114,32 @@ def register(context):
     if not actions:
         return
 
-    description = "Run a scoped project operation. Supply each argument as its own string. " + " ".join(
-        f"{action}: {usage}" for action, usage in actions.items())
-    schema = {"name": NAME, "description": description, "parameters": {
-        "type": "object", "additionalProperties": False, "required": ["action"],
-        "properties": {"action": {"type": "string", "enum": list(actions)},
-                       "arguments": {"type": "array", "items": {"type": "string"}}}}}
+    def register_operations(name, toolset, allowed):
+        def handle(args, **_):
+            action = args.get("action")
+            arguments = args.get("arguments", [])
+            if (not isinstance(action, str) or action not in allowed or not isinstance(arguments, list)
+                    or len(arguments) > 40 or any(not isinstance(value, str) for value in arguments)
+                    or sum(len(value) for value in arguments) > 120_000):
+                return json.dumps({"status": "blocked", "reason": "Invalid action or arguments for this profile"})
+            return json.dumps(invoke(action, arguments), ensure_ascii=False)
+
+        description = "Run a scoped project operation. Supply each argument as its own string. " + " ".join(
+            f"{action}: {usage}" for action, usage in allowed.items())
+        schema = {"name": name, "description": description, "parameters": {
+            "type": "object", "additionalProperties": False, "required": ["action"],
+            "properties": {"action": {"type": "string", "enum": list(allowed)},
+                           "arguments": {"type": "array", "items": {"type": "string"}}}}}
+        context.register_tool(name=name, toolset=toolset, schema=schema, handler=handle)
+
     def guard(tool_name="", **_):
-        if tool_name not in (NAME, WORKPROMPT, MEMORY):
+        if tool_name not in (NAME, PLAN, WORKPROMPT, MEMORY):
             return {"action": "block", "message": "Use the scoped Hermes project tool in this role profile."}
         return None
 
-    context.register_tool(name=NAME, toolset=NAME, schema=schema, handler=handle)
+    register_operations(NAME, NAME, actions)
+    if role == "architect":
+        register_operations(PLAN, "hermes_kanban_planning", {
+            name: usage for name, usage in actions.items() if name not in {"create", "comment"}
+        })
     context.register_hook("pre_tool_call", guard)

@@ -37,7 +37,7 @@ class InstallRefreshTest(unittest.TestCase):
             "codex/auth.json": b'{"sentinel": "local Codex credentials"}\n',
             "codex/config.toml": b'default_permissions = "operator-chosen"\n',
             "kanban-workflow/default-codex-model": b"custom-codex-model\n",
-            "kanban-workflow/github-app.json": b'{"sentinel": "local App configuration"}\n',
+            "kanban-workflow/github-app.yaml": b'{"sentinel": "local App configuration"}\n',
             "kanban-workflow/project-ref": b"refs/remotes/origin/main\n",
             "kanban-workflow/project-source": b"example/workspace\n",
             "kanban/boards/example/board.json": b'{"project_id":"p_existing","name":"Project"}\n',
@@ -79,6 +79,10 @@ class InstallRefreshTest(unittest.TestCase):
 
         def hermes_command(argv, *, env):
             self.assertEqual(str(home), env["HERMES_HOME"])
+            if argv[1] == "-p":
+                self.assertIn(argv[2], ("architect", "coordinator"))
+                self.assertEqual(["config", "set", "tools.tool_search.enabled", "off"], argv[3:])
+                return
             self.assertEqual(["hermes", "profile", "install"], argv[:3])
             self.assertEqual(["--force", "--yes"], argv[4:])
             source = Path(argv[3])
@@ -113,7 +117,7 @@ class InstallRefreshTest(unittest.TestCase):
             context.enter_context(redirect_stdout(StringIO()))
             install.install(workspace, project, "update", True, False, "refs/remotes/origin/main")
         runner.assert_called_once()
-        self.assertEqual(4, command.call_count)
+        self.assertEqual(6, command.call_count)
         for relative, content in saved.items():
             with self.subTest(path=relative):
                 self.assertEqual(content, (home / relative).read_bytes())

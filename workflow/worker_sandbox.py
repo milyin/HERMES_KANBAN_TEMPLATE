@@ -6,7 +6,7 @@ import json
 import re
 
 
-POLICY_PATH = "codex-sandbox.json"
+POLICY_PATH = "codex-sandbox.yaml"
 DEFAULT_POLICY = {
     "version": 1,
     "filesystem": "workspace",

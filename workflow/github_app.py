@@ -48,7 +48,7 @@ def host_only():
 
 def default_config():
     home = os.environ.get("HERMES_KANBAN_HOME") or os.environ.get("HERMES_HOME")
-    return (Path(home) if home else Path.home() / ".hermes") / "kanban-workflow" / "github-app.json"
+    return (Path(home) if home else Path.home() / ".hermes") / "kanban-workflow" / "github-app.yaml"
 
 
 def private_file(path):
@@ -62,7 +62,7 @@ def private_file(path):
 def validate_project_config(config):
     required = {"app_id", "slug", "repositories"}
     if not isinstance(config, dict) or set(config) not in (required, required | {"wiki_repository"}):
-        raise ValueError("Project github-app.json accepts app_id, slug, repositories, and an optional wiki_repository")
+        raise ValueError("Project github-app.yaml accepts app_id, slug, repositories, and an optional wiki_repository")
     app_id = config["app_id"]
     slug = config["slug"]
     allowed = config["repositories"]
@@ -131,35 +131,32 @@ def _project_key(home):
 def read_project_config(home):
     from project_policy import read_project_setting
 
-    config = read_project_setting(home, "github-app.json")
+    config = read_project_setting(home, "github-app.yaml")
     return None if config is None else validate_project_config(config)
 
 
 def load_config(path=None, *, wiki_repository=None):
     host_only()
-    from project_policy import recorded_repository
+    from project_policy import read_yaml, recorded_repository
 
     default = default_config()
     path = default if path is None else Path(path).expanduser()
-    runtime_path = path.name == "github-app.json" and path.parent.name == "kanban-workflow"
+    runtime_path = path.name == "github-app.yaml" and path.parent.name == "kanban-workflow"
     home = path.parent.parent if runtime_path else None
     if home is not None and recorded_repository(home) is not None:
         config = read_project_config(home)
         if config is None:
-            raise ValueError("The bound project workflow checkout has no github-app.json. See doc/GITHUB_APP.md.")
+            raise ValueError("The bound project workflow checkout has no github-app.yaml. See doc/GITHUB_APP.md.")
         if wiki_repository is not None and config.get("wiki_repository") != wiki_repository.casefold():
             raise ValueError("The requested repository is no longer configured for Architect Wiki publication")
         return {**config, "private_key": str(_project_key(home))}
     if path != default and recorded_repository(default.parent.parent) is not None:
-        raise ValueError("Use github-app.json in the bound project workflow checkout for this deployment")
+        raise ValueError("Use github-app.yaml in the bound project workflow checkout for this deployment")
     if not path.is_file():
         raise ValueError("GitHub App publication requires configuration. See doc/GITHUB_APP.md.")
-    try:
-        config = json.loads(private_file(path).read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        raise ValueError("GitHub App configuration is not valid JSON") from None
-    if not isinstance(config, dict):
-        raise ValueError("Use a JSON object for GitHub App configuration")
+    config = read_yaml(private_file(path))
+    if config is None:
+        raise ValueError(f"GitHub App configuration disappeared: {path}")
     if not isinstance(config.get("slug"), str) or not APP_SLUG.fullmatch(config["slug"]):
         raise ValueError("Configure the GitHub App slug")
     repos = config.get("repositories")

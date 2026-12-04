@@ -61,12 +61,12 @@ class WorkerSandboxTest(unittest.TestCase):
                 workprompts.register(home, checkout)
                 self.assertEqual(DEFAULT_POLICY, kanban.worker_sandbox_policy())
 
-                path = checkout / "codex-sandbox.json"
+                path = checkout / "codex-sandbox.yaml"
                 custom = {**DEFAULT_POLICY, "filesystem": "read-only"}
                 path.write_text(json.dumps(custom))
                 self.assertEqual(custom, kanban.worker_sandbox_policy())
                 path.write_text(json.dumps({**custom, "filesystem": "unsupported"}))
-                with self.assertRaisesRegex(ValueError, "codex-sandbox.json"):
+                with self.assertRaisesRegex(ValueError, "codex-sandbox.yaml"):
                     kanban.worker_sandbox_policy()
                 path.unlink()
                 self.assertEqual(DEFAULT_POLICY, kanban.worker_sandbox_policy())
@@ -104,5 +104,5 @@ class WorkerSandboxTest(unittest.TestCase):
             with patch.object(kanban, "workprompt_repository", return_value=repo):
                 block = kanban.allowlist_block(repo / "app.log", denied, sandbox=DEFAULT_POLICY)
             self.assertEqual(["example.org"], block["allowlist_hosts"])
-            self.assertIn(str(repo / "codex-sandbox.json"), block["reason"])
+            self.assertIn(str(repo / "codex-sandbox.yaml"), block["reason"])
             self.assertIn("commit the change", block["reason"])
