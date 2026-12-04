@@ -297,16 +297,15 @@ class RolesTest(unittest.TestCase):
                 self.assertTrue({"--resume", "--continue", "--create-if-missing"}.isdisjoint(argv))
                 launches.append(cwd)
                 self.assertEqual(env["TERMINAL_CWD"], str(cwd))
-                self.assertEqual(env["HERMES_KANBAN_APPROVED_SHA"], HEAD)
                 self.assertEqual(env["HERMES_KANBAN_HOME"], str(home))
                 self.assertEqual(env["HERMES_KANBAN_WORKSPACE"], str(workspace))
-                self.assertEqual(HEAD, roles.scheduled_revision(home, "coordinator"))
                 return '{"type":"result","exit_code":0,"text":"Reconciled the board","session_id":"gateway-session-id"}'
 
             with patch.object(project, "approved_ref", return_value="refs/remotes/origin/main"), \
                     patch.object(roles, "hermes_home", return_value=home), \
                     patch.object(roles, "lock", return_value=nullcontext(object())), \
-                    patch.object(roles, "policy_and_revision", return_value=(manifest, HEAD)), \
+                    patch.object(roles, "policy_and_revision",
+                                 side_effect=[(manifest, HEAD)] * 2 + [(manifest, OLD_HEAD)] * 2), \
                     patch.object(roles, "git", side_effect=["https://github.com/example/project.git", ""] * 2) as git, \
                     patch.object(roles, "read_quota", return_value={"windows": []}), \
                     patch.object(roles, "command", side_effect=launch):
@@ -315,7 +314,7 @@ class RolesTest(unittest.TestCase):
             self.assertEqual(2, len(launches))
             self.assertTrue(all(not path.exists() for path in launches))
             self.assertEqual("old-gateway-session", roles.load(state)["session_id"])
-            self.assertIsNone(roles.scheduled_revision(home, "coordinator"))
+            self.assertFalse((home / "kanban-workflow" / "coordinator-scheduled-revision.json").exists())
             self.assertTrue(all(call.args[0] == workspace for call in git.call_args_list))
 
     def test_nightly_memory_review_uses_four_fresh_memory_only_chats_and_reports_failures(self):
@@ -326,7 +325,6 @@ class RolesTest(unittest.TestCase):
             with project.installation_lock(workspace, external=True) as home:
                 project.bind_workspace(workspace, home)
             workprompts.register(home, workprompts.initialize(parent / "project-workflow"))
-            os.environ["HERMES_KANBAN_APPROVED_SHA"] = HEAD
             launches = {}
 
             def launch(argv, *, cwd, env, timeout):
@@ -335,7 +333,6 @@ class RolesTest(unittest.TestCase):
                 self.assertFalse(cwd.is_relative_to(workspace))
                 self.assertEqual(str(cwd), env["TERMINAL_CWD"])
                 self.assertEqual("0", env["HERMES_ENABLE_PROJECT_PLUGINS"])
-                self.assertNotIn("HERMES_KANBAN_APPROVED_SHA", env)
                 self.assertEqual(roles.MEMORY_TOOLSET, argv[argv.index("--toolsets") + 1])
                 self.assertIn("--oneshot", argv)
                 self.assertTrue({"--resume", "--continue", "--skills"}.isdisjoint(argv))
@@ -355,27 +352,16 @@ class RolesTest(unittest.TestCase):
             self.assertIn("developer (blocked) | Model unavailable", output.getvalue())
             self.assertIn("reviewer (completed) | Memory reviewed", output.getvalue())
 
-    def test_gateway_role_tools_receive_pin_and_unknown_result_preserves_it(self):
+    def test_gateway_role_tools_ignore_previous_scheduled_revision_state(self):
         with TemporaryDirectory() as temporary, patch.dict(os.environ):
             home = Path(temporary).resolve()
-            workspace = home / "workspace"
-            os.environ.pop("HERMES_KANBAN_APPROVED_SHA", None)
-            with patch.object(roles, "command", side_effect=WorkflowError("Chat timed out")) as chat:
-                with self.assertRaisesRegex(WorkflowError, "Chat timed out"):
-                    roles.scheduled_chat(home, workspace, "coordinator", HEAD, "Reconcile", {})
-                with self.assertRaisesRegex(WorkflowError, "previous coordinator pass did not confirm completion"):
-                    roles.scheduled_chat(home, workspace, "coordinator", OLD_HEAD, "Reconcile", {})
-                chat.assert_called_once()
-
-            def scoped_action(args):
-                self.assertEqual("coordinator", args.role)
-                self.assertEqual(HEAD, os.environ["HERMES_KANBAN_APPROVED_SHA"])
-                return {"revision": HEAD}
-
+            roles.save(home / "kanban-workflow" / "coordinator-scheduled-revision.json", "obsolete state")
             with patch.object(roles, "hermes_home", return_value=home), \
                     patch.object(sys, "argv", ["roles.py", "--role", "coordinator", "project"]), \
-                    patch.object(roles, "perform", side_effect=scoped_action), redirect_stdout(StringIO()):
+                    patch.object(roles, "policy_and_revision", return_value=(MANIFEST, HEAD)), \
+                    redirect_stdout(StringIO()) as output:
                 self.assertEqual(0, roles.main())
+            self.assertIn(HEAD, output.getvalue())
 
     def test_retarget_changes_only_app_draft_base_after_verified_merge(self):
         parent = {"card": "t_b", "pr_url": URL.replace("42", "41"), "head_sha": OLD_HEAD, "branch": "kanban/t_b"}

@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 WORKFLOW = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(WORKFLOW / "code"), str(WORKFLOW), str(WORKFLOW.parent / "scripts")]
@@ -57,7 +57,6 @@ jobs:
         cards = jobs["tactical"]["elements"]["cards"]
         self.assertEqual("architect", cards["profile"])
         self.assertEqual("hermes_kanban_role", cards["toolsets"])
-        self.assertTrue(cards["project_context"])
         self.assertIn("Translate actionable priorities", cards["prompt"])
         self.assertTrue(cards["prompt"].endswith("Project-specific instruction."))
         flow = jobs["operational"]["elements"]["keep-flowing"]
@@ -106,7 +105,7 @@ jobs:
         config.write_text("jobs: {}\n")
         self.assertEqual({}, proxy_cron.effective_jobs(self.system, self.project))
 
-    def test_new_mode_can_use_project_context_and_builtin_name_can_choose_tools_only(self):
+    def test_board_skill_selection_follows_tools_and_quota_is_independent(self):
         config = self.project / "cron.yaml"
         config.write_text('''modes:
   roadmap: [hermes_kanban_plan]
@@ -118,18 +117,29 @@ jobs:
         mode: roadmap
       coordinator-memory:
         mode: plan
+        check_quota: true
 ''')
-        elements = proxy_cron.effective_jobs(self.system, self.project)["strategic"]["elements"]
+        jobs = proxy_cron.effective_jobs(self.system, self.project)
+        elements = jobs["strategic"]["elements"]
         plan = elements["plan"]
         notes = elements["coordinator-memory"]
+        flow = jobs["operational"]["elements"]["keep-flowing"]
         with patch.object(proxy_cron, "scheduled_run",
                           return_value={"status": "reconciled", "summary": "Planned work"}) as run, \
                 patch.object(proxy_cron, "private_role_directory", return_value=TemporaryDirectory()), \
-                patch.object(proxy_cron, "fresh_role_chat", return_value="Reviewed notes") as chat:
+                patch.object(proxy_cron, "fresh_role_chat", return_value="Reviewed notes") as chat, \
+                patch.object(proxy_cron, "quota_exhausted", side_effect=[True, False]) as quota:
             self.assertEqual("Planned work", proxy_cron.run_element(plan, None, None, {}))
+            self.assertEqual(proxy_cron.QUOTA_PAUSED, proxy_cron.run_element(notes, None, None, {}))
+            chat.assert_not_called()
             self.assertEqual("Reviewed notes", proxy_cron.run_element(notes, None, None, {}))
-        run.assert_called_once_with("architect", plan["prompt"], toolsets="hermes_kanban_planning",
-                                    check_quota=False)
+            self.assertEqual("Planned work", proxy_cron.run_element(flow, None, None, {}))
+        self.assertEqual([
+            call("architect", plan["prompt"], toolsets="hermes_kanban_planning", check_quota=False),
+            call("coordinator", flow["prompt"], toolsets=flow["toolsets"], check_quota=True),
+        ], run.call_args_list)
+        self.assertEqual(2, quota.call_count)
+        chat.assert_called_once()
         self.assertEqual("coordinator", chat.call_args.args[0])
         self.assertEqual("hermes_kanban_memory", chat.call_args.kwargs["toolsets"])
 

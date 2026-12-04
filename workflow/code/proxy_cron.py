@@ -15,16 +15,17 @@ from dateutil.tz import tzlocal
 
 from project import environment
 from project_policy import read_yaml
-from roles import (WORKFLOW_TOOLSETS, WorkflowError, command, fresh_role_chat, hermes_home, load, lock,
-                   private_role_directory, save, scheduled_run, workspace, workprompt_repository)
+from roles import (QUOTA_PAUSED, WORKFLOW_TOOLSETS, WorkflowError, command, fresh_role_chat,
+                   hermes_home, load, lock, private_role_directory, quota_exhausted, save, scheduled_run,
+                   workspace, workprompt_repository)
 from workprompts import PROFILES
 
 
 CONFIG = "cron.yaml"
 POLL_SECONDS = 300
 JOB_FIELDS = {"schedule", "enabled", "elements"}
-RUN_FLAGS = ("project_context", "check_quota")
-ELEMENT_FIELDS = {"profile", "mode", "enabled", "prompts", "append_prompts", *RUN_FLAGS}
+ELEMENT_FIELDS = {"profile", "mode", "enabled", "prompts", "append_prompts", "check_quota"}
+BOARD_TOOLSETS = {WORKFLOW_TOOLSETS["hermes_kanban_role"], WORKFLOW_TOOLSETS["hermes_kanban_plan"]}
 
 
 def mapping(value, where, fields=None):
@@ -117,7 +118,7 @@ def effective_jobs(system, project):
                     continue
                 change = mapping(raw_element, where, ELEMENT_FIELDS)
                 element = job["elements"].setdefault(name, {
-                    "mode": None, "enabled": True, "prompts": [], **dict.fromkeys(RUN_FLAGS, False),
+                    "mode": None, "enabled": True, "prompts": [], "check_quota": False,
                 })
                 element.update({key: value for key, value in change.items() if key not in {"prompts", "append_prompts"}})
                 if "prompts" in change:
@@ -139,8 +140,7 @@ def effective_jobs(system, project):
                 raise ValueError(f"{where}.profile must name a workflow profile")
             if mode is not None and not isinstance(mode, str):
                 raise ValueError(f"{where}.mode must be a name or null")
-            for flag in RUN_FLAGS:
-                boolean(element[flag], f"{where}.{flag}")
+            boolean(element["check_quota"], f"{where}.check_quota")
             if boolean(element["enabled"], f"{where}.enabled") and job["enabled"]:
                 if mode is not None and mode not in modes:
                     raise ValueError(f"{where}.mode refers to an undefined mode: {mode}")
@@ -153,8 +153,10 @@ def effective_jobs(system, project):
 
 def run_element(element, home, root, env):
     profile, prompt, toolsets = (element[key] for key in ("profile", "prompt", "toolsets"))
-    if any(element[flag] for flag in RUN_FLAGS):
+    if profile in {"architect", "coordinator"} and (toolsets is None or BOARD_TOOLSETS.intersection(toolsets.split(","))):
         return scheduled_run(profile, prompt, toolsets=toolsets, check_quota=element["check_quota"])["summary"]
+    if element["check_quota"] and quota_exhausted():
+        return QUOTA_PAUSED
     with private_role_directory(home, root) as folder:
         return fresh_role_chat(profile, Path(folder), prompt, env, toolsets=toolsets, timeout=300)
 
@@ -206,7 +208,7 @@ def main():
                     print(f"{name}: disabled")
             return 0
         env = {**environment(root, home=home), "HERMES_ENABLE_PROJECT_PLUGINS": "0"}
-        for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME", "HERMES_KANBAN_APPROVED_SHA"):
+        for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME"):
             env.pop(name, None)
         runtime = home / "kanban-workflow"
         with lock(runtime / "proxy-cron.lock", blocking=False) as lease:

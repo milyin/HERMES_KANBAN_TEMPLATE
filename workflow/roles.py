@@ -34,6 +34,7 @@ WORKFLOW_TOOLSETS = {
     "hermes_workprompt": "hermes_workprompt",
 }
 ROLE_TOOLSETS = f"hermes_kanban_role,hermes_workprompt,{MEMORY_TOOLSET}"
+QUOTA_PAUSED = "Codex allowance is exhausted. New work will be checked on the next scheduled pass."
 PROJECT_DOCUMENT_ACTIONS = {"workprompt-read", "workprompt-commit", "memory-read", "memory-commit"}
 ROLE_PROFILES = {"architect", "coordinator", "developer", "reviewer"}
 ARCHITECT = {"project", "document", "list", "show", "github",
@@ -80,9 +81,6 @@ def policy_and_revision():
         guidance = git(root, "ls-tree", revision, "--", "AGENTS.md")
         manifest = {**metadata, "mode": "repository", "workspace": repository,
                     "authoritative_docs": ["AGENTS.md"] if guidance.startswith(("100644 blob ", "100755 blob ")) else []}
-    pinned = os.environ.get("HERMES_KANBAN_APPROVED_SHA")
-    if pinned and pinned != revision:
-        raise WorkflowError("The approved project revision changed during this role pass; reconcile on the next pass")
     return manifest, revision
 
 
@@ -777,17 +775,6 @@ def publish(args):
         return publish_locked(args)
 
 
-def scheduled_revision_path(home, role):
-    return home / "kanban-workflow" / f"{role}-scheduled-revision.json"
-
-
-def scheduled_revision(home, role):
-    value = load(scheduled_revision_path(home, role))
-    if value is not None and (not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", value)):
-        raise WorkflowError(f"Invalid saved governing revision for the {role} scheduled pass")
-    return value
-
-
 def private_role_directory(home, root):
     temporary_root = (home / "cache" / "scratch").resolve()
     if (not temporary_root.is_relative_to(home) or temporary_root.is_relative_to(root)
@@ -826,18 +813,12 @@ def fresh_role_chat(role, context, instructions, env, *, toolsets, skill=None, t
     return final["text"].strip() + "\n"
 
 
-def scheduled_chat(home, root, role, revision, instructions, env, *, toolsets=ROLE_TOOLSETS):
-    pin_path = scheduled_revision_path(home, role)
-    pending = scheduled_revision(home, role)
-    if pending and pending != revision:
-        raise WorkflowError(f"The previous {role} pass did not confirm completion at {pending}. "
-                            f"Verify that it stopped before clearing {pin_path}")
-    with private_role_directory(home, root) as directory:
-        save(pin_path, revision)
-        content = fresh_role_chat(role, Path(directory), instructions, env, toolsets=toolsets,
-                                  skill=f"hermes-kanban-{role}")
-    pin_path.unlink()
-    return content
+def quota_exhausted():
+    try:
+        quota = read_quota()
+    except (WorkflowError, OSError, WebSocketException):
+        return False
+    return any(window["used_percent"] >= 100 for window in quota["windows"])
 
 
 def refresh_memory():
@@ -848,7 +829,7 @@ def refresh_memory():
     if workprompt_repository() is None:
         raise WorkflowError("No project workflow repository is registered for memory review")
     env = {**environment(root, home=home), "HERMES_ENABLE_PROJECT_PLUGINS": "0"}
-    for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME", "HERMES_KANBAN_APPROVED_SHA"):
+    for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME"):
         env.pop(name, None)
     instructions = (
         "Review your project's saved memory using hermes_project_memory. Read the current notes and revision. "
@@ -883,7 +864,7 @@ def scheduled_run(role, prompt=None, *, toolsets=ROLE_TOOLSETS, check_quota=None
     with lock(home / "kanban-workflow" / f"{role}.lock", blocking=False) as lease:
         if lease is None:
             raise WorkflowError(f"A {role} run is already active")
-        manifest, revision = policy_and_revision()
+        manifest = policy()
         if manifest.get("mode") != "repository":
             if github_repo(git(root, "remote", "get-url", "origin")) != github_repo(
                 manifest["workspace"].get("source_url", manifest["workspace"]["url"])
@@ -894,14 +875,9 @@ def scheduled_run(role, prompt=None, *, toolsets=ROLE_TOOLSETS, check_quota=None
             with lock(home / "kanban-workflow" / "project-fetch.lock"):
                 git(root, "fetch", "--no-tags", "--no-recurse-submodules", "origin",
                     f"refs/heads/{branch}:{ref}")
-                manifest, revision = policy_and_revision()
-        if check_quota:
-            try:
-                quota = read_quota()
-            except (WorkflowError, OSError, WebSocketException):
-                quota = {"windows": []}
-            if any(window["used_percent"] >= 100 for window in quota["windows"]):
-                return {"status": "paused", "summary": "Codex allowance is exhausted. New work will be checked on the next scheduled pass."}
+                policy()
+        if check_quota and quota_exhausted():
+            return {"status": "paused", "summary": QUOTA_PAUSED}
         instructions = {
             "architect": ("Read the approved project documents and the live board. "
                           "Record actionable direction on verified cards and summarize the next priorities."),
@@ -909,13 +885,12 @@ def scheduled_run(role, prompt=None, *, toolsets=ROLE_TOOLSETS, check_quota=None
                             "Route new work, resolve or escalate blockers, reconcile existing PRs and apply "
                             "the quota-checked dispatch command to eligible work. Summarize actual changes and operator requests."),
         }
-        env = {**environment(root, home=home), "HERMES_ENABLE_PROJECT_PLUGINS": "0",
-               "HERMES_KANBAN_APPROVED_SHA": revision}
+        env = {**environment(root, home=home), "HERMES_ENABLE_PROJECT_PLUGINS": "0"}
         for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME"):
             env.pop(name, None)
-        content = scheduled_chat(home, root, role, revision, prompt or instructions[role], env, toolsets=toolsets)
-        if policy_and_revision()[1] != revision:
-            raise WorkflowError("The governing revision changed during the role pass; reconcile the board before rerunning")
+        with private_role_directory(home, root) as directory:
+            content = fresh_role_chat(role, Path(directory), prompt or instructions[role], env,
+                                      toolsets=toolsets, skill=f"hermes-kanban-{role}")
         return {"status": "reconciled", "summary": content}
 
 
@@ -1055,8 +1030,6 @@ def main():
     home = hermes_home()
     os.environ.update(HERMES_HOME=str(home), HERMES_KANBAN_HOME=str(home))
     try:
-        if args.role in {"architect", "coordinator"} and (revision := scheduled_revision(home, args.role)):
-            os.environ["HERMES_KANBAN_APPROVED_SHA"] = revision
         result = perform(args)
         if args.action == "run":
             print(result["summary"].rstrip())

@@ -12,7 +12,6 @@ jobs:
       plan:
         profile: architect
         mode: plan
-        project_context: true
         prompts: [cron-prompts/plan.md]
       architect-memory:
         profile: architect
@@ -36,7 +35,6 @@ jobs:
       cards:
         profile: architect
         mode: cards
-        project_context: true
         prompts: [cron-prompts/cards.md]
   operational:
     schedule: "*/10 * * * *"
