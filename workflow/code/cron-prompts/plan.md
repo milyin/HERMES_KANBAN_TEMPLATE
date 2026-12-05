@@ -1,3 +1,3 @@
 <!-- Copyright (c) 2026 -->
 
-Assess where the project stands today. Review the rough plans for achieving its goals, update them as needed, and save them in project memory.
+Assess where the project stands today. Review and update the rough plans you memorised for achieving its goals, or draft plans if none exist. Save the current plans in project memory for the cards step.
