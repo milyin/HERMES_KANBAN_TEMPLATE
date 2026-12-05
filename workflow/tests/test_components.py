@@ -153,21 +153,17 @@ class ProjectHandoffTest(unittest.TestCase):
                       overrides=None, merge_final=False, merge_current_base=False, reported_urls=None,
                       merged_components=(), publish=False, legacy=False, excerpt="Exercise every component",
                       terminal=False, resume_error=None, reuse_plan=False):
-        specs = [{"name": name, "repository": f"example/{name}", "mode": "pr"}
+        specs = [{"repository": f"example/{name}", "mode": "pr", **(overrides or {}).get(name, {})}
                  for name in write_names]
-        for item in specs:
-            item.update((overrides or {}).get(item["name"], {}))
-        specs += [{"name": name, "repository": f"example/{name}", "revision": self.revisions[name]}
-                  for name in pins]
-        if reuse_plan:
-            task_file = self.run_dir / "task.md"
-            task_file.parent.mkdir(parents=True, exist_ok=True)
-            task_file.write_text(excerpt, encoding="utf-8")
-            request_args = ["--instruction-file", str(task_file)]
-        else:
-            input_path = self.run_dir / "request.json"
-            kanban.save(input_path, {"instruction": excerpt, "components": specs})
-            request_args = ["--input", str(input_path)]
+        specs += [{"repository": f"example/{name}", "mode": "read_only"} for name in pins]
+        task_file = self.run_dir / "task.md"
+        task_file.parent.mkdir(parents=True, exist_ok=True)
+        task_file.write_text(excerpt, encoding="utf-8")
+        request_args = ["--instruction-file", str(task_file)]
+        if not reuse_plan:
+            components_file = self.run_dir / "components.json"
+            kanban.save(components_file, specs)
+            request_args.extend(["--components-file", str(components_file)])
         client = MagicMock()
         client.completed = {"turn": {"status": "completed"}}
         client.messages = {}
@@ -187,7 +183,7 @@ class ProjectHandoffTest(unittest.TestCase):
             for name in write_names:
                 checkout = self.workspace / "repos" / name
                 if name in merged_components:
-                    self.assertIn(f"{name}: repos/{name}, preserve the merged PR's exact tested head", instruction)
+                    self.assertIn(f"example/{name}: repos/{name}, preserve the merged PR's exact tested head", instruction)
                     continue
                 if merge_final:
                     self.git(checkout, "merge", "--no-ff", "refs/remotes/origin/release", "-m", "Integrate final")
@@ -206,7 +202,7 @@ class ProjectHandoffTest(unittest.TestCase):
             client.messages["turn"] = json.dumps(dict(
                 status="ready", summary="Changes ready", verification="Tests run",
                 pr_url=None, verification_checkout=None, artifacts=["tests.log"],
-                pull_requests=[dict(component=name, pr_url=urls.get(name), verification_checkout=None)
+                pull_requests=[dict(component=f"example/{name}", pr_url=urls.get(name), verification_checkout=None)
                                for name in write_names],
             ))
             return "turn"
@@ -246,8 +242,8 @@ class ProjectHandoffTest(unittest.TestCase):
         return result
 
     def publish(self, candidate, name, number, *, base="main"):
-        entry = next(item for item in candidate["metadata"]["components"] if item["name"] == name)
         repo = f"example/{name}"
+        entry = next(item for item in candidate["metadata"]["components"] if item["target"] == repo)
         self.published[repo] = dict(url=f"https://github.com/{repo}/pull/{number}", state="OPEN",
                                     headRefName=f"kanban/{CARD}", baseRefName=base, isDraft=True,
                                     headRefOid=entry["head_sha"], headRepository={"nameWithOwner": repo},
@@ -310,9 +306,9 @@ class ProjectHandoffTest(unittest.TestCase):
         self.assertEqual(candidate["status"], "awaiting_publication")
         self.assertEqual(candidate["metadata"]["title"], "Two component changes")
         by_name = {item["name"]: item for item in candidate["metadata"]["components"]}
-        self.assertEqual(by_name["client"]["base_sha"], self.revisions["client"])
-        self.assertNotEqual(by_name["client"]["base_sha"], self.revisions["upstream"])
-        self.assertEqual(by_name["shared"]["head_sha"], self.revisions["shared"])
+        self.assertEqual(by_name["example/client"]["base_sha"], self.revisions["client"])
+        self.assertNotEqual(by_name["example/client"]["base_sha"], self.revisions["upstream"])
+        self.assertEqual(by_name["example/shared"]["head_sha"], self.revisions["shared"])
         self.assertEqual(candidate["artifacts"], [str(self.workspace / "tests.log")])
         self.assertNotIn("References", self.card()["body"])
         self.publish(candidate, "client", 11)
@@ -364,7 +360,7 @@ class ProjectHandoffTest(unittest.TestCase):
         ]:
             with self.subTest(description=description):
                 saved = {**work, "components": [{**component, "initial_pr": initial, "verified_pr": verified}]}
-                declaration = {"client": {"pr_url": reported, "verification_checkout": None}}
+                declaration = {"example/client": {"pr_url": reported, "verification_checkout": None}}
                 if allowed:
                     (evidence,) = kanban.check_components(saved, declaration)
                     self.assertEqual(verified or initial, evidence["pr_url"])
@@ -511,9 +507,13 @@ class ProjectHandoffTest(unittest.TestCase):
         self.published["example/client"] = draft
         self.worker_runs = [{"id": 1, "profile": "developer", "outcome": "blocked", "ended_at": 1}]
         kanban.save(self.run_dir / "intake.json", {"instruction": "Find the failing test", "deliverable": "other", "components": [
-            {"name": name, "repository": f"example/{name}", "mode": "read_only", "revision": self.revisions[name]}
-            for name in ("client", "shared")
+            {"repository": f"example/{name}", "mode": "read_only"} for name in ("client", "shared")
         ]})
+        saved_work = {"components": [
+            {"name": f"example/{name}", "repository": f"example/{name}", "verified_head_sha": self.revisions[name]}
+            for name in ("client", "shared")
+        ]}
+        kanban.save(self.directory / "work.json", saved_work)
         with contextlib.closing(sqlite3.connect(self.database)) as db, db:
             db.execute("UPDATE tasks SET body = ?", (f"Test the existing draft {url}",))
         settled = {**self.card(), "status": "triage", "current_run_id": None}
@@ -528,8 +528,9 @@ class ProjectHandoffTest(unittest.TestCase):
             self.assertEqual("evidence_pending", roles.perform(args)["status"])
 
         self.next_run()
-        input_path = self.run_dir / "request.json"
-        kanban.save(input_path, {"instruction": "Run the test and save a receipt"})
+        task_file = self.run_dir / "task.md"
+        task_file.parent.mkdir(parents=True, exist_ok=True)
+        task_file.write_text("Run the test and save a receipt", encoding="utf-8")
         client = MagicMock()
         client.tools, client.completed, client.messages = {}, {"turn": {"status": "completed"}}, {}
         client.open_thread.return_value = "diagnostic-thread"
@@ -557,16 +558,16 @@ class ProjectHandoffTest(unittest.TestCase):
         client.start_turn.side_effect = test_turn
         with patch.object(codex_runner, "app_server", side_effect=app), patch.object(codex_runner, "wait_for_handoff", return_value=False):
             client.request.return_value = {"data": [{"tools": {"external_write": {}}}]}
-            _, denied = self.invoke("run", request_args=["--input", str(input_path)])
+            _, denied = self.invoke("run", request_args=["--instruction-file", str(task_file)])
             self.assertIn("exposed external MCP tools", denied["reason"])
             client.start_turn.assert_not_called()
             (self.run_dir / "result.json").unlink()
             client.request.return_value = {"data": [], "nextCursor": None}
-            _, result = self.invoke("run", request_args=["--input", str(input_path)])
+            _, result = self.invoke("run", request_args=["--instruction-file", str(task_file)])
         self.assertEqual("ready", result["status"])
         self.assertEqual(head, result["metadata"]["evidence_draft"]["head"])
         self.assertEqual([], result["metadata"]["pull_requests"])
-        self.assertFalse((self.directory / "work.json").exists())
+        self.assertEqual(saved_work, kanban.load(self.directory / "work.json"))
         self.worker_runs.append({"id": 2, "profile": "developer", "outcome": "review_requested", "ended_at": 2})
         self.assertEqual(head, self.invoke("inspect", with_run=False)[1]["evidence_draft"]["head"])
         draft["headRefOid"] = "b" * 40
@@ -603,15 +604,26 @@ class ProjectHandoffTest(unittest.TestCase):
         self.assertTrue(merged["already_merged"])
         self.assertEqual(merged_head, merged["head_sha"])
 
-    def test_read_only_investigation_and_modified_pin(self):
+    def test_read_only_dependency_uses_and_restores_its_default_checkout(self):
         ready = self.run_candidate(write_names=())
         self.assertEqual(ready["status"], "ready")
         self.assertEqual(ready["metadata"]["pull_requests"], [])
-        self.assertEqual(ready["metadata"]["components"][0]["head_sha"], self.revisions["shared"])
-        (self.run_dir / "result.json").unlink()
-        blocked = self.run_candidate(write_names=(), dirty_pin=True)
+        component, = ready["metadata"]["components"]
+        self.assertEqual("example/shared", component["name"])
+        self.assertEqual(self.revisions["shared"], component["head_sha"])
+        checkout = Path(component["checkout"])
+        self.git(self.remotes["shared"], "commit", "--allow-empty", "-m", "Advance the default branch")
+        reviewer_head = self.git(self.remotes["shared"], "rev-parse", "HEAD")
+        self.git(checkout, "fetch", "origin", "main")
+        self.git(checkout, "switch", "--detach", reviewer_head)
+        review = self.invoke("inspect", with_run=False)[1]
+        self.assertEqual(reviewer_head, review["components"][0]["head_sha"])
+        shutil.rmtree(checkout)
+        self.next_run()
+        blocked = self.run_candidate(write_names=(), dirty_pin=True, reuse_plan=True, excerpt="")
         self.assertEqual(blocked["status"], "blocked")
-        self.assertIn("Read-only component shared", blocked["reason"])
+        self.assertIn("Read-only component example/shared", blocked["reason"])
+        self.assertEqual(self.revisions["shared"], self.git(checkout, "rev-parse", "HEAD"))
         self.assertNotIn("References", self.card()["body"])
 
     def test_resume_with_no_new_information_does_not_repeat_the_task_or_checkout(self):

@@ -177,7 +177,7 @@ def codex_workspace_context(work):
                                 f"{component['verified_head_sha']} for integration evidence.\n")
                 continue
             if component["mode"] == "read_only":
-                instruction += f"- {component['name']}: {path}, read-only pin {component['revision']}.\n"
+                instruction += f"- {component['name']}: {path}, read-only checkout.\n"
                 continue
             destination = component.get("verified_pr") or component["initial_pr"] or component["target"]
             instruction += (f"- {component['name']}: {path}, PR {destination}, base {component['base_branch']}, "
@@ -507,12 +507,29 @@ def developer_request(args, intake_path):
     options = {name: value for name, value in checkout.items() if value is not None}
     if args.new_pr:
         options["deliverable"] = "pr"
+    if args.components_file is not None:
+        if options:
+            raise WorkflowError("Put checkout options in the component plan when using --components-file")
+        options["components"] = load(args.components_file)
     if args.instruction_file is not None:
         instruction = args.instruction_file.read_bytes().decode("utf-8")
         return {"instruction": instruction, **options}
     if options:
-        raise WorkflowError("Use --instruction-file with repository, branch, or PR flags")
-    return load(args.input or intake_path)
+        raise WorkflowError("Use --instruction-file with checkout flags or a component plan")
+    return load(intake_path)
+
+
+def preserve_saved_components(intake, previous):
+    if not previous or "components" not in intake:
+        return
+    saved = {github_repo(plan["repository"]): plan for plan in previous.get("component_plans", [])}
+    for spec in intake["components"]:
+        repo = github_repo(spec["repository"])
+        if plan := saved.get(repo):
+            if spec["name"] == repo:
+                spec["name"] = plan["name"]
+            if spec["mode"] == plan["mode"] == "read_only" and not spec["revision"]:
+                spec["revision"] = plan["revision"]
 
 
 def cmd_run(args):
@@ -540,7 +557,7 @@ def cmd_run(args):
             intake_path = run_dir / "intake.json"
             supplied = developer_request(args, intake_path)
             if not isinstance(supplied, dict) or not isinstance(supplied.get("instruction"), str):
-                raise WorkflowError("Supply an instruction string in the input JSON")
+                raise WorkflowError("Supply the task using --instruction-file")
             if request := evidence_for_run(args, directory, card, args.run_id):
                 result = run_evidence(args, run_dir, request, card, supplied["instruction"], model, log_path, lease, sandbox)
                 save(run_dir / "result.json", result)
@@ -567,6 +584,8 @@ def cmd_run(args):
                 if set(supplied) == {"instruction"}:
                     supplied = {**saved_plan, **supplied}
             intake = validate_intake(supplied)
+            if args.components_file is not None:
+                preserve_saved_components(intake, previous)
             if (not thread or restart) and not intake["instruction"].strip():
                 raise WorkflowError("Supply the relevant source excerpts to start a new Codex task")
             if manifest and not (
@@ -735,9 +754,8 @@ def main():
         if name in ("run", "session"):
             sub.add_argument("run_id", type=int)
         if name == "run":
-            request = sub.add_mutually_exclusive_group()
-            request.add_argument("--instruction-file", type=Path, help="UTF-8 Markdown file with the task instructions")
-            request.add_argument("--input", type=Path, help="JSON file with a structured request")
+            sub.add_argument("--instruction-file", type=Path, help="UTF-8 Markdown file with the task instructions")
+            sub.add_argument("--components-file", type=Path, help="JSON array of repositories and their checkout modes")
             publication = sub.add_mutually_exclusive_group()
             publication.add_argument("--new-pr", action="store_true", help="ask Codex to open a new pull request")
             publication.add_argument("--pr", metavar="URL", help="ask Codex to update an existing pull request")

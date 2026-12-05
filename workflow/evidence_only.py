@@ -54,13 +54,16 @@ def pin_request(card, draft, head, manifest, intake, work):
     for spec in intake.get("components", []):
         saved = components.get(spec["name"], {})
         target = github_repo(spec["repository"]).lower() == repository
+        checkout_revision = spec["revision"] or saved.get("revision")
+        if spec["mode"] == "read_only":
+            checkout_revision = checkout_revision or saved.get("verified_head_sha") or saved.get("start_sha")
         if target:
             found = True
             known = saved.get("verified_pr") or spec["pr"]
             if (known and known.rstrip("/").lower() != draft.rstrip("/").lower()
-                    or spec["mode"] == "read_only" and spec["revision"] != head):
+                    or spec["mode"] == "read_only" and checkout_revision and checkout_revision != head):
                 raise WorkflowError("The draft or its head differs from the saved evidence plan")
-        revision = head if target else spec["revision"] or saved.get("verified_head_sha")
+        revision = head if target else checkout_revision or saved.get("verified_head_sha")
         if not COMMIT.fullmatch(revision or ""):
             raise WorkflowError(f"The saved plan has no immutable dependency pin for {spec['name']}")
         pins.append({**spec, "mode": "read_only", "revision": revision, "pr": None, "branch": None})
