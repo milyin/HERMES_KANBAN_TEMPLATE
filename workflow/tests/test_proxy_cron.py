@@ -93,7 +93,7 @@ class ProxyCronTest(unittest.TestCase):
         (self.project / "cron.yaml").write_text('''modes:
   card-authoring: [hermes_kanban_role]
   review-notes: [hermes_project_memory, toolset:session_search]
-  coordinate: [hermes_workprompt]
+  coordinate: [toolset:terminal]
   plan: null
 jobs:
   strategic: null
@@ -124,7 +124,7 @@ jobs:
         self.assertEqual(f"{base_prompt}\n\nProject-specific instruction.", cards["prompt"])
         flow = jobs["operational"]["elements"]["keep-flowing"]
         self.assertEqual("Project-specific instruction.", flow["prompt"])
-        self.assertEqual("hermes_workprompt", flow["toolsets"])
+        self.assertEqual("terminal", flow["toolsets"])
         self.assertFalse(flow["check_quota"])
         self.assertEqual("*/20 * * * *", jobs["operational"]["schedule"])
         self.assertEqual("hermes_kanban_memory,session_search", jobs["housekeeping"]["elements"]["review"]["toolsets"])
@@ -134,6 +134,10 @@ jobs:
         for job, element in (("strategic", "plan"), ("tactical", "cards")):
             self.assertTrue({"kanban", "terminal", "file"}.issubset(
                 jobs[job]["elements"][element]["toolsets"].split(",")))
+        for name, element in jobs["strategic"]["elements"].items():
+            if name.endswith("-memory"):
+                self.assertEqual("skills,hermes_kanban_memory", element["toolsets"])
+                self.assertIn("hermes-kanban-role:project-memory", element["prompt"])
         first = datetime(2026, 12, 4, 3, 5, tzinfo=timezone.utc).timestamp()
         launches = []
 

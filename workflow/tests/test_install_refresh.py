@@ -53,7 +53,7 @@ class InstallRefreshTest(unittest.TestCase):
                 "operator-custom": {"pinned": True, "uses": 7},
                 f"hermes-kanban-{role}": {"locked": True, "uses": 3},
             }, indent=4).encode() + b"\n"
-        saved["profiles/architect/config.yaml"] += (b"platform_toolsets:\n  cli: [hermes_kanban_role, web]\n"
+        saved["profiles/architect/config.yaml"] += (b"platform_toolsets:\n  cli: [hermes_kanban_role, hermes_workprompt, web]\n"
                                                     b"  local: [terminal, file]\n")
         for relative, content in saved.items():
             path = home / relative
@@ -127,9 +127,10 @@ class InstallRefreshTest(unittest.TestCase):
         runner.assert_called_once()
         self.assertEqual(12, command.call_count)
         native = ["kanban", "terminal", "file"]
-        defaults = ["hermes_workprompt", "hermes_kanban_memory", *native]
-        self.assertEqual(["web", *native], toolsets["architect", "platform_toolsets.cli"])
-        self.assertEqual(["terminal", "file", "kanban"], toolsets["architect", "platform_toolsets.local"])
+        memory = ["hermes_kanban_memory", "skills"]
+        defaults = [*memory, *native]
+        self.assertEqual(["web", *defaults], toolsets["architect", "platform_toolsets.cli"])
+        self.assertEqual(["terminal", "file", *memory, "kanban"], toolsets["architect", "platform_toolsets.local"])
         self.assertEqual(defaults, toolsets["architect", "platform_toolsets.cron"])
         for platform in ("cli", "local", "cron"):
             self.assertEqual([*defaults, "hermes_kanban_delivery"], toolsets["coordinator", f"platform_toolsets.{platform}"])
@@ -147,6 +148,9 @@ class InstallRefreshTest(unittest.TestCase):
             self.assertEqual(prompt, (home / "profiles" / role / "SOUL.md").read_bytes())
             self.assertEqual(prompt, (home / "kanban-workflow" / "profiles" / role / "SOUL.md").read_bytes())
         runtime = home / "kanban-workflow"
+        memory_skill = "skills/project-memory/SKILL.md"
+        self.assertEqual((kanban.SOURCE / "code" / memory_skill).read_bytes(),
+                         (runtime / "code" / memory_skill).read_bytes())
         for source, filenames in ((kanban.SOURCE, WORKFLOW_FILES), (install.TEMPLATE / "scripts", PROJECT_FILES)):
             for filename in filenames:
                 deployed = runtime / "code" / filename

@@ -10,13 +10,13 @@ Use the conventional `AGENTS.md` for repository guidance if you have it. The ins
 
 The installer checks out the selected GitHub branch of the **project workflow prompts** repository at `.hermes-kanban-project-workflow/` in the installation directory. The shared template lives beside it at `.hermes-kanban-workflow/`. The board’s source repository is `.hermes-kanban-project-workspace/`.
 
-Setup checks for `developer.md`, `reviewer.md`, `coordinator.md`, `architect.md` and `codex-sandbox.yaml`. It adds any missing files, commits them together and pushes the commit to the selected workflow branch. Existing files are preserved. For example, put the project's review criteria in `reviewer.md` and the Architect's project priorities in `architect.md`. Keep repository build instructions that apply to everyone in the source checkout's usual `AGENTS.md`.
+Setup checks for each profile's `prompt.md` and for `codex-sandbox.yaml`. It adds any missing files, commits them together and pushes the commit to the selected workflow branch. Existing files are preserved. For example, put the project's review criteria in `reviewer/prompt.md` and the Architect's project priorities in `architect/prompt.md`. Keep repository build instructions that apply to everyone in the source checkout's usual `AGENTS.md`.
 
-Hermes reads each role’s committed prompt. For example, ask the Reviewer to remember a project-specific regression check. The Reviewer uses `hermes_workprompt` to read its own instructions and commit the edit. You can also edit the file and commit it yourself. From the installation directory, inspect its history with `git -C .hermes-kanban-project-workflow log -p -- reviewer.md`. Use `./update.sh --create-pr` to share local project workflow commits through a pull request.
+Edit and commit the project prompts to change the profiles' instructions. From the installation directory, inspect their history with `git -C .hermes-kanban-project-workflow log -p -- reviewer/prompt.md`. Use `./update.sh --create-pr` to share local project workflow commits through a pull request.
 
 Each role starts a fresh conversation for each scheduled pass or card run. It loads its committed `<profile>/prompt.md`, named facts from `<profile>/memory/<fact>.md`, and active escalation summaries from `<profile>/escalate/<fact>.md`. The matching `<fact>.log` records distinct occurrences. The tool creates these files when first needed.
 
-During normal work, use `hermes_project_memory` to save durable lessons and log new occurrences of open problems. The nightly review updates memory and escalations in one commit per changed profile. It opens an escalation for a recurring problem that calls for operator action and removes the summary and log when there is evidence of resolution. Git retains the history. Inspect Coordinator escalations with `git -C .hermes-kanban-project-workflow log -p -- coordinator/escalate/`.
+All four profiles get the shared `hermes-kanban-role:project-memory` skill for saving durable lessons and logging new occurrences of open problems. The nightly review updates memory and escalations in one commit per changed profile. It opens an escalation for a recurring problem that calls for operator action and removes the summary and log when there is evidence of resolution. Git retains the history. Inspect Coordinator escalations with `git -C .hermes-kanban-project-workflow log -p -- coordinator/escalate/`.
 
 The base profiles, managed skills and card workflow belong to the template. The deployment makes its tracked source files and their directories read-only during normal use. The updater opens the checkout for Git operations and leaves conflicts editable for the operator. File modes protect against ordinary writes. Use the installation branch to review and publish changes to managed workflow files.
 
@@ -205,13 +205,13 @@ Project setup registers **Kanban Schedule Proxy** in the default Hermes profile.
 
 An optional `.hermes-kanban-project-workflow/cron.yaml` overrides the system file. A job name identifies its schedule and element mapping. An element name identifies its profile, mode, and prompt list. Set only the fields you want to override. Use `prompts` to replace the inherited list or `append_prompts` to add files after it. Prompt paths are relative to the checkout layer that lists them. Use a new name to add a job or element, `null` or `{}` to remove an inherited entry, or `enabled: false` to pause it. `jobs: {}` clears the entire schedule. `elements: {}` clears every step of that job. Omit a mapping to inherit it.
 
-The top-level `modes` mapping gives each mode its tool list. A project can add a mode with any name using lowercase letters, digits, underscores, and hyphens, starting with a letter. It can replace an inherited list by defining the same mode, remove one with `null` or `{}`, or clear them all with `modes: {}`. Use `toolset:kanban` for native board tools, `toolset:hermes_kanban_delivery` for Coordinator recovery and closeout, and `hermes_workprompt` or `hermes_project_memory` for project guidance and memory. Hermes exposes other named groups through `toolset:NAME`. A mode with `[]` asks Hermes for an empty tool selection. Set `mode: null` or leave the mode unset for a new element to use the profile's default tool selection.
+The top-level `modes` mapping gives each mode its tool list. A project can add a mode with any name using lowercase letters, digits, underscores, and hyphens, starting with a letter. It can replace an inherited list by defining the same mode, remove one with `null` or `{}`, or clear them all with `modes: {}`. Use `toolset:kanban` for native board tools, `toolset:hermes_kanban_delivery` for Coordinator recovery and closeout, and `toolset:skills` with `hermes_project_memory` for project memory. Project guidance loads automatically. Hermes exposes other named groups through `toolset:NAME`. A mode with `[]` asks Hermes for an empty tool selection. Set `mode: null` or leave the mode unset for a new element to use the profile's default tool selection.
 
 Cron runs default to `check_quota: false`. Set `check_quota: true` at the top level of the project `cron.yaml` to check the Codex allowance before each scheduled run. An element's explicit `check_quota` value takes precedence over that default. The cron proxy applies the configured quota policy before launching the profile. Architect and Coordinator runs refresh the configured branch for manifest-based projects. Both profiles use native file and terminal tools for repository inspection and native Hermes Kanban operations for board work.
 
 ```yaml
 modes:
-  review-notes: [hermes_project_memory]
+  review-notes: [toolset:skills, hermes_project_memory]
 jobs:
   strategic:
     elements:
@@ -232,8 +232,6 @@ hermes -p default cron list
 ```
 
 Project updates register the proxy if it is missing. To suspend all project jobs, pause the native proxy. To change one job's cadence or pause it, edit its entry in the project `cron.yaml`.
-
-When updating an existing deployment to configurable modes, restart its gateway after active turns settle so it loads the separate `hermes_workprompt` toolset.
 
 ## Verify template changes
 

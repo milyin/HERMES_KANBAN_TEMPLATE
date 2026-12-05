@@ -145,7 +145,7 @@ def _content_bytes(content):
 
 @contextmanager
 def edit_lock(path):
-    """Serialize checkout updates with automated prompt and memory commits."""
+    """Serialize checkout updates with managed project commits."""
     git_dir = Path(_git_text(path, "rev-parse", "--path-format=absolute", "--git-common-dir"))
     with (git_dir / "hermes-workprompts.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -254,24 +254,6 @@ def initialize(path, *, templates=None, sandbox_policy=None):
             _check_targets(path, head, missing)
             _commit_prompts(path, head, missing, "Initialize project workflow prompts")
     return path
-
-
-def edit_prompt(path, profile, content, *, expected_commit=None):
-    name = filename(profile)
-    desired = _content_bytes(content)
-    path = _checkout(path)
-    with edit_lock(path):
-        head = _head(path)
-        if head is None:
-            raise ValueError("Initialize the project workflow prompts repository before editing")
-        entry = _entry(path, head, name)
-        _check_targets(path, head, (name,))
-        current = _git(path, "cat-file", "blob", entry[1]).stdout if entry else b""
-        if current == desired and entry:
-            return head
-        if expected_commit is not None and head != expected_commit:
-            raise ValueError("The project workflow commit changed. Read the current text and retry the edit")
-        return _commit_prompts(path, head, {name: desired}, f"Update {profile} work prompt")
 
 
 def _escalation_changes(path, head, profile, name, edit):

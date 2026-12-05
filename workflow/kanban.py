@@ -21,7 +21,7 @@ from components import (COMMIT, check_component_stack, check_components, compone
                         project_final, save_verified_components)
 from evidence_only import check_draft, load_request
 from references import add_references, reference_url, write_references
-from repository import (PR_PATTERN, command, git_evidence, github_repo, head_repository, pr_evidence, read_pr,
+from repository import (PR_PATTERN, command, git_evidence, github_repo, head_repository, read_pr,
                         verify_native_worktree, verify_pr_checkout)
 
 
@@ -164,6 +164,7 @@ def cmd_install(args):
     needs_lock = []
     configured_workprompts = (destination / "workprompts-root").exists()
     runners = {role: ("run", role) for role in ("architect", "coordinator")}
+    retired_toolsets = {"hermes_workprompt", "hermes_kanban_role", "hermes_kanban_planning"}
     for profile, (model, provider) in profiles.items():
         profile_home = home / "profiles" / profile
         existed = profile in existing_profiles
@@ -192,21 +193,25 @@ def cmd_install(args):
         if scoped_role:
             # Present these tools directly to the profile.
             command([*profile_config, "tools.tool_search.enabled", "off"], env=env)
-            settings = read_yaml(profile_home / "config.yaml") or {}
-            platforms = settings.get("platform_toolsets") or {}
-            defaults = ["hermes_workprompt", "hermes_kanban_memory"]
-            native = ["kanban", "terminal", "file"]
-            if profile == "coordinator":
-                native.append("hermes_kanban_delivery")
-            for platform in ("cli", "local", "cron"):
-                current = platforms.get(platform)
-                existing = defaults if current is None else current
-                enabled = list(dict.fromkeys([
-                    *(name for name in existing if name not in {"hermes_kanban_role", "hermes_kanban_planning"}),
-                    *native,
-                ]))
-                if enabled != current:
-                    command([*profile_config, f"platform_toolsets.{platform}", json.dumps(enabled)], env=env)
+        settings = read_yaml(profile_home / "config.yaml") or {}
+        platforms = settings.get("platform_toolsets") or {}
+        required = ["hermes_kanban_memory", "skills"]
+        if scoped_role:
+            required = [*required, "kanban", "terminal", "file"]
+        if profile == "coordinator":
+            required.append("hermes_kanban_delivery")
+        for platform in dict.fromkeys(("cli", "local", "cron", *platforms)):
+            current = platforms.get(platform)
+            if current is None and not scoped_role:
+                continue  # Hermes defaults include skills and newly installed plugin tools.
+            if not (scoped_role or configured_workprompts):
+                continue
+            enabled = list(dict.fromkeys([
+                *(name for name in current or [] if name not in retired_toolsets),
+                *required,
+            ]))
+            if enabled != current:
+                command([*profile_config, f"platform_toolsets.{platform}", json.dumps(enabled)], env=env)
     if configured_workprompts:
         runners["memory-refresh"] = ("refresh-memory",)
     for name, arguments in runners.items():
@@ -276,7 +281,10 @@ def verified_reference_urls(result):
     requests = evidence.get("pull_requests", [evidence])
     return list(dict.fromkeys(
         reference_url(pr["pr_url"]) for pr in requests
-        if pr.get("pr_url") and pr.get("head_sha") and pr["head_sha"] == pr.get("published_head_sha")
+        if pr.get("pr_url") and (
+            {"head_sha", "published_head_sha"}.isdisjoint(pr)
+            or pr.get("head_sha") and pr["head_sha"] == pr.get("published_head_sha")
+        )
     ))
 
 
@@ -368,7 +376,7 @@ def workprompt_context(snapshot):
             "Verify remembered facts against current project evidence before acting.\n\n" + facts)
     if memory["escalations"]:
         problems = "\n\n".join(f"### {name}\n{entry['summary'].strip()}" for name, entry in memory["escalations"].items())
-        sections.append("Open project escalations. Log a new occurrence through hermes_project_memory.\n\n" + problems)
+        sections.append("Open project escalations.\n\n" + problems)
     return "\n\n".join(sections)
 
 
@@ -513,7 +521,7 @@ def native_worktree_evidence(work, evidence):
     evidence.update(git_evidence(workspace))
 
 
-def reported_pr_evidence(args, work, urls, *, reviewing=False, native_head=None):
+def reported_pr_links(args, work, urls):
     previous = {reference_url(item["pr_url"]): item for item in work["reported_prs"]}
     native = work.get("workspace_mode") == "single-repository"
     native_repo = None
@@ -534,27 +542,11 @@ def reported_pr_evidence(args, work, urls, *, reviewing=False, native_head=None)
         if project_bases is not None and repository not in project_bases:
             raise WorkflowError(f"{repository} is outside the project's approved PR repositories")
 
-        pr = read_pr(url, repository)
-        head = pr["headRefOid"]
-        saved = previous.get(url, {})
-        merged = pr["state"] == "MERGED" and saved.get("head_sha") == head
-        if reference_url(pr["url"]) != url or not COMMIT.fullmatch(head or "") or (pr["state"] != "OPEN" and not merged):
-            raise WorkflowError(f"{url} must be open or merged at its previously verified head")
-        if reviewing and (head != saved["head_sha"] or pr["baseRefName"] != saved["base_branch"]):
-            raise WorkflowError(f"The published head or base changed after handoff for {url}")
-
-        evidence = pr_evidence(pr)
-        if native:
-            if head_repository(pr).lower() != repository or pr["headRefName"] != work["push_branch"]:
-                raise WorkflowError(f"{url} must use the Hermes worktree branch {work['push_branch']}")
-            if native_head != head:
-                raise WorkflowError(f"Published PR head {head} differs from the Hermes worktree at {native_head}")
-            evidence["verification_checkout"] = work["cwd"]
+        link = {"pr_url": url}
         if project_bases is not None:
+            pr = read_pr(url, repository)
             base = pr["baseRefName"]
-            branch = f"kanban/{args.card}"
-            if pr["headRefName"] != branch or head_repository(pr).lower() != repository:
-                raise WorkflowError(f"{url} must use the project card branch {branch} in {repository}")
+            saved = previous.get(url, {})
             required_head = None
             if base not in project_bases[repository]:
                 parent = base.removeprefix("kanban/")
@@ -562,21 +554,24 @@ def reported_pr_evidence(args, work, urls, *, reviewing=False, native_head=None)
                     raise WorkflowError(f"{url} targets a branch outside the approved project bases")
                 proof = verified_stack_base(args, parent, repository)
                 required_head = proof["head_sha"]
-                evidence.update(stack_parent=parent, stack_base=proof)
+                link.update(target=repository, stack_parent=parent, stack_base=proof)
             elif saved.get("stack_parent"):
                 parent = saved["stack_parent"]
                 proof = verified_stack_base(args, parent, repository, merged=True)
                 if any(proof.get(key) != value for key, value in saved["stack_base"].items()):
                     raise WorkflowError(f"The merged predecessor no longer matches the original stack for {url}")
                 required_head = proof["merge_sha"]
-                evidence.update(stack_parent=parent, stack_base=proof, stack_retargeted=True)
-            if required_head and command(
-                ["gh", "api", f"repos/{repository}/compare/{required_head}...{head}", "--jq", ".status"]
-            ) not in {"ahead", "identical"}:
-                raise WorkflowError(f"{url} does not include the verified predecessor commit {required_head}")
-        if merged:
-            evidence["already_merged"] = True
-        pulls.append({**evidence, "target": repository, "published_head_sha": head})
+                link.update(target=repository, stack_parent=parent, stack_base=proof, stack_retargeted=True)
+            if required_head:
+                branch = f"kanban/{args.card}"
+                if pr["headRefName"] != branch or head_repository(pr).lower() != repository:
+                    raise WorkflowError(f"{url} must use the stacked card branch {branch} in {repository}")
+                head = pr["headRefOid"]
+                if not COMMIT.fullmatch(head or "") or command(
+                    ["gh", "api", f"repos/{repository}/compare/{required_head}...{head}", "--jq", ".status"]
+                ) not in {"ahead", "identical"}:
+                    raise WorkflowError(f"{url} does not include the verified predecessor commit {required_head}")
+        pulls.append(link)
     return pulls
 
 
@@ -653,6 +648,9 @@ def cmd_inspect(args):
                 work = load(run / "evidence" / "work.json")
     if not work:
         raise WorkflowError("The developer has not prepared this card's workspace")
+    if work.get("reported_prs"):
+        emit({"workspace": work["cwd"], "repository": work["repository"], "pull_requests": work["reported_prs"]})
+        return
     workspace = Path(work["cwd"])
     if not workspace.is_dir():
         raise WorkflowError(f"The card workspace is unavailable: {workspace}")
@@ -689,15 +687,7 @@ def cmd_inspect(args):
             return
     elif work["repository"]:
         evidence.update(git_evidence(workspace))
-    if "reported_prs" in work:
-        try:
-            evidence["pull_requests"] = reported_pr_evidence(
-                args, work, [item["pr_url"] for item in work["reported_prs"]],
-                reviewing=True, native_head=evidence.get("head_sha"),
-            )
-        except (WorkflowError, OSError, ValueError, RuntimeError) as exc:
-            evidence["pr_problem"] = str(exc)
-    elif work["target"]:
+    if work.get("target"):
         try:
             verify_pr_checkout(work, evidence, declared_checkout=work.get("verification_checkout"))
         except (WorkflowError, OSError, ValueError, RuntimeError) as exc:

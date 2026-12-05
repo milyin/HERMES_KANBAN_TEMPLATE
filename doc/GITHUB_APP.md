@@ -39,6 +39,6 @@ The check requests a short-lived installation token with Contents and Pull reque
 
 ## Draft pull requests
 
-The Developer run receives short-lived App installation tokens for its PR repositories. The App private key stays in the launcher. Allow `github.com` and `api.github.com` in the project’s Codex network policy so `git` and `gh` can publish. After Codex reports the draft links and test results, the launcher verifies the card’s repositories, bases and exact published commits. It records test evidence on each draft and preserves the rest of the description. The Developer hands the verified result to the Reviewer in Kanban.
+The Developer run receives short-lived App installation tokens for the approved PR repositories. The App private key stays in the launcher. Allow `github.com` and `api.github.com` in the project’s Codex network policy so `git` and `gh` can publish. Codex reports the draft links in its result. The Developer passes those links to the Reviewer, who opens each PR on GitHub and records the head reviewed.
 
 If a push succeeds but draft creation is interrupted, Codex can resume the same checkout and finish the draft. If draft evidence needs repair, the Coordinator can return the card through Kanban so the Developer can verify the published head and update the draft. Review completion makes accepted heads ready for the human operator.

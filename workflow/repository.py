@@ -305,16 +305,12 @@ def find_pr(work, head_sha, proposed_url=None, *, merged=False):
     head_repo = head_repository(pr)
     if head_repo.lower() != expected_repo:
         raise WorkflowError(f"The PR head belongs to a different repository: {head_repo}; expected {expected_repo}")
-    return pr_evidence(pr)
-
-
-def pr_evidence(pr):
     checks = [{"name": check.get("name") or check.get("context"),
                "state": check.get("conclusion") or check.get("status") or check.get("state"),
                "url": check.get("detailsUrl") or check.get("targetUrl")}
               for check in (pr.get("statusCheckRollup") or [])]
     return {"pr_url": pr["url"], "head_sha": pr["headRefOid"], "mergeable": pr["mergeable"],
-            "head_repository": head_repository(pr), "base_branch": pr["baseRefName"], "checks": checks}
+            "head_repository": head_repo, "base_branch": pr["baseRefName"], "checks": checks}
 
 
 def verify_pr_checkout(work, evidence, proposed_url=None, declared_checkout=None, *, merged=False):
