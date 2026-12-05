@@ -17,8 +17,9 @@ from urllib.parse import quote
 from websockets.exceptions import WebSocketException
 
 from codex_session import WorkflowError
-from kanban import (CARD_PATTERN, emit, hermes_home, load, lock, references_db, save,
-                    workprompt_context, workprompt_repository, workprompt_snapshot)
+from kanban import (CARD_PATTERN, SESSION_RESTART, card_dir, emit, hermes_home, load, lock,
+                    publisher_available, references_db, save, saved_thread, workprompt_context,
+                    workprompt_repository, workprompt_snapshot)
 from references import add_references
 from repository import PR_PATTERN, command, git, github_repo
 from role_evidence import archive_done, preserve_artifacts, referenced_attachments
@@ -38,7 +39,7 @@ ARCHITECT = {"project", "document", "list", "show", "github",
              "comment", "create"}
 COORDINATOR = {"project", "document", "list", "show", "github", "attachments",
                "comment", "assign", "edit", "link", "specify", "promote", "schedule", "unblock", "reopen-review",
-               "escalate", "clear-escalation", "dispatch", "resume-stack", "merge", "rework-conflict", "archive"}
+               "escalate", "clear-escalation", "dispatch", "restart-session", "resume-stack", "merge", "rework-conflict", "archive"}
 OPERATOR_PUBLICATION_ACTIONS = {"publish", "ready", "draft", "retarget"}
 STACK_REVIEW_ACCEPTED = "Stack accepted for final-base retargeting"
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -716,6 +717,37 @@ def board_action(args):
     return show(args.card)["task"]
 
 
+def restart_session(args):
+    scope = SimpleNamespace(card=args.card, board=policy()["board"])
+    directory = card_dir(scope)
+    with lock(directory / "run.lock", blocking=False) as lease:
+        if lease is None:
+            raise WorkflowError("Wait for the current card launcher to finish before restarting the session")
+        card = show(args.card)
+        task = card["task"]
+        latest = max(card["runs"], key=lambda run: run["id"], default={})
+        if (task["assignee"] != "developer" or task.get("current_run_id") or task.get("claim_lock")
+                or task["status"] not in {"blocked", "triage", "ready", "todo"}
+                or latest.get("profile") != "developer" or latest.get("outcome") != "blocked"
+                or not latest.get("ended_at")):
+            raise WorkflowError("Session recovery requires a settled Developer card and its latest blocked run")
+        thread = saved_thread(directory)
+        work = load(directory / "work.json", {})
+        if (not thread or not work.get("host_publication") or thread.get("cwd") != work.get("cwd")
+                or not any(component.get("mode") == "pr" for component in work.get("components", []))):
+            raise WorkflowError("There is no saved project PR session and component plan for this card")
+        if publisher_available(thread) is not False:
+            raise WorkflowError("The saved session must be verified missing github_app_publish before restarting it")
+        run = latest["id"]
+        database = references_db(scope)
+        starter = {"thread_id": thread["thread_id"], "run_id": run,
+                   "intake_run_id": work.get("run_id", thread.get("run_id"))}
+        save(directory / "runs" / str(run) / "previous-thread.json", thread)
+        save(directory / SESSION_RESTART, starter)
+        return {"status": "restart_pending", "card": args.card, "run_id": run,
+                "thread_id": thread["thread_id"], "database": str(database)}
+
+
 def publish_locked(args):
     from publication import publish_candidates
 
@@ -957,7 +989,7 @@ def parser():
         p = sub.add_parser(action, allow_abbrev=False)
         if action in {"show", "attachments", "comment", "assign", "edit", "link", "specify", "promote",
                       "schedule", "unblock", "reopen-review", "escalate", "clear-escalation", "publish", "ready",
-                      "draft", "retarget", "merge", "rework-conflict", "archive", "resume-stack", "finish-review"}:
+                      "draft", "retarget", "merge", "rework-conflict", "archive", "restart-session", "resume-stack", "finish-review"}:
             p.add_argument("card", type=card_id)
         if action == "list":
             p.add_argument("--archived", action="store_true")
@@ -1033,6 +1065,8 @@ def perform(args):
         return dispatcher(args)
     if action == "publish":
         return publish(args)
+    if action == "restart-session":
+        return restart_session(args)
     if action == "resume-stack":
         return resume_stack(args)
     if action == "rework-conflict":

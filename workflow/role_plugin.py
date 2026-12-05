@@ -41,6 +41,7 @@ ROLE_ACTIONS = {
         "escalate": "CARD QUESTION RECOMMENDATION AFTER_REPLY.",
         "clear-escalation": "CARD.",
         "dispatch": "[--max N]. Dispatch existing eligible work.",
+        "restart-session": "CARD. Return a settled Developer card to dispatch with a fresh Codex session when its saved session lacks the App publisher.",
         "resume-stack": "CARD. Resume an interim accepted stack when its predecessor has merged.",
         "merge": "CARD PR_URL --method merge|squash|rebase.",
         "rework-conflict": "CARD PR_URL. Reopen a Done card for its Developer when its exact reviewed PR has a merge conflict.",
@@ -81,6 +82,36 @@ def reopen_conflicted_card(verification):
         for pid, claim_lock, started_at in changes["terminations"]:
             board._terminate_reclaimed_worker(pid, claim_lock, started_at=started_at)
     return {"status": status, "card": card, "assignee": developer, "reason": reason}
+
+
+def requeue_session_restart(verification):
+    from hermes_cli import kanban_db as board, kanban_db_connect
+    from hermes_cli.kanban_db_dispatch import check_respawn_guard
+
+    card = verification["card"]
+    with kanban_db_connect.connect_closing(db_path=Path(verification["database"])) as conn:
+        task = board.get_task(conn, card)
+        run = board.latest_run(conn, card)
+        if (task is None or task.assignee != "developer" or task.current_run_id or task.claim_lock
+                or run is None or run.id != verification["run_id"] or run.outcome != "blocked"):
+            raise ValueError("The Developer card changed while preparing session recovery")
+        if task.status == "blocked":
+            moved = board.unblock_task(conn, card)
+        elif task.status == "triage":
+            moved = board.specify_triage_task(conn, card)
+        else:
+            moved = False
+        current = board.get_task(conn, card)
+        if current is None or current.status not in {"ready", "todo"} or current.assignee != "developer":
+            raise ValueError("Hermes could not return the card to the Developer’s dispatch queue")
+        if moved:
+            board.add_comment(conn, card, "coordinator", "The saved Codex session lacks the App publisher. Start a fresh "
+                              "session using the same checkout, component plan, evidence, and draft for independent review.")
+        result = {"status": current.status, "card": card, "codex_session": "restart",
+                  "previous_thread_id": verification["thread_id"]}
+        if current.status == "ready" and (hold := check_respawn_guard(conn, card, lane="ready")):
+            result["dispatch_hold"] = hold
+        return result
 
 
 def register(context):
@@ -212,6 +243,11 @@ def register(context):
             if action == "rework-conflict" and result.get("status") == "merge_conflict":
                 try:
                     result = reopen_conflicted_card(result)
+                except (ValueError, sqlite3.Error) as error:
+                    result = {"status": "blocked", "reason": str(error)}
+            if action == "restart-session" and result.get("status") == "restart_pending":
+                try:
+                    result = requeue_session_restart(result)
                 except (ValueError, sqlite3.Error) as error:
                     result = {"status": "blocked", "reason": str(error)}
             return json.dumps(result, ensure_ascii=False)
