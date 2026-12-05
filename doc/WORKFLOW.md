@@ -23,7 +23,7 @@ The developer uses its configured Hermes model to manage Codex. When launching a
 
 In a standalone deployment, the operator creates a free-form card in the Kanban dashboard or CLI and assigns a developer. The developer reads the card and checks that it contains a clear task or issue link and enough context to act. Repository work needs an identifiable repository and branch. For a GitHub issue card, the developer identifies the repository from the issue path and checks its default branch if the card gives no starting branch. If the card asks to update a PR, the developer verifies the PR and its actual head repository and branch, including forks. If anything essential is missing, ambiguous, or conflicting, the developer blocks the card with a specific question before starting Codex. The operator can clarify the card and unblock it.
 
-The Developer passes a JSON request directly to `codex_runner.py run CARD_ID RUN_ID --board BOARD --input REQUEST_FILE`. The launcher saves the effective input, result, and logs in the card's local run directory. Keep the card focused on the task, decisions, and relevant links.
+The Developer passes a JSON request directly to `codex_runner.py run CARD_ID RUN_ID --input REQUEST_FILE`. A local task needs only `instruction`. Add `"deliverable": "pr"` for a new PR or provide the existing URL as `pr`. On a native worktree, the launcher uses the checkout's origin. New PRs use the default branch unless the request specifies a base. The launcher saves the effective input, result, and logs in the card's local run directory. Keep the card focused on the task, decisions, and relevant links.
 
 Use the native Hermes worktree when the card has one. Otherwise, use the Hermes scratch directory and clone the repository there if needed. Hermes owns workspace cleanup. Store Codex session state outside the workspace and preserve deliverables as card attachments or durable links before completion.
 
@@ -33,20 +33,19 @@ The Architect creates unassigned Triage cards from the profile that owns the Her
 
 The project workspace checkout contains the governing documents. A card's component checkouts are separate from the operator's working trees. Preserve the sibling directory layout for builds that use relative dependencies, and retain artifacts with the card. A multi-repository card must account for each required PR and every tested read-only revision in its handoff.
 
-For example, one card can change a generator and run a binding compatibility test in a pinned SDK. The Developer supplies the launcher with a component list like the following. Substitute the actual GitHub repository names, approved base, and tested SDK commit.
+For example, one card can change a generator and run a binding compatibility test in a pinned SDK. The Developer supplies the launcher with a component list like the following. Substitute the GitHub repositories and tested SDK commit. The template uses the project's approved base for the new PR.
 
 ```json
 {
   "instruction": "Implement the generator change and run the SDK compatibility suite against it.",
-  "deliverable": "pr",
   "components": [
-    {"name": "generator", "mode": "pr", "repository": "example/generator", "branch": "main"},
-    {"name": "sdk", "mode": "read_only", "repository": "example/sdk", "revision": "0123456789abcdef0123456789abcdef01234567"}
+    {"name": "generator", "mode": "pr", "repository": "example/generator"},
+    {"name": "sdk", "repository": "example/sdk", "revision": "0123456789abcdef0123456789abcdef01234567"}
   ]
 }
 ```
 
-When the SDK also requires a change, declare it as a second PR component. The review handoff must cover both published PR heads. A local investigation can use `"deliverable": "other"` and read-only components.
+When the SDK also requires a change, declare it as a second PR component. The review handoff must cover both published PR heads. A local investigation can specify only the components with pinned revisions.
 
 ## Codex session and operator access
 
@@ -80,11 +79,11 @@ The reviewer checks the final deliverable and evidence. An open PR must be merge
 
 ### Temporary PR bases
 
-A project PR component can name its directly linked predecessor with `stack_parent`. For a new PR, set `branch` to `kanban/PREDECESSOR_CARD_ID`. The predecessor must have completed independent review on the same board. Its PR must still be open in the same repository at the exact head approved on the card. The host rechecks that evidence before publishing. The dependent PR stays draft while it targets the predecessor.
+A project PR component can name its directly linked predecessor with `stack_parent`. The launcher uses `kanban/PREDECESSOR_CARD_ID` as the base for a new stacked PR. The predecessor must have completed independent review on the same board. Its PR must still be open in the same repository at the exact head approved on the card. The host rechecks that evidence before publishing. The dependent PR stays draft while it targets the predecessor.
 
 The reviewer may record interim findings on the dependent card. Once it is otherwise acceptable, block it for final retargeting so Hermes keeps the checkout. For an otherwise acceptable stacked draft, the Reviewer blocks with a reason starting with `Stack accepted for final-base retargeting`. After the predecessor merges, the Coordinator uses `resume-stack CARD` to return the blocked card to the Developer. A card whose restored lane or assignee is inconsistent needs operator routing before dispatch.
 
-Keep the same component entries in the next intake. Remove `stack_parent` from the retargeted component, set `pr` to the existing child PR URL, and set `branch` to null or its current head branch. The launcher checks that the predecessor’s recorded merge commit is in the final branch and resumes the saved checkout. Codex integrates and tests the final base, then retargets the same draft with `gh` and pushes its tested head. The Developer requests fresh independent review.
+Keep the same component entries in the next intake. Remove `stack_parent` from the retargeted component, set `pr` to the existing child PR URL, and omit `branch` to use the PR's current head branch. The launcher checks that the predecessor’s recorded merge commit is in the final branch and resumes the saved checkout. Codex integrates and tests the final base, then retargets the same draft with `gh` and pushes its tested head. The Developer requests fresh independent review.
 
 ## Installation and updates
 

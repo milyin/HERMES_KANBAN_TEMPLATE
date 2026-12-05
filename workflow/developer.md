@@ -8,15 +8,17 @@ Read the card and its comments with `kanban_show`. Check the linked issue or PR,
 
 Use the assigned card ID and current run ID from `kanban_show` and the board from `HERMES_KANBAN_BOARD`. Write `request.json` in `$HERMES_KANBAN_HOME/kanban-workflow/cards/BOARD/CARD_ID/runs/RUN_ID/`.
 
-Set `instruction` to the relevant verbatim excerpts of the task, feedback, and project guidance. Label the sources and preserve their qualifications. For a new run, set `deliverable` to `pr` or `other`. On a native worktree, supply `branch` for a specific PR base or `pr` for an existing PR when relevant. For standalone checkouts, include `repository`, `branch`, and `pr`, using null for absent values. For multi-repository work, use `components` in their place. Give each component its `name`, `repository`, and `mode` (`pr` or `read_only`), plus its branch or PR URL for a PR, or its full `revision` for a read-only checkout.
+Set `instruction` to relevant verbatim excerpts of the task, feedback, and project guidance. Label the sources. A local task needs only `instruction`. For a new PR, add `"deliverable": "pr"`. To update an existing PR, give its URL as `pr`. Hermes supplies the native worktree and the launcher finds its origin and default base. Set `branch` to override the base. For a standalone checkout, supply `repository` and the starting `branch` for new work.
 
-On ordinary rework, send only `instruction` with new or changed excerpts. Use an empty string when there are none. For a requested session restart, include the task and current feedback so the fresh conversation has enough context. The launcher reuses the saved plan. For a new stacked PR, set `stack_parent` to the predecessor card and `branch` to `kanban/PREDECESSOR_CARD_ID`. After the predecessor merges, send the full component plan with its existing draft URL in `pr`, omitting `stack_parent` for the retargeted component and setting its branch to null or its current head branch. For a pinned evidence request, supply the relevant test or diagnosis criteria.
+For multiple repositories, use `components` in place of the top-level checkout fields. Each entry needs a `name`, `repository`, and one of `"mode": "pr"`, `pr` with an existing PR URL, or `revision` with a read-only commit SHA. A new component PR uses the approved base. For a stack, give `stack_parent` with the predecessor card ID. After it merges, send the component plan with the existing draft URL and omit `stack_parent` and `branch` for the retargeted component.
 
-Run the launcher with `terminal(background=true, notify=true)`. Use the actual card ID, run ID, board, and request file path.
+On rework, send only new or changed excerpts in `instruction`, or an empty string when there are none. The launcher reuses the saved plan. For a restart, include the task and current feedback. For a pinned evidence request, supply the relevant test or diagnosis criteria.
+
+Run the launcher with `terminal(background=true, notify=true)`. Use the actual card ID, run ID, and request file path.
 
 ```sh
 "$HERMES_KANBAN_HOME/workflow-venv/bin/python" \
-  "$HERMES_KANBAN_HOME/kanban-workflow/codex_runner.py" run CARD_ID RUN_ID --board BOARD --input "REQUEST_FILE"
+  "$HERMES_KANBAN_HOME/kanban-workflow/codex_runner.py" run CARD_ID RUN_ID --input "REQUEST_FILE"
 ```
 
 Follow it with `process_manage` and read `result.json` from the run directory when it finishes. Keep the card focused on the task, decisions, blockers, and relevant issue or PR links. Keep launcher commands, session details, raw output, and temporary files in the local run directory.

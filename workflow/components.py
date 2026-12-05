@@ -18,7 +18,7 @@ CARD = re.compile(r"t_[0-9a-f]+")
 COMPONENT_FIELDS = {"name", "repository", "branch", "pr", "mode", "revision"}
 
 
-def intake_components(items, deliverable):
+def intake_components(items, deliverable=None):
     if not isinstance(items, list):
         raise WorkflowError("components must be a list of repository specifications")
     names = set()
@@ -26,12 +26,19 @@ def intake_components(items, deliverable):
     specs = []
     for spec in items:
         if not isinstance(spec, dict) or set(spec) - COMPONENT_FIELDS - {"stack_parent"}:
-            raise WorkflowError("Each component needs a name, repository and mode")
+            raise WorkflowError("Use component entries with a name, repository, and PR intent or pinned revision")
         if not all(value is None or isinstance(value, str) for value in spec.values()):
             raise WorkflowError("Component fields must contain strings or null")
         stack_parent = (spec.get("stack_parent") or "").strip()
         spec = {key: (spec.get(key) or "").strip() or None for key in COMPONENT_FIELDS}
-        name, url, mode = (spec[key] for key in ("name", "repository", "mode"))
+        name, url = spec["name"], spec["repository"]
+        mode = spec["mode"]
+        if not mode:
+            if spec["revision"]:
+                mode = "read_only"
+            elif spec["pr"]:
+                mode = "pr"
+        spec["mode"] = mode
         if not name or not NAME.fullmatch(name) or name in names:
             raise WorkflowError("Give each component a unique lowercase name")
         if not url:
@@ -40,13 +47,13 @@ def intake_components(items, deliverable):
         if repo in repositories:
             raise WorkflowError(f"Repository {repo} appears more than once")
         if mode == "pr":
-            if (not spec["branch"] and not spec["pr"]) or spec["revision"]:
-                raise WorkflowError(f"PR component {name} requires a branch or existing PR URL")
+            if spec["revision"]:
+                raise WorkflowError(f"PR component {name} cannot have a read-only revision")
         elif mode == "read_only":
             if spec["branch"] or spec["pr"] or not COMMIT.fullmatch(spec["revision"] or ""):
                 raise WorkflowError(f"Read-only component {name} requires its full commit SHA")
         else:
-            raise WorkflowError(f"Component {name} needs mode pr or read_only")
+            raise WorkflowError(f"Component {name} needs mode pr, an existing PR, or a full read-only revision")
         if stack_parent:
             if mode != "pr" or not CARD.fullmatch(stack_parent):
                 raise WorkflowError(f"Component {name}: stack_parent requires a valid Kanban card and PR mode")
@@ -54,7 +61,7 @@ def intake_components(items, deliverable):
         names.add(name)
         repositories.add(repo)
         specs.append({**spec, "repository": remote_url(url)})
-    if (deliverable == "pr") != any(spec["mode"] == "pr" for spec in specs):
+    if deliverable is not None and (deliverable == "pr") != any(spec["mode"] == "pr" for spec in specs):
         raise WorkflowError("PR deliverables require at least one PR component; other deliverables may use read-only components")
     return specs
 
@@ -82,8 +89,12 @@ def component_plans(specs, manifest):
             base = f"kanban/{stack_parent}"
         else:
             base = plan["approved_base"]
-        if manifest and spec["mode"] == "pr" and not spec["pr"] and spec["branch"] != base:
-            raise WorkflowError(f"Component {name} must target approved base {base}")
+        if spec["mode"] == "pr" and not spec["pr"]:
+            plan["branch"] = spec["branch"] or base
+            if not plan["branch"]:
+                raise WorkflowError(f"PR component {name} needs a starting branch")
+            if manifest and plan["branch"] != base:
+                raise WorkflowError(f"Component {name} must target approved base {base}")
         plans.append(plan)
     paths = [Path(plan["path"]) for plan in plans]
     for index, path in enumerate(paths):

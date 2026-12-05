@@ -550,10 +550,10 @@ def cmd_run(args):
                 if type(prior_run) is not int:
                     raise WorkflowError("The saved Codex session has no input plan. Supply the repository or deliverable details.")
                 prior_path = directory / "runs" / str(prior_run) / "intake.json"
-                saved_plan = read_intake(prior_path, plain=source is not None)
+                saved_plan = read_intake(prior_path)
                 if set(supplied) == {"instruction"}:
                     supplied = {**saved_plan, **supplied}
-            intake = validate_intake(supplied, plain=source is not None)
+            intake = validate_intake(supplied)
             if (not thread or restart) and not intake["instruction"].strip():
                 raise WorkflowError("Supply the relevant source excerpts to start a new Codex task")
             if manifest and not (

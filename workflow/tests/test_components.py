@@ -155,15 +155,15 @@ class ProjectHandoffTest(unittest.TestCase):
                       overrides=None, merge_final=False, merge_current_base=False, reported_urls=None,
                       merged_components=(), publish=False, legacy=False, excerpt="Exercise every component",
                       terminal=False, resume_error=None, reuse_plan=False):
-        specs = [{"name": name, "repository": f"example/{name}", "mode": "pr", "branch": "main"}
+        specs = [{"name": name, "repository": f"example/{name}", "mode": "pr"}
                  for name in write_names]
         for item in specs:
             item.update((overrides or {}).get(item["name"], {}))
-        specs += [{"name": name, "repository": f"example/{name}", "mode": "read_only",
-                   "revision": self.revisions[name]} for name in pins]
+        specs += [{"name": name, "repository": f"example/{name}", "revision": self.revisions[name]}
+                  for name in pins]
         request = {"instruction": excerpt}
         if not reuse_plan:
-            request.update(deliverable="pr" if write_names else "other", components=specs)
+            request["components"] = specs
         input_path = self.run_dir / "request.json"
         kanban.save(input_path, request)
         client = MagicMock()
@@ -282,7 +282,7 @@ class ProjectHandoffTest(unittest.TestCase):
 
     def run_stack(self, *, legacy=False):
         return self.run_candidate(write_names=("client",), pins=(),
-                                  overrides={"client": {"stack_parent": PARENT, "branch": f"kanban/{PARENT}"}}, legacy=legacy)
+                                  overrides={"client": {"stack_parent": PARENT}}, legacy=legacy)
 
     def retargeted_intake(self, *, valid_merge):
         predecessor = self.stack()

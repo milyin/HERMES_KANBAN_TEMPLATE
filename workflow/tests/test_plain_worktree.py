@@ -112,10 +112,15 @@ class PlainWorktreeTest(unittest.TestCase):
         self.git(self.source, "update-ref", "refs/remotes/origin/main", self.start)
         self.git(self.source, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
 
-    def run_developer(self, *, deliverable="other", pr_url=None, verification_checkout=None,
-                      excerpt="Implement the test change.", excluded=()):
+    def run_developer(self, *, deliverable=None, pr_url=None, verification_checkout=None,
+                      excerpt="Implement the test change.", excluded=(), existing_pr=None):
         input_path = self.run_dir / "request.json"
-        kanban.save(input_path, {"instruction": excerpt, "deliverable": deliverable})
+        request = {"instruction": excerpt}
+        if deliverable is not None:
+            request["deliverable"] = deliverable
+        if existing_pr is not None:
+            request["pr"] = existing_pr
+        kanban.save(input_path, request)
         client = MagicMock()
         client.completed = {"turn": {"status": "completed"}}
         client.messages = {}
@@ -233,8 +238,9 @@ class PlainWorktreeTest(unittest.TestCase):
                 patch.object(github_app, "load_config", return_value=config), \
                 patch.object(github_app, "developer_tokens", return_value={"example/repo": "fixture-token"}) as tokens, \
                 patch.object(repository, "read_pr", side_effect=self.github_pr):
-            result = self.run_developer(deliverable="pr", pr_url=PR_URL)
+            result = self.run_developer(existing_pr=PR_URL, pr_url=PR_URL)
         self.assertEqual("ready", result["status"])
+        self.assertEqual(PR_URL, kanban.load(self.directory / "work.json")["initial_pr"])
         self.assertEqual("fixture-token", self.worker_environment["GH_TOKEN"])
         tokens.assert_called_once_with(config, ["example/repo"])
 

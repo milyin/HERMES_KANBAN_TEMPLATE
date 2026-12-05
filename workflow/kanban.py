@@ -472,30 +472,36 @@ def pending_session_restart(directory, thread):
     return restart if thread and restart.get("thread_id") == thread["thread_id"] else None
 
 
-def read_intake(path, *, plain=False):
-    return validate_intake(load(path), plain=plain)
+def read_intake(path):
+    return validate_intake(load(path))
 
 
-def validate_intake(value, *, plain=False):
-    if not isinstance(value, dict):
-        raise WorkflowError("Supply the task information in the intake JSON file")
-    if set(value) == {"instruction", "deliverable", "components"}:
-        instruction = value["instruction"]
-        deliverable = value["deliverable"]
-        if not isinstance(instruction, str) or deliverable not in ("pr", "other"):
-            raise WorkflowError("Specify the work and whether the deliverable is a PR or another result")
-        return dict(instruction=instruction, deliverable=deliverable,
-                    components=intake_components(value["components"], deliverable))
-    keys = {"instruction", "repository", "branch", "pr", "deliverable"}
-    if plain and {"instruction", "deliverable"} <= set(value) <= keys:
-        value = {key: value.get(key) for key in keys}
-    if set(value) != keys or not all(item is None or isinstance(item, str) for item in value.values()):
-        raise WorkflowError("Intake needs instruction, repository, branch, pr, and deliverable fields")
+def validate_intake(value):
+    if not isinstance(value, dict) or not isinstance(value.get("instruction"), str):
+        raise WorkflowError("Supply an instruction string in the input JSON")
     instruction = value["instruction"]
-    value = {key: (item or "").strip() or None for key, item in value.items() if key != "instruction"}
-    if not isinstance(instruction, str) or value["deliverable"] not in ("pr", "other"):
-        raise WorkflowError("Specify the work and whether the deliverable is a PR or another result")
-    return {**value, "instruction": instruction}
+    deliverable = value.get("deliverable")
+    if isinstance(deliverable, str):
+        deliverable = deliverable.strip()
+    if "deliverable" in value and deliverable not in ("pr", "other"):
+        raise WorkflowError("Use pr or other for the deliverable")
+
+    if "components" in value:
+        if value.keys() - {"instruction", "deliverable", "components"}:
+            raise WorkflowError("Specify repository and PR details in the component entries")
+        components = intake_components(value["components"], deliverable)
+        deliverable = "pr" if any(item["mode"] == "pr" for item in components) else "other"
+        return dict(instruction=instruction, deliverable=deliverable, components=components)
+
+    checkout_fields = {"repository", "branch", "pr"}
+    if value.keys() - checkout_fields - {"instruction", "deliverable"}:
+        raise WorkflowError("Use repository, branch, or pr to specify checkout details")
+    checkout = {key: value.get(key) for key in checkout_fields}
+    if not all(item is None or isinstance(item, str) for item in checkout.values()):
+        raise WorkflowError("Checkout details must be strings or null")
+    checkout = {key: (item or "").strip() or None for key, item in checkout.items()}
+    deliverable = deliverable or ("pr" if checkout["pr"] else "other")
+    return dict(instruction=instruction, deliverable=deliverable, **checkout)
 
 
 def native_worktree_evidence(work, evidence):
