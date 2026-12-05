@@ -39,7 +39,13 @@ case ${1:-} in
             printf 'Initialize a Hermes project deployment in %s first.\n' "$shell_root" >&2
             exit 1
         fi
-        workspace=$(python3 "$template/scripts/project.py" --workspace "$runtime_home")
+        workflow_python="$runtime_home/workflow-venv/bin/python"
+        if [[ ! -f "$workflow_python" || ! -x "$workflow_python" ]]; then
+            printf 'Workflow Python is missing or not executable at %s. Run ./install.sh init from the workflow checkout.\n' \
+                "$workflow_python" >&2
+            exit 1
+        fi
+        workspace=$("$workflow_python" "$template/scripts/project.py" --workspace "$runtime_home")
         ;;
     *)
         if [[ $# -gt 1 ]]; then

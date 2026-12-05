@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -46,6 +47,13 @@ class ExternalLayoutTest(unittest.TestCase):
             project.bind_workspace(self.workspace, home)
         (self.home / project.PROJECT_REF_FILE).write_text("refs/remotes/origin/main\n")
         (self.home / project.PROJECT_SOURCE_FILE).write_text(MANIFEST["workspace"]["url"] + "\n")
+        self.install_workflow_python()
+
+    def install_workflow_python(self):
+        python = self.home / "workflow-venv" / "bin" / "python"
+        python.parent.mkdir(parents=True, exist_ok=True)
+        python.write_text('#!/bin/sh\nexec ' + shlex.quote(sys.executable) + ' "$@"\n')
+        python.chmod(0o700)
 
     def test_external_workspace_is_bound_and_other_siblings_cannot_claim_runtime(self):
         self.initialize_external()
@@ -100,6 +108,7 @@ class ExternalLayoutTest(unittest.TestCase):
         (workspace / "local-note.txt").write_text("Preserve local work.\n")
         with project.installation_lock(workspace, external=True) as home:
             project.bind_workspace(workspace, home)
+        self.install_workflow_python()
         return workspace
 
     def test_plain_repository_registers_and_sets_board_without_manifest_or_ignore_file(self):
@@ -200,6 +209,16 @@ with connect_closing(board="default") as db:
         with patch.dict(os.environ, {**env, "HERMES_KANBAN_HOME": str(self.home)}, clear=True):
             with self.assertRaisesRegex(ValueError, "is bound to"):
                 hermes_dashboard.dashboard_context(self.template, self.template)
+        bootstrap_bin = self.parent / "bootstrap bin"
+        bootstrap_bin.mkdir()
+        python3 = bootstrap_bin / "python3"
+        python3.write_text(
+            '#!/bin/sh\n'
+            'if [ "${2-}" = --board ]; then echo "Unexpected board lookup through PATH" >&2; exit 99; fi\n'
+            f'exec {shlex.quote(sys.executable)} "$@"\n'
+        )
+        python3.chmod(0o700)
+        env["PATH"] = f"{bootstrap_bin}{os.pathsep}{env['PATH']}"
         shell = subprocess.run(
             ["bash", "-ec", 'source "$1"; printf "%s\\n" "$HERMES_KANBAN_HOME" "$HERMES_KANBAN_WORKSPACE" '
              '"$CODEX_HOME" "$HERMES_KANBAN_BOARD"', "test-shell", str(self.template / ".hermes-env.sh")],
@@ -208,16 +227,50 @@ with connect_closing(board="default") as db:
         self.assertEqual([str(self.home), str(self.workspace), str(self.home / "codex"), self.policy["board"]],
                          shell.stdout.splitlines())
         runtime = self.home / "kanban-workflow" / "codex_runner.py"
-        runtime.touch()
-        python = self.home / "workflow-venv" / "bin" / "python"
-        python.parent.mkdir(parents=True)
-        python.write_text('#!/bin/sh\nprintf "%s\\n" "$HERMES_KANBAN_BOARD" "$@"\n')
-        python.chmod(0o700)
+        runtime.write_text('import os, sys\nprint(os.environ["HERMES_KANBAN_BOARD"], *sys.argv, sep="\\n")\n')
         session = subprocess.run(
             [str(self.template / "workflow" / "session.sh"), "t_123"],
             env=env, text=True, capture_output=True, check=True,
         )
         self.assertEqual([self.policy["board"], str(runtime), "connect", "t_123"], session.stdout.splitlines())
+
+    def test_uninstalled_shell_uses_bootstrap_python(self):
+        self.copy_shell_launch_files()
+        bootstrap_bin = self.parent / "bootstrap bin"
+        bootstrap_bin.mkdir()
+        log = self.parent / "bootstrap calls"
+        python3 = bootstrap_bin / "python3"
+        python3.write_text(
+            f'#!/bin/sh\nprintf "%s\\n" "$2" >> {shlex.quote(str(log))}\n'
+            f'exec {shlex.quote(sys.executable)} "$@"\n'
+        )
+        python3.chmod(0o700)
+        env = {"PATH": f"{bootstrap_bin}{os.pathsep}{os.environ.get('PATH', os.defpath)}"}
+        shell = subprocess.run(
+            ["bash", "-ec", 'source "$1"; printf "%s\\n" "$HERMES_KANBAN_HOME" "${HERMES_KANBAN_BOARD-unset}"',
+             "test-shell", str(self.template / ".hermes-env.sh")],
+            env=env, text=True, capture_output=True, check=True,
+        )
+        self.assertEqual([str(self.template / ".hermes-local"), "unset"], shell.stdout.splitlines())
+        self.assertEqual(["--default-workspace", "--home", "--board"], log.read_text().splitlines())
+        self.assertFalse((self.template / ".hermes-local").exists())
+
+    def test_installed_launchers_report_missing_workflow_python(self):
+        self.initialize_external()
+        self.copy_shell_launch_files()
+        python = self.home / "workflow-venv" / "bin" / "python"
+        python.unlink()
+        for argv in (
+            ["bash", "-ec", 'source "$1"', "test-shell", str(self.template / ".hermes-env.sh")],
+            [str(self.template / "env.sh"), "--deployment-root", str(self.parent)],
+            [str(self.template / "workflow" / "session.sh"), "t_123"],
+        ):
+            with self.subTest(argv=argv):
+                result = subprocess.run(argv, env={"PATH": os.environ.get("PATH", os.defpath)},
+                                        text=True, capture_output=True)
+                self.assertEqual(1, result.returncode)
+                self.assertIn(str(python), result.stderr)
+                self.assertIn("Run ./install.sh init", result.stderr)
 
     def copy_shell_launch_files(self):
         for source in ("env.sh", ".hermes-env.sh", "scripts/project.py", "scripts/profile_names.py",
