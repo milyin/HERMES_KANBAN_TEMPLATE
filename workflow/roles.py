@@ -944,7 +944,7 @@ def repair_publication(args):
         if receipt is None and final.get("status") in {"ready", "awaiting_publication"}:
             receipt = final
         if not receipt or not (receipt.get("verification") or "").strip():
-            raise WorkflowError("No saved exact-head test receipt. Have the Developer rerun github_app_publish with its evidence")
+            raise WorkflowError("No saved exact-head test receipt. Have the Developer report test evidence for the published head")
         work = publication_work(scope, directory, receipt)
         if not task.get("workspace_path") or Path(task["workspace_path"]).resolve() != Path(work["cwd"]):
             raise WorkflowError("The saved candidate no longer matches the card workspace")

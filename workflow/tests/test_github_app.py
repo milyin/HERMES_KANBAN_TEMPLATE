@@ -6,10 +6,11 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import github_app
 import workprompts
+from worker_github import developer_environment
 
 
 REPO = "example/component"
@@ -99,6 +100,57 @@ class GitHubAppTest(unittest.TestCase):
         with patch.object(github_app, "sign") as sign, self.assertRaisesRegex(ValueError, "allowlist"):
             github_app.installation_token(CONFIG, "other/repo")
         sign.assert_not_called()
+
+    def test_developer_auth_groups_only_card_repositories_by_installation(self):
+        repositories = [REPO, "example/server", "second/library"]
+        permissions = {"contents": "write", "pull_requests": "write"}
+        with patch.object(github_app, "sign", return_value="jwt"), patch.object(github_app, "api", side_effect=[
+            {"slug": "example-app"},
+            {"app_slug": "example-app", "id": 8},
+            {"app_slug": "example-app", "id": 8},
+            {"app_slug": "example-app", "id": 9, "permissions": {"workflows": "write"}},
+            {"token": "app-eight", "permissions": permissions},
+            {"token": "app-nine", "permissions": {**permissions, "workflows": "write"}},
+        ]) as api:
+            tokens = github_app.developer_tokens({**CONFIG, "repositories": repositories + ["example/unrelated"]},
+                                                repositories)
+        self.assertEqual({REPO: "app-eight", "example/server": "app-eight", "second/library": "app-nine"}, tokens)
+        self.assertEqual(api.call_args_list[-2:], [
+            call("/app/installations/8/access_tokens", "jwt", {"repositories": ["component", "server"],
+                                                              "permissions": permissions}),
+            call("/app/installations/9/access_tokens", "jwt", {"repositories": ["library"],
+                                                              "permissions": {**permissions, "workflows": "write"}}),
+        ])
+
+    def test_developer_commands_receive_app_auth_and_git_does_not_send_it_to_other_repositories(self):
+        with patch.object(github_app, "load_config", return_value=CONFIG), \
+                patch.object(github_app, "developer_tokens", return_value={REPO: "fixture-token"}), \
+                developer_environment({"PATH": os.environ["PATH"]}, [REPO]) as env:
+            self.assertEqual("fixture-token", env["GH_TOKEN"])
+            config = Path(env["GH_CONFIG_DIR"])
+            self.assertTrue(config.is_dir())
+            git = ["git", "config", "--get-urlmatch", "http.extraHeader"]
+            scoped = subprocess.run([*git, f"https://github.com/{REPO}.git"], env=env, text=True, capture_output=True)
+            unrelated = subprocess.run([*git, f"https://github.com/{REPO}-another.git"], env=env, capture_output=True)
+            self.assertEqual(0, scoped.returncode)
+            self.assertIn("Authorization: Basic ", scoped.stdout)
+            self.assertEqual(1, unrelated.returncode)
+        self.assertFalse(config.exists())
+
+    def test_ordinary_gh_dispatches_to_the_matching_app_installation(self):
+        with tempfile.TemporaryDirectory() as path:
+            binary = Path(path) / "gh"
+            binary.write_text('#!/bin/sh\nprintf "%s\\n" "$GH_TOKEN" "$@"\n')
+            binary.chmod(0o700)
+            tokens = {REPO: "first-token", "second/library": "second-token"}
+            with patch.object(github_app, "load_config", return_value=CONFIG), \
+                    patch.object(github_app, "developer_tokens", return_value=tokens), \
+                    developer_environment({"PATH": path + os.pathsep + os.environ["PATH"]}, list(tokens)) as env:
+                for args in (["pr", "edit", "7", "--repo", "second/library"],
+                             ["pr", "view", "https://github.com/second/library/pull/7"],
+                             ["api", "repos/second/library/pulls/7"]):
+                    output = subprocess.check_output(["gh", *args], env=env, text=True).splitlines()
+                    self.assertEqual(["second-token", *args], output)
 
     def test_worker_stops_before_opening_credentials(self):
         with patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_123"}):

@@ -174,7 +174,8 @@ class ProjectHandoffTest(unittest.TestCase):
             if previous and not restarting:
                 self.assertTrue(instruction.startswith("Continue the task from this conversation."))
             if write_names and (not previous or restarting):
-                self.assertIn("github_app_publish", instruction)
+                self.assertIn("open or update the draft PRs", instruction)
+                self.assertEqual({}, client.tools)
             for name in write_names:
                 checkout = self.workspace / "repos" / name
                 if name in merged_components:
@@ -190,9 +191,10 @@ class ProjectHandoffTest(unittest.TestCase):
             (self.workspace / "tests.log").write_text("test evidence")
             urls = dict(reported_urls or {})
             if publish:
-                _, tool = client.tools["github_app_publish"]
-                result = tool({"title": "Tested component changes", "summary": "Ran the integration tests."})
-                urls.update({item["component"]: item["pr_url"] for item in result["pull_requests"]})
+                for name in write_names:
+                    checkout = self.workspace / "repos" / name
+                    head = self.git(checkout, "rev-parse", "HEAD")
+                    urls[name] = self.codex_publish(checkout, f"example/{name}", head)
             client.messages["turn"] = json.dumps(dict(
                 status="ready", summary="Changes ready", verification="Tests run",
                 pr_url=None, verification_checkout=None, artifacts=["tests.log"],
@@ -212,6 +214,8 @@ class ProjectHandoffTest(unittest.TestCase):
             worker.pop("HERMES_KANBAN_RUN_ID")
             worker["HERMES_DELEGATED_CHILD_CONTEXT"] = str(self.home)
         with patch.dict(os.environ, worker), \
+                patch.object(github_app, "load_config", return_value={"slug": "example-app"}), \
+                patch.object(github_app, "developer_tokens", side_effect=lambda config, repos: dict.fromkeys(repos, "fixture")), \
                 patch.object(kanban, "app_server", return_value=contextlib.nullcontext((client, None))), \
                 patch.object(kanban, "wait_for_handoff", return_value=False):
             code, result = self.invoke("run")
@@ -227,7 +231,7 @@ class ProjectHandoffTest(unittest.TestCase):
         self.last_instruction = client.start_turn.call_args.args[2] if client.start_turn.called else None
         if legacy:
             self.assertEqual("blocked", result["status"])
-            self.assertIn("Call github_app_publish", result["reason"])
+            self.assertRegex(result["reason"], "No unique open PR found|different base or head branch")
             result.update(status="awaiting_publication", summary="Saved candidate", verification="Tests run")
             result.pop("reason")
             kanban.save(self.run_dir / "result.json", result)
@@ -374,10 +378,19 @@ class ProjectHandoffTest(unittest.TestCase):
                 )
             return value
 
+        def codex_publish(checkout, repo, head):
+            remote.push(checkout, repo, head, remote.branch, "fixture")
+            if not remote.pr:
+                github_request(f"/repos/{repo}/pulls", "fixture", {"body": "Codex description", "draft": True})
+            else:
+                github_request(f"/repos/{repo}/pulls/7", "fixture")
+            return remote.pr["html_url"]
+
+        self.codex_publish = codex_publish
         with patch.object(github_app, "load_config", return_value={"slug": "example-app"}), \
                 patch.object(github_app, "installation_token", return_value="token"), \
                 patch.object(github_app, "api", side_effect=github_request), \
-                patch.object(github_app, "push_candidate", side_effect=remote.push):
+                patch.object(github_app, "push_candidate") as host_push:
             first = self.run_candidate(write_names=("client",), pins=(), publish=True, terminal=True)
             self.assertEqual("ready", first["status"])
             self.assertEqual("pending", first["references_writeback"]["status"])
@@ -389,7 +402,8 @@ class ProjectHandoffTest(unittest.TestCase):
                 code, linked = self.invoke("references")
             self.assertEqual((0, "verified"), (code, linked["references_writeback"]["status"]))
             self.assertIn(initial["pr_url"], self.card()["body"])
-            self.assertIn("Ran the integration tests.", remote.writes[1][1]["body"])
+            self.assertIn("Codex description", remote.pr["body"])
+            self.assertIn("Tests run", remote.pr["body"])
             saved = kanban.load(self.directory / "work.json")
             self.assertIsNone(saved["components"][0]["initial_pr"])
             first_intake = self.run_dir / "intake.json"
@@ -411,36 +425,13 @@ class ProjectHandoffTest(unittest.TestCase):
             old_thread = "12345678-1234-1234-1234-123456789abc"
             thread = kanban.load(self.directory / "thread.json")
             thread["thread_id"] = old_thread
-            thread.pop("dynamic_tools")
             kanban.save(self.directory / "thread.json", thread)
             rollout = self.home / "codex" / f"sessions/2026/12/05/rollout-fixture-{old_thread}.jsonl"
             kanban.save(rollout, {"type": "session_meta", "payload": {"id": old_thread}})
             self.next_run()
-            blocked = self.run_candidate(write_names=("client",), pins=(), publish=True, terminal=True)
-            self.assertEqual({"kind": "missing_publisher", "thread_id": old_thread}, blocked["session_recovery"])
-            self.assertIsNone(self.last_instruction)
-            self.assertEqual(["push", "draft", "push", "evidence"], [action for action, _ in remote.writes])
-            previous_run = int(self.run_id)
-            task = {**self.card(), "status": "blocked", "current_run_id": None}
-            run = {"id": previous_run, "profile": "developer", "outcome": "blocked", "ended_at": 1}
-            args = roles.parser().parse_args(["--role", "coordinator", "restart-session", CARD,
-                                              "Run lacks the App publisher. A new session will register it."])
-            with patch.object(roles, "policy", return_value=self.manifest), \
-                    patch.object(roles, "show", return_value={"task": task, "runs": [run]}):
-                self.assertEqual("restart_pending", roles.perform(args)["status"])
-            self.assertEqual(thread, kanban.load(self.run_dir / "previous-thread.json"))
-            self.assertTrue(rollout.exists())
-            self.next_run()
-            _, restart = self.invoke("prepare", with_run=False)
-            self.assertEqual("restart", restart["codex_session"])
-            self.assertEqual(str(self.directory / "runs" / str(previous_run - 1) / "intake.json"),
-                             restart["previous_intake_path"])
-            self.assertEqual(str(self.directory / "runs" / str(previous_run) / "intake.json"),
-                             restart["recovery_intake_path"])
             recovered = self.run_candidate(write_names=("client",), pins=(), publish=True, terminal=True)
             self.assertEqual("ready", recovered["status"])
-            self.assertEqual("replacement", recovered["metadata"]["codex_thread_id"])
-            self.assertIn("exact commit you publish", self.last_instruction)
+            self.assertEqual(old_thread, recovered["metadata"]["codex_thread_id"])
             (published,) = recovered["metadata"]["pull_requests"]
             self.assertEqual(initial["pr_url"], published["pr_url"])
             self.assertEqual(published["head_sha"], published["published_head_sha"])
@@ -460,18 +451,21 @@ class ProjectHandoffTest(unittest.TestCase):
             ]}
             args = roles.parser().parse_args(["--role", "coordinator", "repair-publication", CARD, self.run_id])
             remote.ignore_evidence_update = False
-            with patch.object(roles, "policy", return_value=self.manifest), patch.object(roles, "show", return_value=scope):
+            with patch.object(roles, "policy", return_value=self.manifest), patch.object(roles, "show", return_value=scope), \
+                    patch.object(roles, "preserve_artifacts", return_value=[]) as preserve:
                 repaired = roles.perform(args)
+            self.assertEqual([str(self.workspace / "tests.log")], preserve.call_args.args[4])
             self.assertEqual("repair_review_pending", repaired["status"])
             self.assertEqual(remote.head, repaired["metadata"]["pull_requests"][0]["head_sha"])
             self.assertEqual(initial["pr_url"], repaired["metadata"]["pull_requests"][0]["pr_url"])
             self.assertEqual("ready", kanban.load(self.run_dir / "result.json")["status"])
 
-        self.assertEqual(["push", "draft", "push", "evidence", "push", "evidence", "push", "evidence", "evidence"],
+        host_push.assert_not_called()
+        self.assertEqual(["push", "draft", "evidence", "push", "evidence", "push", "evidence", "push", "evidence", "evidence"],
                          [action for action, _ in remote.writes])
         self.assertEqual(("push", initial["head_sha"]), remote.writes[0])
-        self.assertEqual(("push", updated["head_sha"]), remote.writes[2])
-        self.assertEqual(("push", published["head_sha"]), remote.writes[4])
+        self.assertEqual(("push", updated["head_sha"]), remote.writes[3])
+        self.assertEqual(("push", published["head_sha"]), remote.writes[5])
         self.assertEqual("running", self.card()["status"])
 
     def test_coordinator_recovers_an_unreadable_session_without_a_publication_requirement(self):
@@ -595,7 +589,7 @@ class ProjectHandoffTest(unittest.TestCase):
         updated = self.run_candidate(pins=(), merge_current_base=True, merged_components=("server",))
 
         self.assertEqual("blocked", updated["status"])
-        self.assertIn("Call github_app_publish", updated["reason"])
+        self.assertIn("Published PR head", updated["reason"])
         candidate, merged = updated["metadata"]["components"]
         self.assertEqual(base, candidate["base_sha"])
         self.assertEqual(self.published["example/client"]["url"], candidate["pr_url"])
