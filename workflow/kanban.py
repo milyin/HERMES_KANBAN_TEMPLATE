@@ -602,11 +602,12 @@ def cmd_prepare(args):
     edit = shlex.join(["env", f"HERMES_HOME={hermes_home()}", "hermes", "kanban", *board, "edit", args.card])
     read_description = f"kanban_description=$(cat -- {shlex.quote(str(description_path))})"
     prepared = {
+        "board": args.board,
+        "run_id": run_id,
         "intake_path": str(run_dir / "intake.json"),
         "description_path": str(description_path),
         "description_command": f'{read_description} && test -n "$kanban_description" && {edit} --body="$kanban_description"',
         "operator_command": operator_session_command(args),
-        "run_command": cli("run", args.card, run_id, *board),
         "session_command": cli("session", args.card, run_id, *board),
         "result_path": str(run_dir / "result.json"),
         "codex_session": "new",

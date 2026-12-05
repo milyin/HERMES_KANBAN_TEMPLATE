@@ -411,6 +411,7 @@ class ProjectHandoffTest(unittest.TestCase):
             self.next_run()
             _, prepared = self.invoke("prepare", with_run=False)
             self.assertEqual("resume", prepared["codex_session"])
+            self.assertEqual((BOARD, int(self.run_id)), (prepared["board"], prepared["run_id"]))
             self.assertEqual(str(first_intake), prepared["previous_intake_path"])
             self.assertIn("keep the plan fields unchanged", prepared["intake_instructions"])
             revised = self.run_candidate(write_names=("client",), pins=(), publish=True, terminal=True,
