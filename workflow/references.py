@@ -93,15 +93,19 @@ def write_references(db_path, card_id, urls, *, running_run_id=None):
             raise WorkflowError("The card is missing from the selected board")
         body, status, assignee, current_run = row
         if running_run_id is not None:
-            if current_run is None:
-                runs = db.execute(
-                    "SELECT id FROM task_runs WHERE task_id = ? AND status = 'running' AND profile = 'developer'",
-                    (card_id,),
-                ).fetchall()
-                if len(runs) == 1:
-                    current_run = runs[0][0]
-            if status != "running" or assignee != "developer" or current_run != running_run_id:
+            runs = db.execute(
+                "SELECT id FROM task_runs WHERE task_id = ? AND status = 'running' AND profile = ?",
+                (card_id, assignee),
+            ).fetchall()
+            if (status != "running" or not assignee or current_run not in (None, running_run_id)
+                    or runs != [(running_run_id,)]):
                 raise WorkflowError("The card now belongs to a different Kanban run")
+            claim = db.execute(
+                "SELECT payload FROM task_events WHERE task_id = ? AND run_id = ? AND kind = 'claimed'",
+                (card_id, running_run_id),
+            ).fetchone()
+            if claim and json.loads(claim[0] or "{}").get("source_status") == "review":
+                raise WorkflowError("The active card run is a review")
         updated = add_references(body or "", urls)
         if updated == body:
             return

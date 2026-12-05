@@ -33,13 +33,17 @@ def review(state="APPROVED", sha=HEAD, actor_type="User", review_id=1):
             "commit_id": sha, "submitted_at": "2026-01-01T10:00:00Z"}
 
 
-def reviewed_card():
+def reviewed_card(implementer="developer", reviewer="reviewer"):
     return {
         "task": {"status": "done", "body": "## References\n\n- <" + URL + ">\n"},
-        "events": [{"kind": "completed", "run_id": 2}],
+        "events": [
+            {"kind": "review_requested", "run_id": 1, "payload": {"implementer": implementer, "reviewer": reviewer}},
+            {"kind": "claimed", "run_id": 2, "payload": {"source_status": "review"}},
+            {"kind": "completed", "run_id": 2},
+        ],
         "runs": [
-            {"id": 2, "profile": "reviewer", "outcome": "completed", "metadata": {"approved_prs": {URL: HEAD}}},
-            {"id": 1, "profile": "developer", "outcome": "review_requested",
+            {"id": 2, "profile": reviewer, "outcome": "completed", "metadata": {"approved_prs": {URL: HEAD}}},
+            {"id": 1, "profile": implementer, "outcome": "review_requested",
              "metadata": {"pull_requests": [{"pr_url": URL}]}},
         ],
     }
@@ -69,28 +73,37 @@ class RolesTest(unittest.TestCase):
     def test_scheduled_architect_prints_summary_for_cron(self):
         output = StringIO()
         summary = {"status": "reconciled", "summary": "# Architecture plan\n"}
-        with patch.object(sys, "argv", ["roles.py", "run", "architect"]), \
+        with patch.object(sys, "argv", ["roles.py", "run", "planner", "--prompt", "Plan the project."]), \
                 patch.dict(os.environ), patch.object(roles, "hermes_home", return_value=Path("/test/runtime")), \
                 patch.object(roles, "scheduled_run", return_value=summary) as run, redirect_stdout(output):
             self.assertEqual(0, roles.main())
-        run.assert_called_once_with("architect")
+        run.assert_called_once_with("planner", "Plan the project.")
         self.assertEqual("# Architecture plan\n", output.getvalue())
 
-    def test_role_boundaries(self):
-        for role, arguments in [
-            ("coordinator", ["create", "work", "--body", "scope", "--key", "scope"]),
-            ("architect", ["dispatch"]),
-            ("architect", ["merge", "t_a", URL, "--method", "squash"]),
-            ("coordinator", ["run", "architect"]),
-            ("coordinator", ["publish", "t_a", "1"]),
-            ("coordinator", ["ready", "t_a", URL]),
-            ("coordinator", ["draft", "t_a", URL]),
-            ("coordinator", ["retarget", "t_a", URL]),
-        ]:
-            with self.subTest(role=role, action=arguments[0]):
-                args = roles.parser().parse_args(["--role", role, *arguments])
-                with self.assertRaisesRegex(WorkflowError, "cannot perform"):
-                    roles.perform(args)
+    def test_installed_profile_names_are_routing_data_and_review_is_independent(self):
+        args = roles.parser().parse_args(["--profile", "release-audit", "assign", "t_a", "build-local"])
+        with patch.object(roles, "show", return_value={"task": {"status": "ready"}}), \
+                patch.object(roles, "kanban") as native:
+            roles.perform(args)
+        native.assert_called_once_with("assign", "--", "t_a", "build-local")
+
+        card = reviewed_card("build-local", "review-local")
+        self.assertEqual({URL: (URL, HEAD)}, roles.all_reviewed_prs(card))
+        self.assertEqual("review-local", roles.review_target(card, "build-local"))
+        card["runs"][0]["profile"] = "build-local"
+        with self.assertRaisesRegex(WorkflowError, "independent reviewer"):
+            roles.all_reviewed_prs(card)
+
+    def test_project_review_target_applies_only_without_a_recorded_destination(self):
+        with TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            (project / "board.yaml").write_text("review_profile: qa-checker\n")
+            with patch.object(roles, "workprompt_repository", return_value=project):
+                self.assertEqual("qa-checker", roles.review_target({"events": []}, "build-local"))
+                self.assertEqual("review-local", roles.review_target(
+                    reviewed_card("build-local", "review-local"), "build-local"))
+                with self.assertRaisesRegex(WorkflowError, "independent review"):
+                    roles.review_target({"events": []}, "qa-checker")
 
     def test_dispatch_uses_native_dispatch_without_a_quota_precheck(self):
         args = roles.parser().parse_args(["dispatch"])
@@ -136,7 +149,7 @@ class RolesTest(unittest.TestCase):
             pull.return_value = ("example/project", "42", candidate)
             result = roles.conflict_handoff(args)
             self.assertEqual(("merge_conflict", 2, "developer"),
-                             (result["status"], result["review_run_id"], result["developer"]))
+                             (result["status"], result["review_run_id"], result["implementer"]))
             self.assertIn(f"example/project#42 at {HEAD}", result["reason"])
 
     def test_reviewer_completion_readies_only_the_current_accepted_handoff(self):
@@ -237,7 +250,7 @@ class RolesTest(unittest.TestCase):
                 self.assertEqual("Review the parser first.\n",
                                  roles.project_document(SimpleNamespace(path="AGENTS.md"))["text"])
                 self.assertEqual({"status": "reconciled", "summary": "Plan\n"},
-                                 roles.scheduled_run("architect"))
+                                 roles.scheduled_run("architect", "Plan from project guidance."))
 
     def test_app_only_project_settings_keep_the_default_worker_sandbox(self):
         import codex_runner
@@ -296,10 +309,7 @@ class RolesTest(unittest.TestCase):
                 self.assertEqual(argv[argv.index("--in") + 1], str(cwd))
                 self.assertNotIn("--no-restore-cwd", argv)
                 self.assertNotIn("--skills", argv)
-                expected = roles.ROLE_TOOLSETS
-                if argv[2] == "coordinator" and not launches:
-                    expected += ",hermes_kanban_delivery"
-                self.assertEqual(argv[argv.index("--toolsets") + 1], expected)
+                self.assertEqual(argv[argv.index("--toolsets") + 1], roles.ROLE_TOOLSETS)
                 self.assertNotIn(cwd, launches)
                 self.assertTrue({"--resume", "--continue", "--create-if-missing"}.isdisjoint(argv))
                 launches.append(cwd)
@@ -316,20 +326,19 @@ class RolesTest(unittest.TestCase):
                                  side_effect=[(manifest, HEAD)] * 2 + [(manifest, OLD_HEAD)] * 4), \
                     patch.object(roles, "git", side_effect=["https://github.com/example/project.git", ""] * 3) as git, \
                     patch.object(roles, "command", side_effect=launch):
-                self.assertEqual(roles.scheduled_run("coordinator")["status"], "reconciled")
                 self.assertEqual(roles.scheduled_run("coordinator", "Project coordination prompt.")["status"], "reconciled")
-                self.assertEqual(roles.scheduled_run("architect")["status"], "reconciled")
+                self.assertEqual(roles.scheduled_run("queue-audit", "Project coordination prompt.")["status"], "reconciled")
+                self.assertEqual(roles.scheduled_run("architect", "Plan the project.")["status"], "reconciled")
             self.assertEqual(3, len(launches))
-            flow = Path(roles.__file__).parent / "code/cron-prompts/flow.md"
             self.assertEqual(f"Kanban board: {manifest['board']}\nProject checkout: {workspace}\n"
-                             f"Project revision: {HEAD}\n\n" + flow.read_text(encoding="utf-8"), prompts[0])
+                             f"Project revision: {HEAD}\n\nProject coordination prompt.", prompts[0])
             self.assertTrue(prompts[1].endswith("\n\nProject coordination prompt."))
             self.assertTrue(all(not path.exists() for path in launches))
             self.assertEqual("old-gateway-session", roles.load(state)["session_id"])
             self.assertFalse((home / "kanban-workflow" / "coordinator-scheduled-revision.json").exists())
             self.assertTrue(all(call.args[0] == workspace for call in git.call_args_list))
 
-    def test_nightly_memory_review_uses_four_fresh_memory_only_chats_and_reports_failures(self):
+    def test_manual_memory_review_discovers_profiles_and_reports_failures(self):
         with TemporaryDirectory() as temporary, patch.dict(os.environ):
             parent = Path(temporary).resolve()
             workspace = parent / "workspace"
@@ -337,6 +346,11 @@ class RolesTest(unittest.TestCase):
             with project.installation_lock(workspace, external=True) as home:
                 project.bind_workspace(workspace, home)
             workprompts.register(home, workprompts.initialize(parent / "project-workflow"))
+            profiles = ("architect", "coordinator", "developer", "qa-checker", "reviewer")
+            for profile in profiles:
+                config = home / "profiles" / profile / "config.yaml"
+                config.parent.mkdir(parents=True)
+                config.write_text("{}\n")
             launches = {}
 
             def launch(argv, *, cwd, env, timeout):
@@ -358,8 +372,8 @@ class RolesTest(unittest.TestCase):
                     patch.object(roles, "command", side_effect=launch), \
                     patch.object(sys, "argv", ["roles.py", "refresh-memory"]), redirect_stdout(StringIO()) as output:
                 self.assertEqual(1, roles.main())
-            self.assertEqual(["architect", "coordinator", "developer", "reviewer"], list(launches))
-            self.assertEqual(4, len(set(launches.values())))
+            self.assertEqual(profiles, tuple(launches))
+            self.assertEqual(len(profiles), len(set(launches.values())))
             self.assertTrue(all(not path.exists() for path in launches.values()))
             self.assertIn("developer (blocked) | Model unavailable", output.getvalue())
             self.assertIn("reviewer (completed) | Memory reviewed", output.getvalue())
@@ -416,7 +430,7 @@ class RolesTest(unittest.TestCase):
             remote_base = parent["branch"]
             card["task"].update(status="running", assignee="developer", current_run_id=5)
             card["runs"].append({"id": 5, "profile": "developer"})
-            with self.assertRaisesRegex(WorkflowError, "current Developer run"):
+            with self.assertRaisesRegex(WorkflowError, "current implementation run"):
                 roles.retarget_draft(args, developer_run=4)
             self.assertTrue(roles.retarget_draft(args, developer_run=5)["changed"])
         self.assertEqual(calls, [{"base": "develop"}, {"base": "develop"}])

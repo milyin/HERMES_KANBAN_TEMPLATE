@@ -6,7 +6,7 @@ The workflow uses the standard Hermes dispatcher and one card from development t
 
 The board uses the selected source checkout as its default working directory. Hermes creates a linked Git worktree for a card and launches the assigned worker there. The Developer runs Codex in that worktree, following the repository’s `AGENTS.md` and the card. The Reviewer opens the linked PR or reviews the local deliverable in the card workspace. A local result can go through review without a remote. The multi-repository component and GitHub App procedures below apply to installations explicitly configured with a project manifest.
 
-## Profiles
+## Default profiles
 
 | Hermes profile | Work performed |
 | --- | --- |
@@ -15,7 +15,7 @@ The board uses the selected source checkout as its default working directory. He
 | `developer` | Implements and tests the card in a dedicated Codex session. |
 | `reviewer` | Reviews the deliverable in native Hermes with a fixed model configured on the profile. |
 
-Each profile receives its committed `<profile>/prompt.md` from the installed project workflow checkout. Those instructions specialize the shared workflow within the role’s existing permissions. For example, the Coordinator can adapt how it handles project-specific blockers and handoffs. Changes to shared responsibilities belong in the template. Commit role adaptations to record them in the workflow checkout’s history. For sandbox or App settings, use the default Hermes profile from the project shell when you want Hermes to make and commit an explicit edit. [Project settings](PROJECT.md#edit-project-settings)
+A profile can participate in any workflow step by configuration or card assignment. Each profile receives its committed `<profile>/prompt.md` from the installed project workflow checkout. Those instructions specialize the shared workflow within the role’s existing permissions. For example, the Coordinator can adapt how it handles project-specific blockers and handoffs. Changes to shared responsibilities belong in the template. Commit role adaptations to record them in the workflow checkout’s history. For sandbox or App settings, use the default Hermes profile from the project shell when you want Hermes to make and commit an explicit edit. [Project settings](PROJECT.md#edit-project-settings)
 
 The developer uses its configured Hermes model to manage Codex. When launching a Codex run, the launcher checks for a standalone `model: MODEL` line in the card description, then the operator's latest standalone `model: MODEL` comment, then the Codex default chosen during installation. An empty operator comment containing only `model:` clears the comment override. If Codex rejects an override, the launcher retries once with the configured default.
 
@@ -53,7 +53,7 @@ A coordinator merge requires authorization for the repository and final branch, 
 
 If publication succeeds but References writeback fails, retry the native review handoff using the saved result. The operator’s `references` command can also restore the links from that result. Preserve the existing card body, operator edits, and run evidence.
 
-The Developer summarizes the result in `kanban_request_review` with `reviewer="reviewer"`. Include the PR links or the local deliverable. If the requested result is missing, block with a concrete reason.
+Summarize the result in `kanban_request_review`. Use the card’s review destination or the default in the project workflow’s `board.yaml`. For rework, use the reviewer already recorded on the card. Include the PR links or the local deliverable. If the requested result is missing, block with a concrete reason.
 
 If the Codex network allowlist rejects a hostname, the Developer blocks the card and asks the operator to add the exact hostname to the installed workflow checkout’s `codex-sandbox.yaml`. After the operator saves the edit, the next worker launch reads the new settings. A running worker keeps its current permissions.
 

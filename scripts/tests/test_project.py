@@ -1,11 +1,12 @@
 # Copyright (c) 2026
 
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import closing, ExitStack, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 import os
 from pathlib import Path
 import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -180,7 +181,7 @@ class InstallerWizardTest(unittest.TestCase):
         self.assertEqual("workflow", git(self.workflow, "branch", "--show-current"))
         self.assertEqual(before, git(origin, "rev-parse", "refs/heads/main"))
         self.assertEqual(git(self.workflow, "rev-parse", "HEAD"), git(origin, "rev-parse", "refs/heads/workflow"))
-        self.assertEqual({"codex-sandbox.yaml", *(f"{role}/prompt.md" for role in install.ROLES)},
+        self.assertEqual({"codex-sandbox.yaml", *(f"{role}/prompt.md" for role in install.PROFILE_DISTRIBUTIONS)},
                          set(git(origin, "ls-tree", "-r", "--name-only", "refs/heads/workflow").splitlines()))
 
     def test_fresh_setup_rejects_positional_local_workspace_and_file_repo_before_cloning(self):
@@ -682,7 +683,7 @@ class InstallRootLauncherTest(unittest.TestCase):
         self.assertEqual(before, binding.read_bytes())
         prompts = workprompts.registered_repository(self.home)
         self.assertEqual(self.root / install.WORKPROMPTS_NAME, prompts)
-        self.assertEqual(sorted(["codex-sandbox.yaml", *(f"{role}/prompt.md" for role in install.ROLES)]),
+        self.assertEqual(sorted(["codex-sandbox.yaml", *(f"{role}/prompt.md" for role in install.PROFILE_DISTRIBUTIONS)]),
                          git(prompts, "ls-tree", "-r", "--name-only", "HEAD").splitlines())
         self.assertEqual("", git(self.workspace, "status", "--porcelain"))
 
@@ -772,19 +773,19 @@ class ModelSettingsTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.home = Path(temporary.name)
 
-    def test_prompts_for_codex_immediately_after_the_developer_profile(self):
+    def test_prompts_for_codex_independently_of_shipped_profiles(self):
         output = StringIO()
-        with patch("builtins.input", side_effect=("developer-model", "codex-model", "reviewer-model", "", "")) as prompt:
+        with patch("builtins.input", side_effect=("developer-model", "reviewer-model", "", "", "codex-model")) as prompt:
             with redirect_stdout(output):
                 models, codex = install.model_settings(self.home, {}, False)
-        self.assertIn("A Hermes profile is a named configuration for an agent role", output.getvalue())
-        self.assertIn("The developer profile sends implementation jobs to a separate Codex agent", output.getvalue())
+        self.assertIn("A Hermes profile has its own model, skills, and memory", output.getvalue())
+        self.assertIn("Workflow jobs sent to Codex use a separate model", output.getvalue())
         self.assertEqual([
             "Hermes model for the developer profile [gpt-6.1-terra]: ",
-            "Codex agent model for jobs from the developer profile [gpt-6.2-sol]: ",
             "Hermes model for the reviewer profile [gpt-6.2-sol]: ",
             "Hermes model for the coordinator profile [gpt-6.2-sol]: ",
             "Hermes model for the architect profile [gpt-6.2-sol]: ",
+            "Codex agent model for workflow jobs [gpt-6.2-sol]: ",
         ], [call.args[0] for call in prompt.call_args_list])
         self.assertEqual({
             "developer": "developer-model", "reviewer": "reviewer-model",
@@ -817,7 +818,7 @@ class ModelSettingsTest(unittest.TestCase):
             models, codex = install.model_settings(self.home, {}, True)
         prompt.assert_not_called()
         self.assertEqual("", output.getvalue())
-        self.assertEqual(install.ROLES, models)
+        self.assertEqual({name: distribution.model for name, distribution in install.PROFILE_DISTRIBUTIONS.items()}, models)
         self.assertEqual("gpt-6.2-sol", codex)
 
 
@@ -869,24 +870,45 @@ class ProjectTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "tracked paths"):
             project.validate_workspace(self.workspace, MANIFEST)
 
-    @unittest.skipUnless(os.environ.get("TEST_HERMES_PROJECT_CLI") == "1", "requires installed Hermes CLI")
-    def test_native_binding_and_architect_created_card(self):
+    def test_existing_registry_is_selected_by_board_project_id(self):
         home = project.deployment_home(self.workspace)
-        profile = home / "profiles" / "architect"
-        profile.mkdir(parents=True)
-        settings = "security:\n  allow_lazy_installs: false\n"
-        (home / "config.yaml").write_text(settings)
-        (profile / "config.yaml").write_text(settings)
+        owner = "legacy-project-owner"
+        bound_id = "p_existing"
+        for profile in ("unrelated-project", owner):
+            directory = home / "profiles" / profile
+            directory.mkdir(parents=True)
+            (directory / "config.yaml").touch()
+            with closing(sqlite3.connect(directory / "projects.db")) as db, db:
+                db.execute("CREATE TABLE projects (id TEXT, slug TEXT, board_slug TEXT, primary_path TEXT, archived INTEGER)")
+                db.execute("CREATE TABLE project_folders (project_id TEXT, path TEXT)")
+                identity = bound_id if profile == owner else "p_unrelated"
+                db.execute("INSERT INTO projects VALUES (?, ?, ?, ?, 0)",
+                           (identity, MANIFEST["slug"], MANIFEST["board"], str(self.workspace)))
+                db.executemany("INSERT INTO project_folders VALUES (?, ?)",
+                               [(identity, str(self.workspace)), (identity, str(self.workspace / "component"))])
+        board = {"project_id": bound_id, "archived": False, "default_workdir": str(self.workspace)}
+        with patch.object(project, "read_board", return_value=board):
+            self.assertEqual(owner, project.project_profile(self.workspace, MANIFEST["board"]))
+            self.assertEqual(bound_id, project.verify_registration(self.workspace, MANIFEST))
+        self.assertFalse((home / "projects.db").exists())
+
+    @unittest.skipUnless(os.environ.get("TEST_HERMES_PROJECT_CLI") == "1", "requires installed Hermes CLI")
+    def test_native_deployment_registry_binding_and_project_linked_card(self):
+        home = project.deployment_home(self.workspace)
+        home.mkdir()
+        (home / "config.yaml").write_text("security:\n  allow_lazy_installs: false\n")
         first = project.register(self.workspace, MANIFEST)
         self.assertEqual(first, project.register(self.workspace, MANIFEST))
         self.assertEqual(first, project.verify_registration(self.workspace, MANIFEST))
+        owner = project.project_profile(self.workspace, MANIFEST["board"])
+        self.assertEqual("default", owner)
         card = json.loads(project.hermes(
             self.workspace, "kanban", "--board", MANIFEST["board"], "create",
             "--json", "--triage", "--assignee", "coordinator", "Verify project linkage",
-            profile="architect", capture=True,
+            profile=owner, capture=True,
         ))
         self.assertEqual(first, card["project_id"])
         self.assertEqual("worktree", card["workspace_kind"])
         self.assertEqual(self.workspace / ".worktrees" / card["id"], Path(card["workspace_path"]))
         self.assertTrue(card["branch_name"].startswith(MANIFEST["slug"] + "/"))
-        self.assertFalse((home / "projects.db").exists())
+        self.assertTrue((home / "projects.db").is_file())

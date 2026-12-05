@@ -5,8 +5,6 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
-import shlex
-import stat
 import subprocess
 import sys
 import tempfile
@@ -19,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import install
 import kanban
 from project import environment
-from runtime_packages import PROJECT_FILES, ROLES, WORKFLOW_FILES
+from runtime_packages import PROJECT_FILES, WORKFLOW_FILES, distribution_yaml
 
 
 class InstallRefreshTest(unittest.TestCase):
@@ -45,6 +43,10 @@ class InstallRefreshTest(unittest.TestCase):
             "profiles/architect/projects.db": b"existing project registry",
             "profiles/architect/memories/MEMORY.md": b"Verified architecture notes.\n",
             "profiles/architect/skills/operator-custom/SKILL.md": b"An operator's custom skill.\n",
+            "profiles/custom-planning/config.yaml": b"platform_toolsets:\n  cli: [terminal, file]\n",
+            "profiles/custom-planning/SOUL.md": b"An operator's custom prompt.\n",
+            "profiles/opted-out/config.yaml": b"plugins:\n  disabled: [hermes-kanban-role]\n",
+            "scripts/hermes-kanban-architect.sh": b"An existing launcher for a scheduled profile.\n",
         }
         roles = ("developer", "reviewer", "coordinator", "architect")
         for role in roles:
@@ -67,9 +69,7 @@ class InstallRefreshTest(unittest.TestCase):
             (home / "profiles" / role / "SOUL.md").write_text("stale managed prompt")
             distribution = home / "kanban-workflow" / "profiles" / role
             distribution.mkdir(parents=True)
-            (distribution / "distribution.yaml").write_text(
-                f"name: {role}\nversion: 1.0.0\ndescription: {ROLES[role]}\ndistribution_owned:\n  - SOUL.md\n"
-            )
+            (distribution / "distribution.yaml").write_text(distribution_yaml(role))
             (distribution / "SOUL.md").write_text("stale managed prompt")
             skill = home / "profiles" / role / "skills" / f"hermes-kanban-{role}"
             skill.mkdir()
@@ -80,16 +80,19 @@ class InstallRefreshTest(unittest.TestCase):
         python.touch()
 
         toolsets = {}
+        enabled_plugins = set()
 
         def hermes_command(argv, *, env):
             self.assertEqual(str(home), env["HERMES_HOME"])
             if argv[1] == "-p":
-                self.assertIn(argv[2], ("architect", "coordinator"))
-                if argv[5].startswith("platform_toolsets."):
+                if argv[3:5] == ["plugins", "enable"]:
+                    self.assertEqual("hermes-kanban-role", argv[5])
+                    enabled_plugins.add(argv[2])
+                elif argv[5].startswith("platform_toolsets."):
                     self.assertEqual(["config", "set"], argv[3:5])
                     toolsets[argv[2], argv[5]] = json.loads(argv[6])
                 else:
-                    self.assertEqual(["config", "set", "tools.tool_search.enabled", "off"], argv[3:])
+                    self.fail(f"Unexpected Hermes config change: {argv}")
                 return
             self.assertEqual(["hermes", "profile", "install"], argv[:3])
             self.assertEqual(["--force", "--yes"], argv[4:])
@@ -125,15 +128,13 @@ class InstallRefreshTest(unittest.TestCase):
             context.enter_context(redirect_stdout(StringIO()))
             install.install(workspace, project, "update", True, False, "refs/remotes/origin/main")
         runner.assert_called_once()
-        self.assertEqual(12, command.call_count)
-        native = ["kanban", "terminal", "file"]
-        memory = ["hermes_kanban_memory", "skills"]
-        defaults = [*memory, *native]
-        self.assertEqual(["web", *defaults], toolsets["architect", "platform_toolsets.cli"])
-        self.assertEqual(["terminal", "file", *memory, "kanban"], toolsets["architect", "platform_toolsets.local"])
-        self.assertEqual(defaults, toolsets["architect", "platform_toolsets.cron"])
-        for platform in ("cli", "local", "cron"):
-            self.assertEqual([*defaults, "hermes_kanban_delivery"], toolsets["coordinator", f"platform_toolsets.{platform}"])
+        self.assertEqual(11, command.call_count)
+        self.assertEqual({"default", *roles, "custom-planning"}, enabled_plugins)
+        self.assertEqual({("architect", "platform_toolsets.cli"):
+                          ["web", "kanban", "terminal", "file", "skills", "hermes_kanban_memory"]}, toolsets)
+        plugin = home / "profiles/custom-planning/plugins/hermes-kanban-role"
+        self.assertEqual((kanban.SOURCE / "role_plugin.py").read_bytes(), (plugin / "__init__.py").read_bytes())
+        self.assertEqual((kanban.SOURCE / "role-plugin.yaml").read_bytes(), (plugin / "plugin.yaml").read_bytes())
         for relative, content in saved.items():
             with self.subTest(path=relative):
                 self.assertEqual(content, (home / relative).read_bytes())
@@ -156,12 +157,6 @@ class InstallRefreshTest(unittest.TestCase):
                 deployed = runtime / "code" / filename
                 self.assertEqual((source / filename).read_bytes(), deployed.read_bytes())
                 self.assertEqual(Path("code") / filename, (runtime / filename).readlink())
-        for role in ("architect", "coordinator"):
-            runner = home / "scripts" / f"hermes-kanban-{role}.sh"
-            self.assertEqual(0o700, stat.S_IMODE(runner.stat().st_mode))
-            self.assertEqual(["exec", sys.executable, str(home / "kanban-workflow" / "roles.py"), "run", role],
-                             shlex.split(runner.read_text().splitlines()[-1]))
-
         env = {**os.environ, "HERMES_KANBAN_HOME": str(workspace / "wrong-home"), "PYTHONDONTWRITEBYTECODE": "1"}
         session = runtime / "cards" / "fixture" / "t_a"
         result = session / "runs" / "1" / "result.json"

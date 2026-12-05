@@ -162,7 +162,7 @@ class WorkpromptsTest(unittest.TestCase):
         self.assertEqual("", git(self.path, "status", "--porcelain"))
 
     def test_rejects_other_names_and_refuses_to_replace_uncommitted_initial_prompt(self):
-        with self.assertRaisesRegex(ValueError, "Choose one"):
+        with self.assertRaisesRegex(ValueError, "Invalid Hermes profile name"):
             workprompts.initialize(self.path, templates={"../escape": "Invalid"})
         self.assertFalse(self.path.exists())
         self.path.mkdir()
@@ -174,8 +174,19 @@ class WorkpromptsTest(unittest.TestCase):
             workprompts.initialize(self.path)
         self.assertEqual("Operator's work in progress\n", pending.read_text())
         self.assertFalse((self.path / "reviewer/prompt.md").exists())
-        with self.assertRaisesRegex(ValueError, "Choose one"):
+        with self.assertRaisesRegex(ValueError, "Invalid Hermes profile name"):
             workprompts.read_prompt(self.path, "developer.md")
+
+    def test_custom_profile_can_edit_memory_without_a_prompt(self):
+        workprompts.initialize(self.path)
+        revision = workprompts.prompt_commit(self.path)
+        profile = "field-test_2"
+        self.assertEqual("", workprompts.read_prompt(self.path, profile, revision=revision, required=False))
+        edited = workprompts.edit_memory(self.path, profile, expected_commit=revision,
+                                         facts={"fact": "Custom profile guidance"}, escalations={})
+        self.assertEqual({"fact": "Custom profile guidance"},
+                         workprompts.read_memory(self.path, profile, edited)["facts"])
+        self.assertEqual({}, workprompts.read_memory(self.path, "developer", edited)["facts"])
 
     def test_runtime_binding_persists_and_can_be_replaced_explicitly(self):
         workprompts.initialize(self.path)

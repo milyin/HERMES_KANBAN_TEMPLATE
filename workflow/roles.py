@@ -16,10 +16,12 @@ from urllib.parse import quote
 
 from websockets.exceptions import WebSocketException
 
+from board_settings import board_settings
 from codex_session import WorkflowError
 from kanban import (CARD_PATTERN, SESSION_RESTART, card_dir, emit, hermes_home, load, lock,
                     pending_session_restart, read_intake, references_db, save, saved_thread, workprompt_context,
                     workprompt_repository, workprompt_snapshot)
+from profile_names import installed_profile_names, profile_name
 from references import add_references
 from repository import PR_PATTERN, command, git, github_repo
 from role_evidence import archive_done, preserve_artifacts, referenced_attachments
@@ -38,14 +40,11 @@ WORKFLOW_TOOLSETS = {
 }
 ROLE_TOOLSETS = f"kanban,terminal,file,skills,{MEMORY_TOOLSET}"
 PROJECT_DOCUMENT_ACTIONS = {"workprompt-read", "memory-read", "memory-commit"}
-ROLE_PROFILES = {"architect", "coordinator", "developer", "reviewer"}
-ARCHITECT = {"project", "document", "list", "show", "github",
-             "comment", "create"}
-COORDINATOR = {"project", "document", "list", "show", "github", "attachments",
-               "comment", "assign", "edit", "link", "specify", "promote", "schedule", "unblock", "reopen-review",
-               "escalate", "clear-escalation", "dispatch", "evidence-only", "restart-session", "resume-stack", "merge",
-               "rework-conflict", "archive", "repair-publication"}
-OPERATOR_PUBLICATION_ACTIONS = {"publish", "ready", "draft", "retarget"}
+BOARD_ACTIONS = {"project", "document", "list", "show", "github", "attachments",
+                 "comment", "create", "assign", "edit", "link", "specify", "promote", "schedule", "unblock",
+                 "reopen-review", "escalate", "clear-escalation", "dispatch", "evidence-only", "restart-session",
+                 "resume-stack", "merge", "rework-conflict", "archive", "repair-publication",
+                 "publish", "ready", "draft", "retarget"}
 STACK_REVIEW_ACCEPTED = "Stack accepted for final-base retargeting"
 SHA = re.compile(r"[0-9a-f]{40}")
 MARKER = "NEEDS YOU: "
@@ -180,9 +179,33 @@ def completion_event(card):
     return next((event for event in reversed(card["events"]) if event["kind"] == "completed"), None)
 
 
-def developer_handoff(card):
-    return next((run for run in sorted(card["runs"], key=lambda item: item["id"], reverse=True)
-                 if run.get("profile") == "developer" and run.get("outcome") in ("review", "review_requested")), {})
+def last_event(card, kind):
+    return next((event for event in reversed(card.get("events", [])) if event["kind"] == kind), {})
+
+
+def implementation_handoff(card):
+    request = last_event(card, "review_requested")
+    runs = [run for run in card["runs"] if run.get("outcome") in {"review", "review_requested"}]
+    if request.get("run_id") is not None:
+        implementer = (request.get("payload") or {}).get("implementer")
+        return next((run for run in runs if run["id"] == request["run_id"]
+                     and (not implementer or run.get("profile") == implementer)), {})
+    return max(runs, key=lambda run: run["id"], default={})
+
+
+def configured_review_target():
+    target = board_settings(workprompt_repository()).get("review_profile")
+    if target is None:
+        raise WorkflowError("Configure a review_profile in the project workflow's board.yaml")
+    return target
+
+
+def review_target(card, implementer):
+    payload = last_event(card, "review_requested").get("payload") or {}
+    target = profile_name(payload["reviewer"]) if payload.get("reviewer") else configured_review_target()
+    if target == implementer:
+        raise WorkflowError("Select a different profile for independent review")
+    return target
 
 
 def evidence_directory(manifest, card):
@@ -196,7 +219,14 @@ def latest_review(card, *, require_done=True):
     if not completion or completion.get("run_id") is None:
         raise WorkflowError("The card has no recorded reviewer completion")
     run = next((run for run in card["runs"] if run["id"] == completion["run_id"]), {})
-    if run.get("profile") != "reviewer" or run.get("outcome") != "completed":
+    handoff = implementation_handoff(card)
+    claim = next((event for event in card.get("events", []) if event["kind"] == "claimed"
+                  and event.get("run_id") == run.get("id")), None)
+    requested = (last_event(card, "review_requested").get("payload") or {}).get("reviewer")
+    if (run.get("outcome") != "completed" or not run.get("profile") or not handoff.get("profile")
+            or run["id"] <= handoff["id"] or run["profile"] == handoff["profile"]
+            or (claim and (claim.get("payload") or {}).get("source_status") != "review")
+            or (not claim and requested and run["profile"] != requested)):
         raise WorkflowError("The latest completion did not come from an independent reviewer")
     metadata = run.get("metadata") or {}
     approved = metadata.get("approved_prs")
@@ -222,7 +252,7 @@ def handoff_pr_url(item):
 
 def all_reviewed_prs(card, *, allow_stacked=False, require_done=True):
     inputs = latest_review(card, require_done=require_done)
-    handoff = developer_handoff(card)
+    handoff = implementation_handoff(card)
     if not handoff:
         raise WorkflowError("The developer handoff for this review is unavailable")
     metadata = handoff.get("metadata") or {}
@@ -330,7 +360,7 @@ def release(args):
             latest = show(args.card)
             if all_reviewed_prs(latest) != targets or completion_event(latest) != completion_event(card):
                 raise WorkflowError("The latest review changed while checking the archive")
-            metadata = developer_handoff(latest).get("metadata") or {}
+            metadata = implementation_handoff(latest).get("metadata") or {}
             receipts = metadata.get("artifact_receipts", [])
             developer_artifacts = [*metadata.get("artifacts", []), *metadata.get("artifact_attachment_ids", [])]
             if developer_artifacts:
@@ -399,7 +429,7 @@ def conflict_handoff(args):
         "status": "merge_conflict",
         "card": args.card,
         "review_run_id": completion_event(card)["run_id"],
-        "developer": developer_handoff(card)["profile"],
+        "implementer": implementation_handoff(card)["profile"],
         "database": str(references_db(SimpleNamespace(board=manifest["board"], card=args.card))),
         "reason": (f"Resolve the merge conflict in {repository}#{number} at {head} against {pr['baseRefName']}. "
                    "Merge the current base into the card branch, retest the affected components, and request fresh review."),
@@ -453,14 +483,15 @@ def retarget_draft(args, *, developer_run=None):
         if developer_run is None:
             if task["status"] not in {"review", "blocked"}:
                 raise WorkflowError("Operator retargeting requires a settled stack in Review or Blocked")
-        elif (task["status"] != "running" or task["assignee"] != "developer"
-              or task.get("current_run_id") != developer_run):
-            raise WorkflowError("Retargeting requires the current Developer run")
-        handoff = developer_handoff(card)
-        latest_developer = max((run["id"] for run in card["runs"] if run.get("profile") == "developer"
-                                and run["id"] != developer_run), default=None)
-        if not handoff or (developer_run is None and handoff.get("id") != latest_developer):
-            raise WorkflowError("The published stack does not match the latest developer handoff")
+        handoff = implementation_handoff(card)
+        implementer = handoff.get("profile")
+        if developer_run is not None and (task["status"] != "running" or not implementer
+                or task["assignee"] != implementer or task.get("current_run_id") != developer_run):
+            raise WorkflowError("Retargeting requires the current implementation run")
+        latest_implementation = max((run["id"] for run in card["runs"] if run.get("profile") == implementer
+                                     and run["id"] != developer_run), default=None)
+        if not handoff or handoff.get("id") != latest_implementation:
+            raise WorkflowError("The published stack does not match the latest implementation handoff")
         metadata = handoff.get("metadata") or {}
         components = metadata.get("pull_requests", [])
         url = args.url.rstrip("/").lower()
@@ -510,7 +541,7 @@ def retarget_draft(args, *, developer_run=None):
         if changed:
             latest = show(args.card)
             if ((latest["task"]["status"], latest["task"].get("current_run_id"))
-                    != (task["status"], task.get("current_run_id")) or developer_handoff(latest) != handoff):
+                    != (task["status"], task.get("current_run_id")) or implementation_handoff(latest) != handoff):
                 raise WorkflowError("The card or saved handoff changed during retarget verification")
             if live_draft() != (base, head):
                 raise WorkflowError("The child draft changed during retarget verification")
@@ -528,17 +559,18 @@ def resume_stack(args):
     with lock(hermes_home() / "kanban-workflow" / "dispatch.lock"):
         card = show(args.card)
         task = card["task"]
-        reviewer = max((run for run in card["runs"] if run.get("profile") == "reviewer"),
-                       key=lambda run: run["id"], default={})
-        if (task["status"] not in {"blocked", "review"} or task["assignee"] != "reviewer"
-                or reviewer.get("outcome") != "blocked"
+        handoff = implementation_handoff(card)
+        reviewer = max(card["runs"], key=lambda run: run["id"], default={})
+        if (task["status"] not in {"blocked", "review"} or not handoff or not task.get("assignee")
+                or task["assignee"] == handoff.get("profile") or task["assignee"] != reviewer.get("profile")
+                or reviewer["id"] <= handoff["id"] or reviewer.get("outcome") != "blocked"
                 or not (reviewer.get("summary") or "").startswith(STACK_REVIEW_ACCEPTED)):
-            raise WorkflowError("The Reviewer must accept the interim stacked draft before final-base rework")
-        handoff = developer_handoff(card).get("metadata") or {}
-        stacks = [item for item in handoff.get("pull_requests", [])
+            raise WorkflowError("The interim stacked draft needs review acceptance before final-base rework")
+        metadata = handoff.get("metadata") or {}
+        stacks = [item for item in metadata.get("pull_requests", [])
                   if item.get("stack_parent") and not item.get("stack_retargeted")]
         if not stacks:
-            raise WorkflowError("The Developer handoff has no stacked drafts to resume")
+            raise WorkflowError("The implementation handoff has no stacked drafts to resume")
         for item in stacks:
             verified_stack_base(SimpleNamespace(card=args.card, board=manifest["board"]),
                                 item["stack_parent"], item["target"], merged=True)
@@ -559,7 +591,16 @@ def finish_review(args):
     card = show(args.card)
     if card["task"]["status"] != "done" or (completion_event(card) or {}).get("run_id") != args.run_id:
         raise WorkflowError("The Review completion changed before PR readiness")
-    metadata = developer_handoff(card).get("metadata") or {}
+    run = next((run for run in card["runs"] if run["id"] == args.run_id), {})
+    if args.profile is not None and run.get("profile") != args.profile:
+        raise WorkflowError("The completion belongs to a different profile")
+    handoff = implementation_handoff(card)
+    claim = next((event for event in card.get("events", []) if event["kind"] == "claimed"
+                  and event.get("run_id") == args.run_id), None)
+    if (not handoff or handoff.get("profile") == run.get("profile")
+            or (claim and (claim.get("payload") or {}).get("source_status") != "review")):
+        return {"status": "skipped"}
+    metadata = handoff.get("metadata") or {}
     if not (metadata.get("pull_requests") or metadata.get("pr_url")):
         return {"status": "skipped"}
     with app_callback():
@@ -586,9 +627,9 @@ def escalate(args):
         kanban("edit", args.card, "--title=" + MARKER + title)
     latest = show(args.card)
     last_escalation = next((comment for comment in reversed(latest["comments"])
-                            if comment["author"] == "coordinator" and comment["body"].startswith(MARKER)), {})
+                            if comment["body"].startswith(MARKER)), {})
     if last_escalation.get("body") != message or not title.startswith(MARKER):
-        kanban("comment", "--author", "coordinator", "--", args.card, message)
+        kanban("comment", "--author", args.profile or "operator", "--", args.card, message)
     updated = show(args.card)
     if not updated["task"]["title"].startswith(MARKER):
         raise WorkflowError("The escalation title was not confirmed by the board")
@@ -599,22 +640,24 @@ def escalate(args):
 
 
 def create(args):
-    from project import verify_registration, verify_workspace_registration
+    from project import project_profile, verify_registration, verify_workspace_registration
 
     settings = policy()
     project_id = (verify_workspace_registration(workspace()) if settings.get("mode") == "repository"
                   else verify_registration(workspace(), settings))
     if not args.title.strip() or not args.body.strip() or not args.key.strip():
         raise WorkflowError("Specify a title, an actionable body and a stable idempotency key")
-    flags = ["--project", project_id, "--triage", "--completion-contract", "local-only", "--created-by", "architect",
+    owner = project_profile(workspace(), settings["board"])
+    flags = ["--project", project_id, "--triage", "--completion-contract", "local-only",
+             "--created-by", args.profile or owner,
              "--idempotency-key", args.key, "--priority", str(args.priority), "--body=" + args.body]
     for parent in args.parent:
         show(parent)
         flags.extend(("--parent", parent))
-    new_card = json.loads(kanban("create", "--json", *flags, "--", args.title, profile="architect"))
+    new_card = json.loads(kanban("create", "--json", *flags, "--", args.title, profile=owner))
     details = show(new_card["id"])
     if details["task"].get("project_id") != project_id:
-        raise WorkflowError("The card is not linked to the active Architect project")
+        raise WorkflowError("The card is not linked to the active board project")
     if details["task"]["status"] == "triage" and details["task"]["assignee"] is not None:
         raise WorkflowError("The new Triage card unexpectedly has an assignee")
     if not set(args.parent).issubset(details["parents"]):
@@ -686,7 +729,7 @@ def board_action(args):
     if action == "show":
         card = show(args.card)
         latest = max(card["runs"], key=lambda run: run["id"], default={})
-        if args.role == "coordinator" and latest.get("profile") == "developer":
+        if latest:
             directory = hermes_home() / "kanban-workflow" / "cards" / policy()["board"] / args.card
             try:
                 result = load(directory / "runs" / str(latest["id"]) / "result.json", {})
@@ -702,7 +745,7 @@ def board_action(args):
     if action == "attachments":
         return json.loads(kanban("attachments", "--json", "--", args.card))
     if action == "comment":
-        kanban("comment", "--author", args.role, "--", args.card, args.text)
+        kanban("comment", "--author", args.profile or "operator", "--", args.card, args.text)
         return show(args.card)["comments"][-1]
     if action == "link":
         kanban("link", "--", args.parent, args.card)
@@ -710,7 +753,7 @@ def board_action(args):
     if action == "assign":
         if show(args.card)["task"]["status"] == "running":
             raise WorkflowError("Wait for the current worker to settle before reassigning")
-        kanban("assign", "--", args.card, args.profile)
+        kanban("assign", "--", args.card, args.assignee)
     elif action == "edit":
         fields = [f"--{name}={getattr(args, name)}" for name in ("title", "body", "priority")
                   if getattr(args, name) is not None]
@@ -725,12 +768,16 @@ def board_action(args):
     elif action == "specify":
         kanban("specify", "--", args.card)
     elif action == "reopen-review":
-        if show(args.card)["task"]["status"] != "review":
+        card = show(args.card)
+        if card["task"]["status"] != "review":
             raise WorkflowError("Reopen requires a settled Review card")
+        implementer = implementation_handoff(card).get("profile")
+        if not implementer:
+            raise WorkflowError("The card has no recorded implementer to resume")
         kanban("reopen-review", "--reason=" + args.reason, "--", args.card)
         task = show(args.card)["task"]
-        if task["status"] not in {"ready", "todo"} or task["assignee"] != "developer":
-            raise WorkflowError("Hermes did not restore the card to its developer; verify routing before dispatch")
+        if task["status"] not in {"ready", "todo"} or task["assignee"] != implementer:
+            raise WorkflowError("Hermes did not restore the card to its implementer; verify routing before dispatch")
         return task
     else:
         kanban(action, "--", args.card, args.reason)
@@ -751,10 +798,11 @@ def queue_evidence(args):
         card = show(args.card)
         task = card["task"]
         latest = max(card["runs"], key=lambda run: run["id"], default={})
-        if (task["assignee"] != "developer" or task.get("current_run_id") or task.get("claim_lock")
+        if (not task.get("assignee") or task["assignee"] != latest.get("profile")
+                or task.get("current_run_id") or task.get("claim_lock")
                 or task["status"] not in {"blocked", "triage", "ready", "todo"} or not task.get("workspace_path")
-                or latest.get("profile") != "developer" or not latest.get("ended_at")):
-            raise WorkflowError("Evidence-only dispatch requires a settled Developer card and saved worktree")
+                or not latest.get("ended_at")):
+            raise WorkflowError("Evidence-only dispatch requires a settled implementation card and saved worktree")
         run = latest["id"]
         previous = load_request(directory)
         intake_id = run
@@ -787,6 +835,7 @@ def queue_evidence(args):
             save(directory / REQUEST_FILE, request)
         match = PR_PATTERN.fullmatch(args.url)
         return {"status": "evidence_pending", "card": args.card, "run_id": run, "outcome": latest["outcome"],
+                "profile": latest["profile"],
                 "database": str(database), "first_request": changed,
                 "reason": f"Test-only continuation for {match[1]}#{match[2]} at {args.head}."}
 
@@ -804,12 +853,12 @@ def restart_session(args):
         task = card["task"]
         latest = max(card["runs"], key=lambda run: run["id"], default={})
         outcome = latest.get("outcome")
-        if (task["assignee"] != "developer" or task.get("current_run_id") or task.get("claim_lock")
+        if (not task.get("assignee") or task["assignee"] != latest.get("profile")
+                or task.get("current_run_id") or task.get("claim_lock")
                 or task["status"] not in {"blocked", "triage", "ready", "todo"}
-                or latest.get("profile") != "developer"
                 or outcome not in {"blocked", "crashed", "timed_out", "failed", "gave_up"}
                 or not latest.get("ended_at")):
-            raise WorkflowError("Session recovery requires a settled Developer card and its latest unsuccessful run")
+            raise WorkflowError("Session recovery requires a settled implementation card and its latest unsuccessful run")
         thread = saved_thread(directory)
         work = load(directory / "work.json", {})
         if not thread or not work or thread.get("cwd") != work.get("cwd"):
@@ -825,7 +874,7 @@ def restart_session(args):
             save(directory / "runs" / str(run) / "previous-thread.json", thread)
             save(directory / SESSION_RESTART, {"thread_id": thread["thread_id"], "run_id": run,
                                                "intake_run_id": intake_run, "reason": reason})
-        return {"status": "restart_pending", "card": args.card, "run_id": run,
+        return {"status": "restart_pending", "card": args.card, "run_id": run, "profile": latest["profile"],
                 "thread_id": thread["thread_id"], "database": str(database), "outcome": outcome,
                 "reason": reason if first_request else pending["reason"], "first_request": first_request}
 
@@ -838,9 +887,10 @@ def publish_locked(args):
     task = card["task"]
     if task["status"] not in {"blocked", "ready", "review"}:
         raise WorkflowError("Wait for the developer to park the candidate for publication")
-    run = next((run for run in sorted(card["runs"], key=lambda item: item["id"], reverse=True)
-                if run.get("profile") == "developer"), {})
-    if task["status"] != "review" and (run.get("id") != args.run_id or not run.get("ended_at")):
+    run = (implementation_handoff(card) if task["status"] == "review"
+           else max(card["runs"], key=lambda item: item["id"], default={}))
+    if (run.get("id") != args.run_id or not run.get("ended_at") or not run.get("profile")
+            or (task["status"] != "review" and task["assignee"] != run["profile"])):
         raise WorkflowError("The requested publication is not from the latest settled developer run")
     directory = hermes_home() / "kanban-workflow" / "cards" / manifest["board"] / args.card
     result = load(directory / "runs" / str(args.run_id) / "result.json")
@@ -848,11 +898,12 @@ def publish_locked(args):
         raise WorkflowError("The launcher has no verified publication candidate for this run")
     metadata = result["metadata"]
     if card["task"]["status"] == "review":
-        if (result["status"] != "ready" or card["task"]["assignee"] != "reviewer"
+        if (result["status"] != "ready" or not task.get("assignee") or task["assignee"] == run["profile"]
                 or run.get("outcome") != "review_requested"
                 or (run.get("metadata") or {}).get("pull_requests") != metadata.get("pull_requests")):
             raise WorkflowError("The existing Review handoff does not match the saved publication")
         return {"published": metadata["pull_requests"], "card": card["task"], "changed": False}
+    reviewer = review_target(card, run["profile"])
     card_workspace = card["task"].get("workspace_path")
     if not card_workspace or Path(metadata["workspace"]).resolve() != Path(card_workspace).resolve():
         raise WorkflowError("The launcher result does not belong to this card workspace")
@@ -902,13 +953,13 @@ def publish_locked(args):
     if current["status"] == "blocked":
         kanban("unblock", "--reason=Exact tested candidate verified on GitHub in draft", "--", args.card)
         current = show(args.card)["task"]
-    if current["status"] == "ready" and current["assignee"] == "developer":
+    if current["status"] == "ready" and current["assignee"] == run["profile"]:
         metadata = {**verified["metadata"], "artifact_receipts": receipts, "references_writeback": writeback}
         summary = verified.get("summary") or "Published and verified the exact tested candidate as draft."
-        kanban("request-review", "--reviewer", "reviewer", "--summary=" + summary,
+        kanban("request-review", "--reviewer", reviewer, "--summary=" + summary,
                "--metadata=" + json.dumps(metadata), "--", args.card)
         current = show(args.card)["task"]
-    if current["status"] != "review" or current["assignee"] != "reviewer":
+    if current["status"] != "review" or current["assignee"] != reviewer:
         raise WorkflowError("Draft verified but the board did not enter Review under the reviewer profile")
     return {"published": published, "card": current, "references_writeback": writeback,
             "changed": card["task"]["status"] != "review"}
@@ -935,14 +986,15 @@ def repair_publication(args):
         card = show(args.card)
         task = card["task"]
         latest = max(card["runs"], key=lambda run: run["id"], default={})
-        if (task["status"] == "review" and task["assignee"] == "reviewer"
-                and (developer_handoff(card).get("metadata") or {}).get("publication_repair_run") == args.run_id):
+        if (task["status"] == "review"
+                and (implementation_handoff(card).get("metadata") or {}).get("publication_repair_run") == args.run_id):
             return {"status": "review", "card": task, "changed": False}
-        if (task["status"] not in {"triage", "blocked", "todo", "ready"} or task["assignee"] != "developer"
-                or task.get("current_run_id") or task.get("claim_lock") or latest.get("profile") != "developer"
+        if (task["status"] not in {"triage", "blocked", "todo", "ready"} or not task.get("assignee")
+                or task.get("current_run_id") or task.get("claim_lock") or latest.get("profile") != task["assignee"]
                 or latest.get("id") != args.run_id or not latest.get("ended_at")):
-            raise WorkflowError("Repair requires the latest settled Developer run on this card")
+            raise WorkflowError("Repair requires the latest settled implementation run on this card")
 
+        reviewer = review_target(card, latest["profile"])
         run_dir = directory / "runs" / str(args.run_id)
         result_path = run_dir / "result.json"
         final = load(result_path, {})
@@ -950,7 +1002,7 @@ def repair_publication(args):
         if receipt is None and final.get("status") in {"ready", "awaiting_publication"}:
             receipt = final
         if not receipt or not (receipt.get("verification") or "").strip():
-            raise WorkflowError("No saved exact-head test receipt. Have the Developer report test evidence for the published head")
+            raise WorkflowError("No saved exact-head test receipt. Collect test evidence for the published head from the implementation run")
         work = publication_work(scope, directory, receipt)
         if not task.get("workspace_path") or Path(task["workspace_path"]).resolve() != Path(work["cwd"]):
             raise WorkflowError("The saved candidate no longer matches the card workspace")
@@ -980,6 +1032,7 @@ def repair_publication(args):
             raise WorkflowError("Draft evidence verified but Kanban References still require reconciliation")
         save(directory / "work.json", save_verified_components(work, checked))
         return {"status": "repair_review_pending", "card": args.card, "run_id": args.run_id,
+                "profile": latest["profile"], "reviewer": reviewer,
                 "database": str(references_db(scope)), "metadata": metadata,
                 "summary": receipt.get("summary") or "Recovered the exact-head publication evidence."}
 
@@ -1020,11 +1073,13 @@ def fresh_role_chat(role, context, instructions, env, *, toolsets, timeout=900):
     return final["text"].strip() + "\n"
 
 
+def workflow_code():
+    directory = Path(__file__).resolve().parent
+    return directory if (directory / "cron.yaml").is_file() else directory / "code"
+
+
 def default_cron_prompt(filename):
-    prompts = Path(__file__).resolve().with_name("cron-prompts")
-    if not prompts.is_dir():
-        prompts = prompts.parent / "code" / "cron-prompts"
-    return (prompts / filename).read_text(encoding="utf-8")
+    return (workflow_code() / "cron-prompts" / filename).read_text(encoding="utf-8")
 
 
 def refresh_memory():
@@ -1042,7 +1097,7 @@ def refresh_memory():
     with lock(home / "kanban-workflow" / "memory-refresh.lock", blocking=False) as lease:
         if lease is None:
             raise WorkflowError("A project memory review is already active")
-        for role in sorted(ROLE_PROFILES):
+        for role in installed_profile_names(home):
             try:
                 with private_role_directory(home, root) as directory:
                     summary = fresh_role_chat(role, Path(directory), instructions, env,
@@ -1053,12 +1108,15 @@ def refresh_memory():
     return results
 
 
-def scheduled_run(role, prompt=None, *, toolsets=ROLE_TOOLSETS):
+def scheduled_run(role, prompt, *, toolsets=ROLE_TOOLSETS):
+    role = profile_name(role)
     home = hermes_home()
     root = workspace()
     from project import approved_ref, environment
 
-    with lock(home / "kanban-workflow" / f"{role}.lock", blocking=False) as lease:
+    locks = home / "kanban-workflow" / "schedule-locks"
+    locks.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with lock(locks / f"{role}.lock", blocking=False) as lease:
         if lease is None:
             raise WorkflowError(f"A {role} run is already active")
         manifest, revision = policy_and_revision()
@@ -1076,18 +1134,7 @@ def scheduled_run(role, prompt=None, *, toolsets=ROLE_TOOLSETS):
         env = {**environment(root, home=home), "HERMES_ENABLE_PROJECT_PLUGINS": "0"}
         for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME"):
             env.pop(name, None)
-        if role == "architect":
-            instructions = prompt or (
-                "Read the approved project documents and the live board. "
-                "Record actionable direction on verified cards and summarize the next priorities. "
-                "During rework, keep the PR link in References and cite the draft in comments as "
-                "owner/repo#NUMBER with its exact head SHA."
-            )
-        else:
-            instructions = prompt or default_cron_prompt("flow.md")
-            if prompt is None and toolsets == ROLE_TOOLSETS:
-                toolsets += ",hermes_kanban_delivery"
-        task = f"Kanban board: {manifest['board']}\nProject checkout: {root}\nProject revision: {revision}\n\n{instructions}"
+        task = f"Kanban board: {manifest['board']}\nProject checkout: {root}\nProject revision: {revision}\n\n{prompt}"
         with private_role_directory(home, root) as directory:
             content = fresh_role_chat(role, Path(directory), task, env, toolsets=toolsets)
         return {"status": "reconciled", "summary": content}
@@ -1101,18 +1148,19 @@ def positive(value):
 
 
 def role_document(args):
-    if args.role not in ROLE_PROFILES:
-        raise WorkflowError("Use the profile's own project document tool")
+    if args.profile is None:
+        raise WorkflowError("Select a Hermes profile for the project document operation")
     memory = args.action.startswith("memory-")
     if args.action.endswith("-read"):
-        snapshot = workprompt_snapshot(args.role, include_logs=memory)
+        snapshot = workprompt_snapshot(args.profile, include_logs=memory)
+        if not memory:
+            guidance = f"Default review target for new work: {configured_review_target()}."
+            snapshot["context"] = "\n\n".join(filter(None, (workprompt_context(snapshot), guidance)))
         if snapshot["status"] == "ready":
+            stored_memory = snapshot.pop("memory")
             if memory:
                 snapshot.pop("text")
-                snapshot.update(snapshot["memory"])
-            else:
-                snapshot["context"] = workprompt_context(snapshot)
-            del snapshot["memory"]
+                snapshot.update(stored_memory)
         return snapshot
     data = json.load(sys.stdin)
     if not isinstance(data, dict) or set(data) != {"facts", "escalations", "expected_revision"}:
@@ -1125,16 +1173,16 @@ def role_document(args):
         raise WorkflowError("No project workflow prompts repository is registered")
     from workprompts import edit_memory
 
-    commit = edit_memory(repository, args.role, expected_commit=revision,
+    commit = edit_memory(repository, args.profile, expected_commit=revision,
                          facts=data["facts"], escalations=data["escalations"])
-    return {"status": "committed", "profile": args.role, "revision": commit}
+    return {"status": "committed", "profile": args.profile, "revision": commit}
 
 
 def parser():
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    cli.add_argument("--role", choices=sorted(ROLE_PROFILES | {"operator"}), default="operator")
+    cli.add_argument("--profile", "--role", type=profile_name, help="Hermes profile invoking this operation")
     sub = cli.add_subparsers(dest="action", required=True)
-    for action in sorted(ARCHITECT | COORDINATOR | OPERATOR_PUBLICATION_ACTIONS | PROJECT_DOCUMENT_ACTIONS
+    for action in sorted(BOARD_ACTIONS | PROJECT_DOCUMENT_ACTIONS
                          | {"run", "refresh-memory", "finish-review"}):
         p = sub.add_parser(action, allow_abbrev=False)
         if action in {"show", "attachments", "comment", "assign", "edit", "link", "specify", "promote",
@@ -1158,7 +1206,7 @@ def parser():
         elif action == "comment":
             p.add_argument("text")
         elif action == "assign":
-            p.add_argument("profile", choices=("developer", "reviewer", "none"))
+            p.add_argument("assignee", type=profile_name)
         elif action == "edit":
             p.add_argument("--title")
             p.add_argument("--body")
@@ -1189,7 +1237,8 @@ def parser():
             p.add_argument("--priority", type=int, default=0)
             p.add_argument("--parent", action="append", default=[], type=card_id)
         elif action == "run":
-            p.add_argument("profile", choices=("architect", "coordinator"))
+            p.add_argument("target_profile", type=profile_name)
+            p.add_argument("--prompt", help="Run this prompt instead of the first configured board prompt")
     return cli
 
 
@@ -1197,13 +1246,8 @@ def perform(args):
     action = args.action
     if action in PROJECT_DOCUMENT_ACTIONS:
         return role_document(args)
-    if action == "finish-review" and args.role == "reviewer":
+    if action == "finish-review":
         return finish_review(args)
-    if args.role in {"developer", "reviewer"}:
-        raise WorkflowError(f"The {args.role} role cannot perform {action}")
-    allowed = {"architect": ARCHITECT, "coordinator": COORDINATOR}.get(args.role)
-    if allowed is not None and action not in allowed:
-        raise WorkflowError(f"The {args.role} role cannot perform {action}")
     if action == "project":
         manifest, revision = policy_and_revision()
         return {"revision": revision, "manifest": manifest}
@@ -1236,7 +1280,18 @@ def perform(args):
     if action == "retarget":
         return retarget_draft(args)
     if action == "run":
-        return scheduled_run(args.profile)
+        if args.prompt is not None:
+            return scheduled_run(args.target_profile, args.prompt)
+        from proxy_cron import effective_jobs
+
+        jobs = effective_jobs(workflow_code(), workprompt_repository())
+        for job in jobs.values():
+            if job["enabled"]:
+                for element in job["elements"].values():
+                    if (element["enabled"] and element["profile"] == args.target_profile
+                            and (element["toolsets"] is None or "kanban" in element["toolsets"].split(","))):
+                        return scheduled_run(args.target_profile, element["prompt"], toolsets=element["toolsets"])
+        raise WorkflowError("Supply --prompt or configure a scheduled board prompt for this profile")
     if action == "refresh-memory":
         return refresh_memory()
     return board_action(args)

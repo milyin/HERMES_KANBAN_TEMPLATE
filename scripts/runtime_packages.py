@@ -13,20 +13,30 @@ import unicodedata
 WORKFLOW_FILES = (
     "codex_runner.py", "codex_session.py", "repository.py", "kanban.py", "github_app.py", "roles.py", "role_evidence.py",
     "publication.py", "references.py", "components.py", "worker_sandbox.py", "worker_github.py", "evidence_only.py",
+    "board_settings.py",
 )
-PROJECT_FILES = ("project.py", "project_policy.py", "workprompts.py")
+PROJECT_FILES = ("profile_names.py", "project.py", "project_policy.py", "workprompts.py")
 RETIRED_BUILTINS = {"wiki_reports.py": "workflow/wiki_reports.py"}
-ROLES = {
-    "developer": "Runs Codex for Kanban development tasks.",
-    "reviewer": "Independently reviews Kanban deliverables.",
-    "coordinator": "Coordinates the existing project backlog and releases.",
-    "architect": "Sets technical direction and reports to the operator.",
+
+
+@dataclass(frozen=True)
+class ProfileDistribution:
+    description: str
+    model: str
+    extra_skills: tuple = ()
+
+
+PROFILE_DISTRIBUTIONS = {
+    "developer": ProfileDistribution("Runs Codex for Kanban development tasks.", "gpt-6.1-terra"),
+    "reviewer": ProfileDistribution("Independently reviews Kanban deliverables.", "gpt-6.2-sol", ("sdlc-review",)),
+    "coordinator": ProfileDistribution("Coordinates the existing project backlog and releases.", "gpt-6.2-sol"),
+    "architect": ProfileDistribution("Sets technical direction and reports to the operator.", "gpt-6.2-sol"),
 }
 CODE_ROOT = Path("kanban-workflow/code")
 OWNERSHIP_FILE = Path("kanban-workflow/runtime-packages.json")
 BUILTINS = {**{name: f"workflow/{name}" for name in WORKFLOW_FILES},
             **{name: f"scripts/{name}" for name in PROJECT_FILES}, **RETIRED_BUILTINS}
-SKILL_ROOTS = {role: Path(f"profiles/{role}/skills/hermes-kanban-{role}") for role in ROLES}
+SKILL_ROOTS = {role: Path(f"profiles/{role}/skills/hermes-kanban-{role}") for role in PROFILE_DISTRIBUTIONS}
 RETIRED_SKILLS = {"architect", "coordinator", "developer"}
 
 
@@ -120,16 +130,19 @@ def read_ownership(home):
     return None if state is None else state["files"]
 
 
+def distribution_yaml(profile):
+    return (f"name: {profile}\nversion: 1.0.0\ndescription: {PROFILE_DISTRIBUTIONS[profile].description}\n"
+            "distribution_owned:\n  - SOUL.md\n")
+
+
 def legacy_profile(home, role):
     staging = home / "kanban-workflow" / "profiles" / role
     distribution = staging / "distribution.yaml"
     check_parents(home, distribution)
     if info(distribution) is None or info(staging / "SOUL.md") is None:
         return False
-    expected = (f"name: {role}\nversion: 1.0.0\ndescription: {ROLES[role]}\n"
-                "distribution_owned:\n  - SOUL.md\n").encode()
     read_file(staging / "SOUL.md")
-    return read_file(distribution)[0] == expected
+    return read_file(distribution)[0] == distribution_yaml(role).encode()
 
 
 def write_atomic(path, content, mode):
@@ -180,7 +193,7 @@ def prepare(template, home):
         check_parents(home, code)
         if check_directory(code):
             raise ValueError(f"The managed code directory is occupied without installer ownership at {code}")
-        staged = {role for role in ROLES if legacy_profile(home, role)}
+        staged = {role for role in PROFILE_DISTRIBUTIONS if legacy_profile(home, role)}
         for role, relative in SKILL_ROOTS.items():
             if role not in staged and role not in skill_sources:
                 continue

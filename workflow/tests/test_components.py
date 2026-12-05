@@ -89,8 +89,10 @@ class ProjectHandoffTest(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(self.database)) as db, db:
             db.executescript(f"""
                 CREATE TABLE tasks (id TEXT PRIMARY KEY, body TEXT, status TEXT, assignee TEXT, current_run_id INTEGER);
-                CREATE TABLE task_events (task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER);
+                CREATE TABLE task_events (task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER, run_id INTEGER);
+                CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, status TEXT, profile TEXT);
                 INSERT INTO tasks VALUES ('{CARD}', 'Task text', 'running', 'developer', {RUN});
+                INSERT INTO task_runs VALUES ({RUN}, '{CARD}', 'running', 'developer');
             """)
         self.published = {}
         self.worker_runs = []
@@ -126,7 +128,12 @@ class ProjectHandoffTest(unittest.TestCase):
         self.assertEqual(args[4:7], ["show", "--json", "--"])
         if args[7] != CARD:
             return json.dumps(self.parent_cards[args[7]])
-        return json.dumps({"task": self.card(), "runs": self.worker_runs, "comments": [], "parents": self.parents})
+        task = self.card()
+        runs = list(self.worker_runs)
+        run_id = int(self.run_id)
+        if task["status"] == "running" and all(run["id"] != run_id for run in runs):
+            runs.append({"id": run_id, "profile": task["assignee"], "status": "running"})
+        return json.dumps({"task": task, "runs": runs, "comments": [], "events": [], "parents": self.parents})
 
     def github(self, args, **kwargs):
         if args[:3] == ["gh", "pr", "list"]:
@@ -276,6 +283,8 @@ class ProjectHandoffTest(unittest.TestCase):
         self.run_dir = self.directory / "runs" / self.run_id
         with contextlib.closing(sqlite3.connect(self.database)) as db, db:
             db.execute("UPDATE tasks SET current_run_id = ?", (int(self.run_id),))
+            db.execute("UPDATE task_runs SET status = 'blocked' WHERE task_id = ?", (CARD,))
+            db.execute("INSERT INTO task_runs VALUES (?, ?, 'running', 'developer')", (int(self.run_id), CARD))
 
     def run_stack(self, *, legacy=False):
         return self.run_candidate(write_names=("client",), pins=(),

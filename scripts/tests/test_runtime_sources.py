@@ -142,7 +142,7 @@ class RuntimeSourcesTest(unittest.TestCase):
     def test_soul_skill_and_plugin_backmap_and_remove_host_launcher(self):
         write(self.home, self.live_soul, f"Edit. Run `{self.launcher} connect`.\n")
         write(self.home, "profiles/developer/skills/hermes-kanban-developer/SKILL.md", "new guidance\n")
-        write(self.home, "profiles/architect/plugins/hermes-kanban-role/__init__.py", "new plugin\n")
+        write(self.home, "profiles/custom-planning/plugins/hermes-kanban-role/__init__.py", "new plugin\n")
         revision = self.capture()
         self.assertEqual("Edit. Run `@LAUNCHER@ connect`.", git(self.template, "show", f"{revision}:workflow/developer.md"))
         self.assertEqual("new guidance", git(self.template, "show", f"{revision}:workflow/skills/developer/SKILL.md"))

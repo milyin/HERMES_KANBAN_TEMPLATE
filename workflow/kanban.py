@@ -20,7 +20,7 @@ from codex_session import WorkflowError
 from components import (COMMIT, check_component_stack, check_components, component_plans, intake_components,
                         project_final, save_verified_components)
 from evidence_only import check_draft, load_request
-from references import add_references, reference_url, write_references
+from references import reference_url, write_references
 from repository import (PR_PATTERN, command, git_evidence, github_repo, head_repository, read_pr,
                         verify_native_worktree, verify_pr_checkout)
 
@@ -127,105 +127,99 @@ def cmd_install(args):
         raise WorkflowError("Run install.sh from the workflow template checkout")
     sys.path.insert(0, str(installer_modules))
     try:
+        from profile_names import installed_profile_names, profile_directory
         from project_policy import read_yaml
-        from runtime_packages import ROLES, SKILL_ROOTS, deploy, prepare, write_atomic
+        from runtime_packages import (PROFILE_DISTRIBUTIONS, SKILL_ROOTS, check_parents, deploy, distribution_yaml,
+                                      prepare, write_atomic)
     finally:
         sys.path.pop(0)
+    models = dict(getattr(args, "profile_model", None) or ())
+    if unknown := models.keys() - PROFILE_DISTRIBUTIONS.keys():
+        raise WorkflowError(f"No shipped distribution for {', '.join(sorted(unknown))}")
     packages = prepare(SOURCE.parent, home)
     destination = home / "kanban-workflow"
     env = {**os.environ, "HERMES_HOME": str(home)}
-    codex_config = home / "codex" / "config.toml"
     if not args.refresh:
-        if not (args.provider and args.developer_model and args.reviewer_model):
-            raise WorkflowError("Supply the provider and developer and reviewer models on initial setup")
+        codex_config = home / "codex" / "config.toml"
         if not codex_config.exists():
             write_file(codex_config, 'default_permissions = ":workspace"\n')
         if not (destination / CODEX_MODEL_FILE).exists():
             write_file(destination / CODEX_MODEL_FILE, args.codex_model.strip() + "\n")
-    profiles = {
-        "developer": (args.developer_model, args.provider),
-        "reviewer": (args.reviewer_model, args.reviewer_provider or args.provider),
-        "coordinator": (args.coordinator_model or args.developer_model, args.provider),
-        "architect": (args.architect_model or args.reviewer_model, args.provider),
-    }
-    existing_profiles = set()
-    for profile, description in ROLES.items():
+    existing = set(installed_profile_names(home))
+    for profile in PROFILE_DISTRIBUTIONS:
         directory = destination / "profiles" / profile
-        write_file(directory / "distribution.yaml", (
-            f"name: {profile}\nversion: 1.0.0\ndescription: {description}\n"
-            "distribution_owned:\n  - SOUL.md\n"
-        ))
+        write_file(directory / "distribution.yaml", distribution_yaml(profile))
         write_atomic(directory / "SOUL.md", (SOURCE / f"{profile}.md").read_bytes(), 0o600)
-        if (home / "profiles" / profile / "config.yaml").is_file():
-            existing_profiles.add(profile)
         command(["hermes", "profile", "install", str(directory), "--force", "--yes"], env=env)
 
     deploy(packages)
     needs_lock = []
-    configured_workprompts = (destination / "workprompts-root").exists()
-    runners = {role: ("run", role) for role in ("architect", "coordinator")}
-    retired_toolsets = {"hermes_workprompt", "hermes_kanban_role", "hermes_kanban_planning"}
-    for profile, (model, provider) in profiles.items():
-        profile_home = home / "profiles" / profile
-        existed = profile in existing_profiles
-        skill = SKILL_ROOTS[profile]
-        if (skill / "SKILL.md").as_posix() in packages.sources and not managed_skill_locked(profile_home, skill.name):
-            needs_lock.append((profile, profile_home, skill.name))
+    configured_workprompts = (destination / "workprompts-root").is_file()
+    if not args.refresh:
+        command(["hermes", "-p", "default", "config", "set", "kanban.auto_decompose", "false"], env=env)
+    plugin_id = "hermes-kanban-role"
+    plugin_sources = {"plugin.yaml": (SOURCE / "role-plugin.yaml").read_text(),
+                      "__init__.py": (SOURCE / "role_plugin.py").read_text()}
+    retired_native_toolsets = {"hermes_kanban_role", "hermes_kanban_planning"}
+    retired_toolsets = {"hermes_workprompt", *retired_native_toolsets}
+    installed = installed_profile_names(home)
+    for profile in installed:
+        profile_home = profile_directory(home, profile)
         profile_cli = ["hermes", "-p", profile]
         profile_config = [*profile_cli, "config", "set"]
-        if not existed:
-            if model and provider:
+        distribution = PROFILE_DISTRIBUTIONS.get(profile)
+        skill = SKILL_ROOTS.get(profile)
+        if (skill and (skill / "SKILL.md").as_posix() in packages.sources
+                and not managed_skill_locked(profile_home, skill.name)):
+            needs_lock.append((profile, profile_home, skill.name))
+        if profile not in existing and distribution is not None:
+            model = models.get(profile, distribution.model)
+            if provider := getattr(args, "provider", None):
                 for key, value in (("model.provider", provider), ("model.default", model)):
                     command([*profile_config, key, value], env=env)
-        if profile == "reviewer" and not existed:
-            command([*profile_cli, "skills", "install", "sdlc-review", "--yes"], env=env)
-        scoped_role = profile in runners
-        if scoped_role or configured_workprompts:
-            plugin = profile_home / "plugins" / "hermes-kanban-role"
-            bootstrap_plugin = not (plugin / "plugin.yaml").is_file()
-            write_file(plugin / "plugin.yaml", (SOURCE / "role-plugin.yaml").read_text())
-            write_file(plugin / "__init__.py", (SOURCE / "role_plugin.py").read_text())
-            if bootstrap_plugin or not existed:
-                command([*profile_cli, "plugins", "enable", "hermes-kanban-role"], env=env)
-        if configured_workprompts:
-            for key in ("memory.memory_enabled", "memory.user_profile_enabled"):
-                command([*profile_config, key, "false"], env=env)
-        if scoped_role:
-            # Present these tools directly to the profile.
-            command([*profile_config, "tools.tool_search.enabled", "off"], env=env)
+            for extra in distribution.extra_skills:
+                command([*profile_cli, "skills", "install", extra, "--yes"], env=env)
+            if configured_workprompts:
+                for key in ("memory.memory_enabled", "memory.user_profile_enabled"):
+                    command([*profile_config, key, "false"], env=env)
         settings = read_yaml(profile_home / "config.yaml") or {}
-        platforms = settings.get("platform_toolsets") or {}
-        required = ["hermes_kanban_memory", "skills"]
-        if scoped_role:
-            required = [*required, "kanban", "terminal", "file"]
-        if profile == "coordinator":
-            required.append("hermes_kanban_delivery")
-        for platform in dict.fromkeys(("cli", "local", "cron", *platforms)):
-            current = platforms.get(platform)
-            if current is None and not scoped_role:
-                continue  # Hermes defaults include skills and newly installed plugin tools.
-            if not (scoped_role or configured_workprompts):
+        plugins = settings.get("plugins") or {}
+        plugin = profile_home / "plugins" / plugin_id
+        check_parents(home, plugin / "plugin.yaml")
+        if plugin.is_dir():
+            for name, content in plugin_sources.items():
+                write_file(plugin / name, content)
+        else:
+            plugin.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=plugin.parent) as stage:
+                staged = Path(stage) / plugin_id
+                for name, content in plugin_sources.items():
+                    write_file(staged / name, content)
+                staged.rename(plugin)
+        if plugin_id in (plugins.get("disabled") or ()):
+            continue
+        if plugin_id not in (plugins.get("enabled") or ()):
+            command([*profile_cli, "plugins", "enable", plugin_id], env=env)
+            settings = read_yaml(profile_home / "config.yaml") or {}
+        for platform, current in (settings.get("platform_toolsets") or {}).items():
+            if not isinstance(current, list) or not current or any(not isinstance(toolset, str) for toolset in current):
                 continue
+            retired = retired_toolsets.intersection(current)
+            if not retired and not configured_workprompts:
+                continue
+            native = ["kanban", "terminal", "file"] if retired & retired_native_toolsets else []
             enabled = list(dict.fromkeys([
-                *(name for name in current or [] if name not in retired_toolsets),
-                *required,
+                *(name for name in current if name not in retired),
+                *native, "skills", "hermes_kanban_memory",
             ]))
             if enabled != current:
                 command([*profile_config, f"platform_toolsets.{platform}", json.dumps(enabled)], env=env)
     if configured_workprompts:
-        runners["memory-refresh"] = ("refresh-memory",)
-    for name, arguments in runners.items():
-        runner = home / "scripts" / f"hermes-kanban-{name}.sh"
-        invocation = shlex.join([sys.executable, str(destination / "roles.py"), *arguments])
-        write_file(runner, f"#!/usr/bin/env bash\nset -euo pipefail\nexec {invocation}\n", mode=0o700)
-    if configured_workprompts:
         runner = home / "scripts" / "hermes-kanban-proxy.sh"
         invocation = shlex.join([sys.executable, str(destination / "code" / "proxy_cron.py")])
-        write_file(runner, f"#!/usr/bin/env bash\nset -euo pipefail\nexec {invocation} \"$@\"\n", mode=0o700)
+        write_file(runner, f'#!/usr/bin/env bash\nset -euo pipefail\nexec {invocation} "$@"\n', mode=0o700)
     lock_managed_skills(needs_lock, env)
-    if not args.refresh:
-        command(["hermes", "config", "set", "kanban.auto_decompose", "false"], env=env)
-    print(f"Installed developer, reviewer, coordinator and architect in {home}")
+    print(f"Installed Hermes Kanban tooling for {', '.join(installed)} in {home}")
 
 
 def card_dir(args):
@@ -249,12 +243,7 @@ def read_card_data(args, card_id=None):
 
 def read_card(args):
     show = read_card_data(args)
-    card = show["task"]
-    if card.get("current_run_id") is None:
-        running = [run for run in show["runs"] if run["status"] == "running" and run["profile"] == card["assignee"]]
-        if len(running) == 1:
-            card["current_run_id"] = running[0]["id"]
-    return card, show["comments"]
+    return show["task"], show["comments"]
 
 
 def references_db(args):
@@ -294,13 +283,9 @@ def writeback_references(args, result, *, initial):
         return result
     try:
         if os.environ.get("HERMES_DELEGATED_CHILD_CONTEXT"):
-            raise WorkflowError("References writeback requires the launcher or coordinator")
+            raise WorkflowError("References writeback requires the card launcher or project host")
         write_references(references_db(args), args.card, urls,
                          running_run_id=args.run_id if initial else None)
-        card, _ = read_card(args)
-        body = card.get("body") or ""
-        if card["id"] != args.card or add_references(body, urls) != body:
-            raise WorkflowError("The card readback did not show the verified links in References")
         state = {"status": "verified", "urls": urls}
     except (WorkflowError, OSError, ValueError, KeyError, sqlite3.Error) as exc:
         state = {"status": "failed", "reason": str(exc), "urls": urls,
@@ -310,11 +295,10 @@ def writeback_references(args, result, *, initial):
 
 def cmd_references(args):
     if os.environ.get("HERMES_DELEGATED_CHILD_CONTEXT"):
-        raise WorkflowError("References writeback requires the active Developer or operator")
+        raise WorkflowError("References writeback requires the active card worker or project host")
     active_worker = bool(os.environ.get("HERMES_KANBAN_TASK"))
     if active_worker:
-        card, _ = read_card(args)
-        verify_run(args, card)
+        references_db(args)
     directory = card_dir(args)
     with lock(directory / "run.lock", blocking=False) as lease:
         if lease is None:
@@ -355,7 +339,7 @@ def workprompt_snapshot(profile, *, include_logs=False):
     from workprompts import prompt_commit, read_memory, read_prompt
 
     revision = prompt_commit(repo)
-    text = read_prompt(repo, profile, revision=revision)
+    text = read_prompt(repo, profile, revision=revision, required=False)
     memory = read_memory(repo, profile, revision, include_logs=include_logs)
     return {"status": "ready", "profile": profile, "revision": revision, "text": text, "memory": memory}
 
@@ -461,13 +445,26 @@ def component_specs(intake, manifest):
     return []
 
 
-def verify_run(args, card):
-    if card["status"] != "running" or card["assignee"] != "developer":
-        raise WorkflowError("The card must be running under the developer profile")
-    if not isinstance(card.get("current_run_id"), int) or not card.get("workspace_path"):
+def read_running_card(args):
+    show = read_card_data(args)
+    card = show["task"]
+    if card["id"] != args.card or card["status"] != "running" or not card["assignee"]:
+        raise WorkflowError("The card must have an active implementation run")
+    running = [run for run in show["runs"] if run.get("status") == "running" and run["profile"] == card["assignee"]]
+    if len(running) != 1 or not card.get("workspace_path"):
         raise WorkflowError("The dispatcher has not prepared this card's run")
-    if getattr(args, "run_id", card["current_run_id"]) != card["current_run_id"]:
+    run_id = running[0]["id"]
+    if args.run_id != run_id or card.get("current_run_id") not in (None, run_id):
         raise WorkflowError("The card now belongs to a different Kanban run")
+    if any(event["kind"] == "claimed" and event["run_id"] == run_id
+           and (event["payload"] or {}).get("source_status") == "review" for event in show["events"]):
+        raise WorkflowError("The active card run is a review")
+    if os.environ.get("HERMES_KANBAN_TASK") and (
+        os.environ["HERMES_KANBAN_TASK"], os.environ.get("HERMES_KANBAN_BOARD"),
+        os.environ.get("HERMES_KANBAN_RUN_ID"),
+    ) != (args.card, args.board, str(run_id)):
+        raise WorkflowError("The launcher does not match the dispatched board, card and run")
+    return {**card, "current_run_id": run_id}, show["comments"]
 
 
 def saved_thread(directory):
@@ -638,16 +635,15 @@ def cmd_inspect(args):
     directory = card_dir(args)
     work = load(directory / "work.json")
     if load_request(directory):
-        runs = read_card_data(args)["runs"]
-        handoff = max((run["id"] for run in runs if run["profile"] == "developer"
-                       and run["outcome"] == "review_requested"), default=None)
-        if handoff:
-            run = directory / "runs" / str(handoff)
+        from roles import implementation_handoff
+
+        if handoff := implementation_handoff(read_card_data(args)):
+            run = directory / "runs" / str(handoff["id"])
             receipt = load(run / "result.json", {})
             if receipt.get("metadata", {}).get("evidence_draft"):
                 work = load(run / "evidence" / "work.json")
     if not work:
-        raise WorkflowError("The developer has not prepared this card's workspace")
+        raise WorkflowError("The card workspace has not been prepared")
     if work.get("reported_prs"):
         emit({"workspace": work["cwd"], "repository": work["repository"], "pull_requests": work["reported_prs"]})
         return
@@ -701,12 +697,8 @@ def main():
     subcommands = parser.add_subparsers(dest="command", required=True)
     install = subcommands.add_parser("install", help="install or update the native Hermes profiles")
     install.add_argument("--provider")
-    install.add_argument("--developer-model")
-    install.add_argument("--reviewer-model")
-    install.add_argument("--codex-model", help="default Codex model for developer jobs")
-    install.add_argument("--reviewer-provider")
-    install.add_argument("--coordinator-model")
-    install.add_argument("--architect-model")
+    install.add_argument("--profile-model", action="append", nargs=2, metavar=("PROFILE", "MODEL"))
+    install.add_argument("--codex-model", help="default Codex model for workflow jobs")
     install.add_argument("--refresh", action="store_true", help="refresh managed files and preserve model settings")
     install.set_defaults(handler=cmd_install)
     for name, handler in (("inspect", cmd_inspect), ("references", cmd_references), ("handoff", cmd_handoff)):

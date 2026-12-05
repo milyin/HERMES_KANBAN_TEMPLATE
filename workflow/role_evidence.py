@@ -71,7 +71,7 @@ def preserve_artifacts(kanban, home, card, workspace, paths, evidence_dir):
                           and (item["filename"].startswith(digest[:12] + "-") or item["filename"] == path.name)]
             match = next((item for item in candidates if attachment_matches(item, receipt, home)), None)
             if match is None:
-                output = kanban("attach", f"--name={name}", "--author=coordinator", "--", card, str(path))
+                output = kanban("attach", f"--name={name}", "--author=workflow", "--", card, str(path))
                 identifier = re.search(r"\(attachment (\d+), [0-9]+ bytes\)\s*$", output)
                 if not identifier:
                     raise WorkflowError(f"Hermes did not return an attachment ID for {path.name}")
@@ -119,8 +119,8 @@ def archive_done(db_path, home, card, reviewed_body, reviewer_run, receipts, evi
         completion = db.execute(
             "SELECT run_id FROM task_events WHERE task_id = ? AND kind = 'completed' ORDER BY id DESC LIMIT 1", (card,)
         ).fetchone()
-        run = db.execute("SELECT metadata FROM task_runs WHERE id = ? AND task_id = ? AND profile = 'reviewer'",
-                         (reviewer_run["id"], card)).fetchone()
+        run = db.execute("SELECT metadata FROM task_runs WHERE id = ? AND task_id = ? AND profile = ?",
+                         (reviewer_run["id"], card, reviewer_run["profile"])).fetchone()
         if (row != ("done", reviewed_body, None, None, None) or completion != (reviewer_run["id"],)
                 or not run or json.loads(run[0] or "{}") != reviewer_run.get("metadata")):
             raise WorkflowError("The card or reviewer completion changed before archive")

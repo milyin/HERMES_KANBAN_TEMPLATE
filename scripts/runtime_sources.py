@@ -10,11 +10,11 @@ import stat
 import subprocess
 import tempfile
 
-from runtime_packages import (BUILTINS, CODE_ROOT, RETIRED_BUILTINS, RETIRED_SKILLS, ROLES, SKILL_ROOTS,
-                              ignored, managed_source, read_state)
+from profile_names import PROFILE_NAME
+from runtime_packages import (BUILTINS, CODE_ROOT, PROFILE_DISTRIBUTIONS, RETIRED_BUILTINS, RETIRED_SKILLS, SKILL_ROOTS,
+                              distribution_yaml, ignored, managed_source, read_state)
 
 
-SCHEDULED = ("coordinator", "architect")
 REVISION = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
@@ -110,37 +110,36 @@ def _directory_exists(root, directory):
         return True
 
 
-def _sources(configured_workprompts):
-    for profile in ROLES:
+def _sources(root):
+    for profile in PROFILE_DISTRIBUTIONS:
         # The installer regenerates its staging copy after capturing the active prompt.
         yield f"workflow/{profile}.md", (f"profiles/{profile}/SOUL.md",)
-    plugin_dirs = [f"profiles/{role}/plugins/hermes-kanban-role" for role in ROLES
-                   if role in SCHEDULED or configured_workprompts]
-    yield "workflow/role-plugin.yaml", tuple(f"{directory}/plugin.yaml" for directory in plugin_dirs)
-    yield "workflow/role_plugin.py", tuple(f"{directory}/__init__.py" for directory in plugin_dirs)
-
-
-def _distribution_yaml(profile):
-    return (f"name: {profile}\nversion: 1.0.0\ndescription: {ROLES[profile]}\n"
-            "distribution_owned:\n  - SOUL.md\n").encode()
+    locations = [Path()]
+    with ExitStack() as stack:
+        try:
+            profiles = _open_directory(root, Path("profiles"), stack)
+        except FileNotFoundError:
+            pass
+        else:
+            for name in sorted(os.listdir(profiles)):
+                if PROFILE_NAME.fullmatch(name) and stat.S_ISDIR(os.stat(
+                    name, dir_fd=profiles, follow_symlinks=False,
+                ).st_mode):
+                    locations.append(Path("profiles") / name)
+    plugin_dirs = []
+    for location in locations:
+        plugin = location / "plugins/hermes-kanban-role"
+        if _directory_exists(root, plugin):
+            plugin_dirs.append(plugin)
+    if plugin_dirs:
+        yield "workflow/role-plugin.yaml", tuple(f"{directory}/plugin.yaml" for directory in plugin_dirs)
+        yield "workflow/role_plugin.py", tuple(f"{directory}/__init__.py" for directory in plugin_dirs)
 
 
 def _check_generated(root, home):
-    for profile in ROLES:
+    for profile in PROFILE_DISTRIBUTIONS:
         name = f"kanban-workflow/profiles/{profile}/distribution.yaml"
-        if _runtime_file(root, name) != _distribution_yaml(profile):
-            raise ValueError(f"Generated runtime file {name} has changed or is missing. "
-                             "Save any local edits separately and restore the installed version before updating.")
-    runners = {profile: ("run", profile) for profile in SCHEDULED}
-    runners["memory-refresh"] = ("refresh-memory",)
-    for job, arguments in runners.items():
-        name = f"scripts/hermes-kanban-{job}.sh"
-        content = _runtime_file(root, name)
-        if job == "memory-refresh" and content is None:
-            continue  # Older installations have no memory refresh launcher to compare.
-        launcher = shlex.join([str(home / "workflow-venv/bin/python"), str(home / "kanban-workflow/roles.py"),
-                               *arguments])
-        if content != f"#!/usr/bin/env bash\nset -euo pipefail\nexec {launcher}\n".encode():
+        if _runtime_file(root, name) != distribution_yaml(profile).encode():
             raise ValueError(f"Generated runtime file {name} has changed or is missing. "
                              "Save any local edits separately and restore the installed version before updating.")
     name = "scripts/hermes-kanban-proxy.sh"
@@ -290,12 +289,11 @@ def _capture_changes(template, home, baseline, *, also_installed=None):
                     required = ()
             if state is None and _directory_exists(root, destination):
                 staging = f"kanban-workflow/profiles/{role}"
-                if (_runtime_file(root, f"{staging}/distribution.yaml") != _distribution_yaml(role)
+                if (_runtime_file(root, f"{staging}/distribution.yaml") != distribution_yaml(role).encode()
                         or not _runtime_file(root, f"{staging}/SOUL.md")):
                     raise ValueError(f"The managed skill directory {destination} is occupied without installer ownership.")
             _capture_tree(changes, template, root, source, destination, entries, attempted, owned, required=required)
-        configured = _runtime_file(root, "kanban-workflow/workprompts-root") is not None
-        for name, installed in _sources(configured):
+        for name, installed in _sources(root):
             if name not in entries:
                 continue
             is_prompt = installed[0].endswith("/SOUL.md")

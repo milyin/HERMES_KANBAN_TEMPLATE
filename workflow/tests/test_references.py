@@ -29,30 +29,36 @@ class ReferenceWritebackTest(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.db.executescript("""
             CREATE TABLE tasks (id TEXT PRIMARY KEY, body TEXT, status TEXT, assignee TEXT, current_run_id INTEGER);
-            CREATE TABLE task_events (task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER);
-            INSERT INTO tasks VALUES ('t_a1', 'Task text', 'running', 'developer', 42);
-            INSERT INTO tasks VALUES ('t_a2', 'Other task', 'running', 'developer', 42);
+            CREATE TABLE task_events (task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER, run_id INTEGER);
+            CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, status TEXT, profile TEXT);
+            INSERT INTO tasks VALUES ('t_a1', 'Task text', 'running', 'builder', 42);
+            INSERT INTO tasks VALUES ('t_a2', 'Other task', 'running', 'builder', 42);
+            INSERT INTO task_runs VALUES (42, 't_a1', 'running', 'builder');
         """)
         self.args = SimpleNamespace(card=CARD, board="project", run_id=42)
         self.handoff = {"status": "ready", "metadata": {
             "pr_url": URL, "head_sha": "a" * 40, "published_head_sha": "a" * 40,
         }}
 
-    def visible_card(self, args):
-        return {"id": args.card, "body": self.body()}, []
-
     def body(self, card=CARD):
         return self.db.execute("SELECT body FROM tasks WHERE id = ?", (card,)).fetchone()[0]
 
     def test_creates_references_even_if_generic_worker_edit_is_denied(self):
         with patch.object(kanban, "references_db", return_value=self.database), \
-                patch.object(kanban, "read_card", side_effect=self.visible_card), \
                 patch.object(kanban, "command", side_effect=WorkflowError("Generic edit denied")) as generic:
             result = kanban.writeback_references(self.args, self.handoff, initial=True)
         self.assertEqual(result["references_writeback"]["status"], "verified")
         self.assertEqual(self.body(), f"Task text\n\n## References\n\n- <{URL}>\n")
         self.assertEqual(self.body("t_a2"), "Other task")
         generic.assert_not_called()
+
+    def test_a_review_claim_cannot_write_back_implementation_links(self):
+        self.db.execute("INSERT INTO task_events VALUES (?, 'claimed', ?, 1, 42)",
+                        (CARD, json.dumps({"source_status": "review"})))
+        self.db.commit()
+        with self.assertRaisesRegex(WorkflowError, "active card run is a review"):
+            write_references(self.database, CARD, [URL], running_run_id=42)
+        self.assertEqual("Task text", self.body())
 
     def test_existing_references_and_retry_preserve_concurrent_edits(self):
         existing = "Task text\nmodel: gpt-test\n\n## References\n\n- `./workflow/session.sh t_a1`\n\n## Follow-up\n"
@@ -81,7 +87,7 @@ class ReferenceWritebackTest(unittest.TestCase):
         output = io.StringIO()
         with patch.object(kanban, "card_dir", return_value=self.directory), \
                 patch.object(kanban, "references_db", return_value=self.database), \
-                patch.object(kanban, "read_card", side_effect=self.visible_card), contextlib.redirect_stdout(output):
+                contextlib.redirect_stdout(output):
             kanban.cmd_references(self.args)
         retried = json.loads(output.getvalue())
         self.assertEqual(retried, kanban.load(path))
@@ -94,6 +100,13 @@ class ReferenceWritebackTest(unittest.TestCase):
         self.assertNotIn("references_writeback", kanban.writeback_references(self.args, self.handoff, initial=True))
         with self.assertRaisesRegex(WorkflowError, "different Kanban run"):
             write_references(self.database, CARD, [URL], running_run_id=43)
+        self.assertEqual(self.body(), "Task text")
+
+    def test_active_writeback_requires_the_run_to_belong_to_the_current_assignee(self):
+        self.db.execute("UPDATE tasks SET assignee = 'unrelated-worker' WHERE id = ?", (CARD,))
+        self.db.commit()
+        with self.assertRaisesRegex(WorkflowError, "different Kanban run"):
+            write_references(self.database, CARD, [URL], running_run_id=42)
         self.assertEqual(self.body(), "Task text")
 
     def test_link_comparison_normalizes_existing_links_and_ignores_code(self):
