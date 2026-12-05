@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -153,30 +154,20 @@ class ProjectHandoffTest(unittest.TestCase):
                       overrides=None, merge_final=False, merge_current_base=False, reported_urls=None,
                       merged_components=(), publish=False, legacy=False, excerpt="Exercise every component",
                       terminal=False, resume_error=None, reuse_plan=False):
-        task_file = self.run_dir / "task.md"
-        task_file.parent.mkdir(parents=True, exist_ok=True)
-        task_file.write_text(excerpt, encoding="utf-8")
-        request_args = ["--instruction-file", str(task_file)]
-        if pins and not reuse_plan:
-            self.assertFalse(write_names)
-            kanban.save(self.run_dir / "intake.json", {"instruction": excerpt, "components": [
-                {"repository": f"example/{name}", "mode": "read_only"} for name in pins
-            ]})
-            request_args = []
-        elif not reuse_plan:
-            for name in write_names:
-                repo = f"example/{name}"
-                overrides_for_target = (overrides or {}).get(name, {})
-                request_args.extend(["--pr-target", overrides_for_target.get("pr") or repo])
-                if branch := overrides_for_target.get("branch"):
-                    request_args.extend(["--target-branch", f"{repo}={branch}"])
-                if parent := overrides_for_target.get("stack_parent"):
-                    request_args.extend(["--stack-parent", f"{repo}={parent}"])
+        previous = kanban.saved_thread(self.directory)
+        if reuse_plan:
+            intake = kanban.load(self.directory / "runs" / str(previous["run_id"]) / "intake.json")
+            intake = {**intake, "instruction": excerpt}
+        else:
+            specs = [{"repository": f"example/{name}", "mode": "pr", **(overrides or {}).get(name, {})}
+                     for name in write_names]
+            specs += [{"repository": f"example/{name}", "mode": "read_only"} for name in pins]
+            intake = {"instruction": excerpt, "components": specs}
+        kanban.save(self.run_dir / "intake.json", intake)
         client = MagicMock()
         client.completed = {"turn": {"status": "completed"}}
         client.messages = {}
         client.tools = {}
-        previous = kanban.saved_thread(self.directory)
         restarting = kanban.pending_session_restart(self.directory, previous)
 
         def finish_test(cwd, model, instruction):
@@ -230,7 +221,7 @@ class ProjectHandoffTest(unittest.TestCase):
                 patch.object(github_app, "developer_tokens", side_effect=lambda config, repos: dict.fromkeys(repos, "fixture")), \
                 patch.object(codex_runner, "app_server", return_value=contextlib.nullcontext((client, None))), \
                 patch.object(codex_runner, "wait_for_handoff", return_value=False):
-            code, result = self.invoke("run", request_args=request_args)
+            code, result = self.invoke("run")
         self.assertEqual(code, 0)
         if client.start_turn.called:
             if previous and not restarting:
@@ -340,6 +331,75 @@ class ProjectHandoffTest(unittest.TestCase):
         self.assertEqual(self.card()["body"], body)
         _, inspected = self.invoke("inspect", with_run=False)
         self.assertEqual(inspected["pull_requests"], ready["metadata"]["pull_requests"])
+
+    def test_reported_links_publish_without_a_prepared_component_plan(self):
+        task_file = self.run_dir / "task.md"
+        task_file.write_text("Make and publish the client and server changes.", encoding="utf-8")
+        urls = []
+        for number, name in enumerate(("client", "server"), 1):
+            repo = f"example/{name}"
+            url = f"https://github.com/{repo}/pull/{number}"
+            urls.append(url)
+            self.published[repo] = {
+                "url": url, "state": "OPEN", "headRefName": f"kanban/{CARD}", "baseRefName": "main",
+                "headRefOid": self.revisions[name], "headRepository": {"nameWithOwner": repo},
+                "mergeable": "MERGEABLE", "statusCheckRollup": [],
+            }
+        client = MagicMock()
+        client.completed = {"turn": {"status": "completed"}}
+        client.open_thread.return_value = "thread"
+        client.start_turn.return_value = "turn"
+        client.messages = {"turn": json.dumps({"status": "ready", "summary": "Ready",
+                                                "verification": "Tests passed", "pull_requests": urls,
+                                                "artifacts": []})}
+        config = {"slug": "fixture-app", "repositories": ["example/client", "example/server", "example/shared"]}
+        with patch.object(github_app, "read_project_config", return_value=config), \
+                patch.object(github_app, "load_config", return_value=config), \
+                patch.object(github_app, "developer_tokens",
+                             return_value={"example/client": "fixture", "example/server": "fixture"}) as tokens, \
+                patch.object(codex_runner, "app_server", return_value=contextlib.nullcontext((client, None))), \
+                patch.object(codex_runner, "wait_for_handoff", return_value=False):
+            code, result = self.invoke("run", request_args=["--instruction-file", str(task_file)])
+        self.assertEqual((0, "ready"), (code, result["status"]))
+        tokens.assert_called_once_with(config, ["example/client", "example/server"])
+        self.assertEqual(urls, [item["pr_url"] for item in result["metadata"]["pull_requests"]])
+        self.assertFalse((self.workspace / "repos").exists())
+        self.assertEqual(urls, [item["pr_url"] for item in self.invoke("inspect", with_run=False)[1]["pull_requests"]])
+
+        self.published["example/server"]["headRefOid"] = "b" * 40
+        self.assertIn("changed after handoff", self.invoke("inspect", with_run=False)[1]["pr_problem"])
+
+    def test_reported_stack_verifies_predecessor_and_merged_base(self):
+        repo = "example/client"
+        url = f"https://github.com/{repo}/pull/42"
+        sha = self.revisions["client"]
+        pr = {"url": url, "state": "OPEN", "headRefName": f"kanban/{CARD}", "baseRefName": f"kanban/{PARENT}",
+              "headRefOid": sha, "headRepository": {"nameWithOwner": repo}, "mergeable": "MERGEABLE"}
+        predecessor = {"card": PARENT, "pr_url": f"https://github.com/{repo}/pull/41",
+                       "head_sha": "a" * 40, "branch": f"kanban/{PARENT}"}
+        work = {"reported_prs": [], "project_pr_bases": {repo: ["main", "release"]}}
+        args = SimpleNamespace(card=CARD, board=BOARD)
+        with patch.object(kanban, "read_pr", return_value=pr), \
+                patch.object(kanban, "verified_stack_base", return_value=predecessor) as stack, \
+                patch.object(kanban, "command", return_value="ahead") as compare:
+            (staged,) = kanban.reported_pr_evidence(args, work, [url])
+            self.assertEqual(predecessor, staged["stack_base"])
+            self.assertIn(f"{predecessor['head_sha']}...{sha}", compare.call_args.args[0][2])
+            stack.assert_called_once_with(args, PARENT, repo)
+
+            pr["baseRefName"] = "release"
+            merged = {**predecessor, "merge_sha": "b" * 40}
+            stack.return_value = merged
+            work["reported_prs"] = [staged]
+            (retargeted,) = kanban.reported_pr_evidence(args, work, [url])
+            self.assertTrue(retargeted["stack_retargeted"])
+            self.assertEqual(merged, retargeted["stack_base"])
+            stack.assert_called_with(args, PARENT, repo, merged=True)
+            self.assertIn(f"{merged['merge_sha']}...{sha}", compare.call_args.args[0][2])
+
+            compare.return_value = "diverged"
+            with self.assertRaisesRegex(kanban.WorkflowError, "does not include the verified predecessor"):
+                kanban.reported_pr_evidence(args, work, [url])
 
     def test_single_candidate_in_an_unrelated_workspace_keeps_legacy_metadata(self):
         candidate = self.run_candidate(write_names=("client",), pins=(), legacy=True)
@@ -640,7 +700,7 @@ class ProjectHandoffTest(unittest.TestCase):
         self.assertEqual("ready", first["status"])
         self.next_run()
 
-        updated = self.run_candidate(write_names=(), excerpt="")
+        updated = self.run_candidate(write_names=(), reuse_plan=True, excerpt="")
 
         self.assertEqual("ready", updated["status"])
         self.assertNotIn("Exercise every component", self.last_instruction)

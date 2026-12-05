@@ -14,17 +14,17 @@ import time
 
 from websockets.exceptions import WebSocketException
 
-from codex_session import Cancelled, RpcError, WorkflowError, app_server, read_report
-from components import (COMPONENT_FIELDS, check_component_stack, check_components, component_plans, intake_components,
+from codex_session import LINK_REPORT_SCHEMA, Cancelled, RpcError, WorkflowError, app_server, read_report
+from components import (check_component_stack, check_components, component_plans, intake_components,
                         prepare_components, save_verified_components)
 from evidence_only import applies, approved_base, check_draft, load_request
 from kanban import (CODEX_MODEL_FILE, PUBLICATION_EVIDENCE, SESSION_RESTART, SOURCE, card_dir,
                     cli as kanban_cli, collect_verified_prs, component_specs, emit, hermes_home, load, lock,
                     native_worktree_evidence, pending_session_restart, plain_repository_marker,
                     plain_repository_workspace, project_manifest, project_pin, project_workspace, read_card,
-                    read_card_data, read_intake, references_db, save, saved_thread, verified_reference_urls,
+                    read_card_data, read_intake, references_db, reported_pr_evidence, save, saved_thread, verified_reference_urls,
                     validate_intake, verified_stack_base, verify_run, workprompt_repository, writeback_references)
-from repository import PR_PATTERN, git_evidence, github_repo, prepare_native_workspace, prepare_workspace, verify_pr_checkout
+from repository import git_evidence, github_repo, prepare_native_workspace, prepare_workspace, verify_pr_checkout
 from worker_github import developer_environment
 from worker_sandbox import DEFAULT_POLICY, POLICY_PATH, launch_configuration, validate_policy
 
@@ -154,6 +154,22 @@ def cmd_network_proxy(args):
 
 
 def codex_workspace_context(work):
+    if "reported_prs" in work:
+        instruction = ["Work in the Hermes card workspace. Find and prepare any additional checkouts the task needs."]
+        if work.get("workspace_mode") == "single-repository":
+            instruction.append(f"Use the Hermes worktree on branch {work['push_branch']} for this repository. "
+                               "Read AGENTS.md when present and leave the worktree clean.")
+        if bases := work.get("project_pr_bases"):
+            instruction.append(f"Use branch kanban/{work['card']} for project PRs. Approved PR bases are "
+                               + ", ".join(f"{repo}: {' or '.join(branches)}" for repo, branches in bases.items()) + ".")
+        if work["reported_prs"]:
+            instruction.append("Previous PRs for this card are "
+                               + ", ".join(item["pr_url"] for item in work["reported_prs"]) + ".")
+        instruction.append("Use git and gh to publish the PRs called for by the task. Open new PRs as drafts. In pull_requests, report "
+                           "the full URLs of the PRs for this card, including still-relevant siblings from earlier work. "
+                           "Use an empty list for a result that stays local.")
+        return "\n".join(instruction)
+
     instruction = ""
     if work.get("workspace_mode") == "single-repository":
         instruction += (f"Use this Hermes card worktree on branch {work['push_branch']}. Read the repository's "
@@ -267,7 +283,8 @@ def safe_artifacts(workspace, items):
     return list(dict.fromkeys(artifacts))
 
 
-def finish(directory, work, thread_id, initial, report, operator_attached, conversation, *, publication_args=None):
+def finish(directory, work, thread_id, initial, report, operator_attached, conversation, *, publication_args=None,
+           report_args=None):
     workspace = Path(work["cwd"])
     if not operator_attached:
         if initial["status"] != "completed" or not report:
@@ -277,6 +294,26 @@ def finish(directory, work, thread_id, initial, report, operator_attached, conve
 
     evidence = {"workspace": work["cwd"], "codex_thread_id": thread_id}
     artifacts = safe_artifacts(workspace, report["artifacts"]) if report else []
+    if report_args is not None:
+        try:
+            if work.get("workspace_mode") == "single-repository":
+                native_worktree_evidence(work, evidence)
+                if evidence["local_changes"]:
+                    raise WorkflowError("Uncommitted files remain in the Hermes worktree")
+                work = {**work, "verified_head_sha": evidence["head_sha"]}
+            pulls = reported_pr_evidence(report_args, work, (report or {}).get("pull_requests", []),
+                                         native_head=evidence.get("head_sha"))
+        except (WorkflowError, OSError, ValueError, RuntimeError) as exc:
+            return {"status": "blocked", "reason": str(exc), "metadata": evidence, "artifacts": artifacts}
+        evidence["pull_requests"] = pulls
+        save(directory / "work.json", {**work, "reported_prs": pulls})
+        return {
+            "status": "needs_assessment" if operator_attached and not pulls else "ready",
+            "summary": report["summary"] if report else None,
+            "verification": report["verification"] if report else None,
+            "metadata": evidence, "artifacts": artifacts,
+            "conversation": conversation if operator_attached else None,
+        }
     if "components" in work:
         declarations = {item["component"]: item for item in (report or {}).get("pull_requests", [])}
         if (report or {}).get("pr_url") or (report or {}).get("verification_checkout"):
@@ -409,7 +446,7 @@ def allowlist_block(log_path, error="", *, sandbox=None):
 
 
 def run_codex(directory, run_id, work, instruction, model, log_path, lease, *, network_proxy="inherit", sandbox=None,
-              publication_args=None, thread=None, restarting=False, evidence_paths=()):
+              publication_args=None, thread=None, restarting=False, evidence_paths=(), report_args=None):
     cwd = Path(work["cwd"])
     if thread and Path(thread["cwd"]).resolve() != cwd:
         raise WorkflowError("The saved Codex thread belongs to a different workspace")
@@ -423,6 +460,8 @@ def run_codex(directory, run_id, work, instruction, model, log_path, lease, *, n
                            if publication_args and item["mode"] == "pr" and not item.get("merged_pr")})
     if work.get("use_github_app"):
         repositories = [work["target"]]
+    if report_args is not None:
+        repositories = work.get("allowed_pr_repositories") or []
     environment = codex_env(cwd, managed=bool(sandbox) or bool(repositories))
     with developer_environment(environment, repositories) as env, app_server(
         cwd, env, log_path, lease_fd=lease.fileno(), **options,
@@ -442,6 +481,8 @@ def run_codex(directory, run_id, work, instruction, model, log_path, lease, *, n
             current["sandbox_profile"] = profile
         if not thread and not restarting:
             save(directory / "thread.json", {**current, "started": False})
+        if report_args is not None:
+            client.output_schema = LINK_REPORT_SCHEMA
         initial = client.start_turn(cwd, model, instruction)
         save(directory / "thread.json", {**current, "started": True, "run_id": run_id,
                                          "workspace_context": codex_workspace_context(work)})
@@ -459,11 +500,15 @@ def run_codex(directory, run_id, work, instruction, model, log_path, lease, *, n
                 raise RpcError("turn/completed", error)
             raise WorkflowError(error.get("message", "A turn in the Codex session failed"))
         transcript = client.conversation(initial) if operator_attached else None
-        report = read_report(client.messages.get(initial))
+        if report_args is None:
+            report = read_report(client.messages.get(initial))
+        else:
+            report = read_report(client.messages.get(initial), links_only=True)
     # A recovered command denial is not a blocker for a verified completed turn.
     # Actual terminal denials are handled by cmd_run's exception path.
     return finish(
-        directory, work, thread_id, initial_turn, report, operator_attached, transcript, publication_args=publication_args,
+        directory, work, thread_id, initial_turn, report, operator_attached, transcript,
+        publication_args=publication_args, report_args=report_args,
     )
 
 
@@ -504,61 +549,46 @@ def run_evidence(args, run_dir, request, card, instruction, model, log_path, lea
     return result
 
 
-def requested_pr_targets(args):
-    targets = {}
-    for value in args.pr_target:
-        pull = PR_PATTERN.fullmatch(value)
-        repository = pull[1] if pull else value
-        repo = github_repo(repository)
-        if repo in targets:
-            raise WorkflowError(f"PR target {repo} appears more than once")
-        target = {"repository": repository, "mode": "pr"}
-        if pull:
-            target["pr"] = value
-        targets[repo] = target
+def prepare_reported_workspace(args, workspace, card, source, manifest, previous):
+    from github_app import read_project_config
 
-    for field, flag, values in (("branch", "--target-branch", args.target_branch),
-                                ("stack_parent", "--stack-parent", args.stack_parent)):
-        for value in values:
-            repository, separator, setting = value.partition("=")
-            if not separator or not setting:
-                raise WorkflowError(f"Use {flag} OWNER/REPO=VALUE")
-            repo = github_repo(repository)
-            if repo not in targets or field in targets[repo]:
-                raise WorkflowError(f"Use {flag} once per listed PR target")
-            targets[repo][field] = setting
-    return list(targets.values())
+    work = {"cwd": str(workspace), "repository": None}
+    repositories = None
+    if source is not None:
+        if card["workspace_kind"] != "worktree":
+            raise WorkflowError("Choose a native worktree for this single-repository card")
+        branch = card.get("branch_name") or f"wt/{args.card}"
+        work = prepare_native_workspace(workspace, source, branch, {"deliverable": "other"}, None)
+        repositories = set()
+        if work["repository"]:
+            try:
+                repositories.add(github_repo(work["repository"]))
+            except WorkflowError:
+                pass
+    elif manifest is not None:
+        bases = {}
+        for entry in [manifest["workspace"], *manifest.get("repositories", [])]:
+            if entry.get("base_branch"):
+                bases[github_repo(entry["url"])] = list(dict.fromkeys(
+                    branch for branch in (entry["base_branch"], entry.get("final_branch")) if branch
+                ))
+        work["project_pr_bases"] = bases
+        repositories = set(bases)
 
+    config = read_project_config(hermes_home())
+    if config is not None:
+        authorized = set(config["repositories"])
+        work["allowed_pr_repositories"] = sorted(authorized if repositories is None else authorized & repositories)
 
-def developer_request(args, intake_path):
-    checkout = {"repository": args.repository, "branch": args.branch, "pr": args.pr}
-    options = {name: value for name, value in checkout.items() if value is not None}
-    if args.new_pr:
-        options["deliverable"] = "pr"
-    if targets := requested_pr_targets(args):
-        if options:
-            raise WorkflowError("Use --pr-target for each PR in a multi-repository run")
-        options["components"] = targets
-    if args.instruction_file is not None:
-        instruction = args.instruction_file.read_bytes().decode("utf-8")
-        return {"instruction": instruction, **options}
-    if options:
-        raise WorkflowError("Use --instruction-file with checkout flags or PR targets")
-    return load(intake_path)
-
-
-def preserve_saved_components(intake, previous):
-    if not previous or "components" not in intake:
-        return
-    targets = {github_repo(spec["repository"]): spec for spec in intake["components"]}
-    preserved = []
-    for plan in previous.get("component_plans", []):
-        repo = github_repo(plan["repository"])
-        if spec := targets.pop(repo, None):
-            preserved.append({**spec, "name": plan["name"]})
-        elif plan["mode"] == "read_only":
-            preserved.append({field: plan.get(field) for field in COMPONENT_FIELDS})
-    intake["components"] = [*preserved, *targets.values()]
+    previous = previous or {}
+    reports = previous.get("reported_prs")
+    if reports is None:
+        reports = [
+            {"pr_url": item["verified_pr"], "head_sha": item.get("verified_head_sha"), "base_branch": item["base_branch"],
+             **{key: item[key] for key in ("stack_parent", "stack_base", "stack_retargeted") if key in item}}
+            for item in previous.get("components", [previous]) if item.get("verified_pr")
+        ]
+    return {**work, "card": args.card, "run_id": args.run_id, "reported_prs": reports}
 
 
 def cmd_run(args):
@@ -584,7 +614,8 @@ def cmd_run(args):
             default_model = (hermes_home() / "kanban-workflow" / CODEX_MODEL_FILE).read_text().strip()
             model = codex_model(card, comments, default_model)
             intake_path = run_dir / "intake.json"
-            supplied = developer_request(args, intake_path)
+            direct = args.instruction_file is not None
+            supplied = {"instruction": args.instruction_file.read_bytes().decode("utf-8")} if direct else load(intake_path)
             if not isinstance(supplied, dict) or not isinstance(supplied.get("instruction"), str):
                 raise WorkflowError("Supply the task using --instruction-file")
             if request := evidence_for_run(args, directory, card, args.run_id):
@@ -604,7 +635,7 @@ def cmd_run(args):
             if restart and Path(thread["cwd"]).resolve() != workspace:
                 raise WorkflowError("Session recovery requires the same checkout")
             saved_plan = None
-            if restart or (thread and set(supplied) == {"instruction"}):
+            if not direct and (restart or (thread and set(supplied) == {"instruction"})):
                 prior_run = restart["intake_run_id"] if restart else thread.get("run_id")
                 if type(prior_run) is not int:
                     raise WorkflowError("The saved Codex session has no input plan. Supply the repository or deliverable details.")
@@ -613,8 +644,6 @@ def cmd_run(args):
                 if set(supplied) == {"instruction"}:
                     supplied = {**saved_plan, **supplied}
             intake = validate_intake(supplied)
-            if args.pr_target:
-                preserve_saved_components(intake, previous)
             if (not thread or restart) and not intake["instruction"].strip():
                 raise WorkflowError("Supply the relevant source excerpts to start a new Codex task")
             if manifest and not (
@@ -622,11 +651,13 @@ def cmd_run(args):
                 or workspace == project_workspace() / ".worktrees" / args.card
             ):
                 raise WorkflowError("Use the project's isolated Hermes card workspace for component builds")
-            specs = component_specs(intake, manifest) if source is None else None
-            if restart and intake != {**saved_plan, "instruction": intake["instruction"]}:
+            specs = component_specs(intake, manifest) if not direct and source is None else None
+            if not direct and restart and intake != {**saved_plan, "instruction": intake["instruction"]}:
                 raise WorkflowError("Session recovery requires the saved intake plan")
             save(intake_path, intake)
-            if source is not None:
+            if direct:
+                work = prepare_reported_workspace(args, workspace, card, source, manifest, previous)
+            elif source is not None:
                 if kind != "worktree":
                     raise WorkflowError("Choose a native worktree for this single-repository card")
                 branch = card.get("branch_name") or f"wt/{args.card}"
@@ -649,18 +680,19 @@ def cmd_run(args):
                 thread = None
             instruction = codex_instruction(card, intake, codex_workspace_context(work), thread, restarting=bool(restart))
             network_proxy = take_network_proxy_override(directory / NEXT_NETWORK_PROXY)
-            publication_args = args if manifest and any(item["mode"] == "pr" for item in work["components"]) else None
+            publication_args = args if manifest and any(item["mode"] == "pr" for item in work.get("components", [])) else None
+            report_args = args if direct else None
             try:
                 result = run_codex(directory, args.run_id, work, instruction, model, log_path, lease,
                                    network_proxy=network_proxy, sandbox=sandbox, publication_args=publication_args,
-                                   thread=thread, restarting=bool(restart))
+                                   thread=thread, restarting=bool(restart), report_args=report_args)
             except RpcError as exc:
                 if model == default_model or not exc.model_rejected:
                     raise
                 fallback_from = model
                 result = run_codex(directory, args.run_id, work, instruction, default_model, log_path, lease,
                                    network_proxy=network_proxy, sandbox=sandbox, publication_args=publication_args,
-                                   thread=thread, restarting=bool(restart))
+                                   thread=thread, restarting=bool(restart), report_args=report_args)
         except (WorkflowError, OSError, ValueError, KeyError, WebSocketException) as exc:
             reason = str(exc)
             denial = (allowlist_block(log_path, reason, sandbox=sandbox)
@@ -784,17 +816,6 @@ def main():
             sub.add_argument("run_id", type=int)
         if name == "run":
             sub.add_argument("--instruction-file", type=Path, help="UTF-8 Markdown file with the task instructions")
-            sub.add_argument("--pr-target", action="append", default=[], metavar="REPO_OR_PR_URL",
-                             help="repository for a new PR or existing PR URL (repeat for multiple repositories)")
-            sub.add_argument("--target-branch", action="append", default=[], metavar="OWNER/REPO=BRANCH",
-                             help="base branch override for a listed PR target")
-            sub.add_argument("--stack-parent", action="append", default=[], metavar="OWNER/REPO=CARD_ID",
-                             help="predecessor card for a listed PR target")
-            publication = sub.add_mutually_exclusive_group()
-            publication.add_argument("--new-pr", action="store_true", help="ask Codex to open a new pull request")
-            publication.add_argument("--pr", metavar="URL", help="ask Codex to update an existing pull request")
-            sub.add_argument("--repository", help="repository for a standalone checkout")
-            sub.add_argument("--branch", help="new PR base for a native worktree, or starting branch for a standalone checkout")
         sub.add_argument("--board", default=os.environ.get("HERMES_KANBAN_BOARD") or "default")
         sub.set_defaults(handler=handler)
     args = parser.parse_args()

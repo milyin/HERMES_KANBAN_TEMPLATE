@@ -89,9 +89,21 @@ REPORT_SCHEMA = {
 }
 
 
+LINK_REPORT_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        **{key: REPORT_SCHEMA["properties"][key] for key in ("status", "summary", "verification", "artifacts")},
+        "pull_requests": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["status", "summary", "verification", "pull_requests", "artifacts"],
+}
+
+
 class CodexClient:
     def __init__(self, connection):
         self.connection = connection
+        self.output_schema = REPORT_SCHEMA
         self.request_id = 0
         self.thread_id = None
         self.active = set()
@@ -194,7 +206,7 @@ class CodexClient:
             "cwd": str(workspace),
             "input": [{"type": "text", "text": instruction}],
             "approvalPolicy": "never",
-            "outputSchema": REPORT_SCHEMA,
+            "outputSchema": self.output_schema,
         })["turn"]
         if turn["id"] not in self.completed:
             self.active.add(turn["id"])
@@ -376,11 +388,12 @@ def app_server(workspace, environment, log_path, *, lease_fd, network_proxy="inh
                         signal.signal(sig, handler)
 
 
-def read_report(message):
+def read_report(message, *, links_only=False):
     try:
         report = json.loads(message)
-        optional = {"verification_checkout", "pull_requests"}
-        required = set(REPORT_SCHEMA["required"])
+        optional = set() if links_only else {"verification_checkout", "pull_requests"}
+        schema = LINK_REPORT_SCHEMA if links_only else REPORT_SCHEMA
+        required = set(schema["required"])
         if not isinstance(report, dict) or not required - optional <= set(report) <= required:
             return None
         if report["status"] not in ("ready", "blocked"):
@@ -389,12 +402,17 @@ def read_report(message):
             return None
         if not isinstance(report["verification"], str):
             return None
+        if not isinstance(report["artifacts"], list) or not all(isinstance(path, str) for path in report["artifacts"]):
+            return None
+        if links_only:
+            urls = report["pull_requests"]
+            if not isinstance(urls, list) or not all(isinstance(url, str) and url.strip() for url in urls):
+                return None
+            return report
         if report["pr_url"] is not None and not isinstance(report["pr_url"], str):
             return None
         checkout = report.get("verification_checkout")
         if checkout is not None and (not isinstance(checkout, str) or not checkout.strip()):
-            return None
-        if not isinstance(report["artifacts"], list) or not all(isinstance(path, str) for path in report["artifacts"]):
             return None
         requests = report.get("pull_requests", [])
         if not isinstance(requests, list):

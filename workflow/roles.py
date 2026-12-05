@@ -774,11 +774,23 @@ def queue_evidence(args):
             intake_id = previous["intake_run"]
             path = directory / "runs" / str(intake_id) / "intake.json"
         intake = read_intake(path)
-        if "components" not in intake:
+        work = load(directory / "work.json", {})
+        if "reported_prs" in work:
+            from components import intake_components
+
+            pulls = work["reported_prs"]
+            intake["components"] = intake_components([
+                {"repository": item["target"], "pr": item["pr_url"]} for item in pulls
+            ])
+            work = {"components": [
+                {"name": item["target"], "verified_pr": item["pr_url"], "verified_head_sha": item["head_sha"]}
+                for item in pulls
+            ]}
+        elif "components" not in intake:
             from kanban import component_specs
 
             intake["components"] = component_specs(intake, manifest)
-        request = pin_request(card, args.url, args.head, manifest, intake, load(directory / "work.json", {}))
+        request = pin_request(card, args.url, args.head, manifest, intake, work)
         request.update(board=scope.board, card=args.card, after_run=run, workspace=task["workspace_path"], intake_run=intake_id)
         database = references_db(scope)
         changed = previous != request
