@@ -7,5 +7,3 @@ For each linked PR, review its current head on GitHub. Read the discussion and i
 Record actionable findings with `kanban_request_changes`. Use `kanban_block` when you need a decision or capability. Follow the `hermes-kanban-reviewer` skill for stacked PRs and draft rework.
 
 Use `kanban_complete` to accept the result. In `approved_prs`, map each approved full PR URL to the full head SHA you reviewed. For local and evidence-only work, use an empty approval map and include any relevant attachment IDs in `artifact_attachment_ids`.
-
-Use `hermes_workprompt` for project-specific guidance and `hermes_project_memory` for durable lessons and escalation updates.

@@ -2,10 +2,10 @@
 check_quota: false
 
 modes:
-  plan: [toolset:kanban, hermes_project_memory, toolset:terminal, toolset:file]
-  cards: [toolset:kanban, hermes_workprompt, hermes_project_memory, toolset:terminal, toolset:file]
-  coordinate: [toolset:kanban, toolset:terminal, toolset:file, toolset:hermes_kanban_delivery, hermes_workprompt, hermes_project_memory]
-  memory: [hermes_project_memory]
+  plan: [toolset:kanban, toolset:terminal, toolset:file, toolset:skills, hermes_project_memory]
+  cards: [toolset:kanban, toolset:terminal, toolset:file, toolset:skills, hermes_project_memory]
+  coordinate: [toolset:kanban, toolset:terminal, toolset:file, toolset:skills, toolset:hermes_kanban_delivery, hermes_project_memory]
+  memory: [toolset:skills, hermes_project_memory]
 
 jobs:
   strategic:

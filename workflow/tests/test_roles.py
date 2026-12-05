@@ -345,10 +345,10 @@ class RolesTest(unittest.TestCase):
                 self.assertFalse(cwd.is_relative_to(workspace))
                 self.assertEqual(str(cwd), env["TERMINAL_CWD"])
                 self.assertEqual("0", env["HERMES_ENABLE_PROJECT_PLUGINS"])
-                self.assertEqual(roles.MEMORY_TOOLSET, argv[argv.index("--toolsets") + 1])
+                self.assertEqual(f"skills,{roles.MEMORY_TOOLSET}", argv[argv.index("--toolsets") + 1])
                 self.assertIn("--oneshot", argv)
                 self.assertTrue({"--resume", "--continue", "--skills"}.isdisjoint(argv))
-                self.assertIn("Commit memory edits, new escalations, and resolutions together", argv[-1])
+                self.assertIn("hermes-kanban-role:project-memory", argv[-1])
                 launches[profile] = cwd
                 if profile == "developer":
                     raise WorkflowError("Model unavailable")

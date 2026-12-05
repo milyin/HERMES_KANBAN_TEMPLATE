@@ -151,9 +151,13 @@ class PluginFixture:
     def __init__(self):
         self.tools = {}
         self.hooks = {}
+        self.skills = {}
 
     def register_tool(self, **tool):
         self.tools[tool["name"]] = tool
+
+    def register_skill(self, name, path, description, frontmatter):
+        self.skills[name] = path
 
     def register_hook(self, name, callback):
         self.hooks[name] = callback
@@ -256,10 +260,10 @@ class WorkpromptRuntimeTest(unittest.TestCase):
         for role in workprompts.PROFILES:
             with self.subTest(role=role):
                 plugin = self.plugin(role)
-                tool = plugin.tools[role_plugin.WORKPROMPT]
-                self.assertEqual(role_plugin.WORKPROMPT, tool["toolset"])
-                self.assertEqual({role_plugin.WORKPROMPT}, {name for name, tool in plugin.tools.items()
-                                                          if tool["toolset"] == role_plugin.WORKPROMPT})
+                self.assertNotIn("hermes_workprompt", plugin.tools)
+                self.assertEqual({"project-memory"}, plugin.skills.keys())
+                self.assertEqual((WORKFLOW / "code/skills/project-memory/SKILL.md").read_bytes(),
+                                 plugin.skills["project-memory"].read_bytes())
                 self.assertEqual({role_plugin.MEMORY}, {name for name, tool in plugin.tools.items()
                                                       if tool["toolset"] == role_plugin.MEMORY_TOOLSET})
                 self.assertIn(self.initial[role].strip(), plugin.hooks["pre_llm_call"]()["context"])
@@ -273,39 +277,34 @@ class WorkpromptRuntimeTest(unittest.TestCase):
                                       if tool["toolset"] == role_plugin.DELIVERY_TOOLSET})
                     self.assertNotIn("hermes_kanban_role", plugin.tools)
                 else:
-                    self.assertEqual({role_plugin.WORKPROMPT, role_plugin.MEMORY}, set(plugin.tools))
+                    self.assertEqual({role_plugin.MEMORY}, set(plugin.tools))
                     self.assertEqual(role == "developer", "pre_tool_call" in plugin.hooks)
 
-    def test_role_can_commit_its_own_workprompt_and_next_turn_gets_it(self):
+    def test_operator_prompt_commit_is_loaded_and_profiles_cannot_commit_prompts(self):
         plugin = self.plugin("coordinator")
-        handler = plugin.tools[role_plugin.WORKPROMPT]["handler"]
         baseline = workprompts.prompt_commit(self.repo)
         local = self.repo / "coordinator/prompt.md"
-        local.write_text("Uncommitted draft\n")
-        read = json.loads(handler({"action": "read"}))
-        self.assertEqual(baseline, read["revision"])
-        self.assertEqual(self.initial["coordinator"], read["text"])
-        self.assertNotIn("Uncommitted draft", plugin.hooks["pre_llm_call"]()["context"])
-        local.write_text(self.initial["coordinator"])
+        updated = "Updated project workflow\n"
+        local.write_text(updated)
+        hook = plugin.hooks["pre_llm_call"]
+        self.assertNotIn(updated.strip(), hook()["context"])
 
-        rejected = json.loads(handler({"action": "commit", "content": "other profile",
-                                       "expected_revision": baseline, "profile": "reviewer"}))
-        self.assertEqual("blocked", rejected["status"])
-        updated_text = "Updated project workflow\n"
-        committed = json.loads(handler({"action": "commit", "content": updated_text,
-                                        "expected_revision": baseline}))
-        self.assertEqual("committed", committed["status"])
-        self.assertEqual(committed["revision"], workprompts.prompt_commit(self.repo))
-        self.assertEqual(updated_text, workprompts.read_prompt(self.repo, "coordinator"))
-        self.assertEqual(self.initial["reviewer"], workprompts.read_prompt(self.repo, "reviewer"))
-        self.assertIn(updated_text.strip(), plugin.hooks["pre_llm_call"]()["context"])
-        self.assertNotIn(self.initial["coordinator"].strip(), plugin.hooks["pre_llm_call"]()["context"])
+        python = self.runtime / "workflow-venv/bin/python"
+        result = subprocess.run([str(python), str(self.runtime / "kanban-workflow/roles.py"),
+                                 "--role", "coordinator", "workprompt-commit"],
+                                capture_output=True, text=True)
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual(baseline, workprompts.prompt_commit(self.repo))
+        workprompts._git(self.repo, "add", "coordinator/prompt.md")
+        workprompts._git(self.repo, "commit", "-m", "Update Coordinator instructions")
+        self.assertIn(updated.strip(), hook()["context"])
+        self.assertNotIn(self.initial["coordinator"].strip(), hook()["context"])
 
     def test_unconfigured_runtime_has_no_injected_context(self):
         (self.runtime / workprompts.WORKPROMPTS_ROOT_FILE).unlink()
         plugin = self.plugin("developer")
         self.assertIsNone(plugin.hooks["pre_llm_call"]())
-        tool = plugin.tools[role_plugin.WORKPROMPT]["handler"]
+        tool = plugin.tools[role_plugin.MEMORY]["handler"]
         self.assertEqual("unconfigured", json.loads(tool({"action": "read"}))["status"])
 
     def test_all_profiles_commit_and_load_only_their_own_memory(self):
@@ -386,6 +385,9 @@ class WorkpromptRuntimeTest(unittest.TestCase):
             if role in ("architect", "coordinator"):
                 changes = [args for args in changes if not args[0].startswith("platform_toolsets.")]
                 expected.append(["tools.tool_search.enabled", "off"])
+            else:
+                expected.append(["platform_toolsets.cli",
+                                 json.dumps(["terminal", "file", "hermes_kanban_memory", "skills"])])
             self.assertEqual(expected, changes)
         for config, original in safeguards.items():
             self.assertEqual(original, config.read_bytes())

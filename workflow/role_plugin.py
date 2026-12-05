@@ -13,7 +13,6 @@ import sys
 
 DELIVERY_TOOLSET = "hermes_kanban_delivery"
 MEMORY_TOOLSET = "hermes_kanban_memory"
-WORKPROMPT = "hermes_workprompt"
 MEMORY = "hermes_project_memory"
 PROFILES = {"architect", "coordinator", "developer", "reviewer"}
 
@@ -132,53 +131,44 @@ def register(context):
     def invoke(action, arguments=(), *, data=None):
         return run_json([*command, action, *arguments], data=data)
 
-    def read_document(document):
-        value = invoke(f"{document}-read")
-        if not isinstance(value, dict):
-            return {"status": "blocked", "reason": "The workflow did not return a project document receipt"}
-        return value
-
-    def register_document(name, document, description, *, toolset, fields):
-        commit_fields = {*fields, "expected_revision"}
-
-        def edit(args, **_):
-            action = args.get("action")
-            if action == "read" and set(args) == {"action"}:
-                value = read_document(document)
-                value.pop("context", None)
-            elif action == "commit" and set(args) == commit_fields | {"action"}:
-                value = invoke(f"{document}-commit", data={key: args[key] for key in commit_fields})
-            else:
-                value = {"status": "blocked", "reason": "Read this profile's document or supply its revision and changes"}
-            return json.dumps(value, ensure_ascii=False)
-
-        schema = {"name": name, "description": description + (
-            " Use read to obtain the committed state and revision. Pass expected_revision from read when committing."
-        ), "parameters": {
-            "type": "object", "additionalProperties": False, "required": ["action"],
-            "properties": {"action": {"type": "string", "enum": ["read", "commit"]},
-                           "expected_revision": {"type": "string"}, **fields}}}
-        context.register_tool(name=name, toolset=toolset, schema=schema, handler=edit)
-
-    def load_workprompt(**_):
-        result = read_document("workprompt")
+    def load_project_context(**_):
+        result = invoke("workprompt-read")
+        if not isinstance(result, dict):
+            result = {"status": "blocked", "reason": "The workflow did not return valid project context"}
         if result.get("status") == "blocked":
             return {"action": "block", "message": f"Could not load the {role} project context. {result['reason']}"}
         if result.get("context"):
             return {"context": result["context"]}
         return None
 
-    register_document(WORKPROMPT, "workprompt", "Read or update project instructions for this profile.",
-                      toolset=WORKPROMPT, fields={"content": {"type": "string"}})
-    register_document(MEMORY, "memory", (
-        "Read or update this profile's durable facts and escalations together. On commit supply both objects. "
-        "In facts, map each changed fact name to its Markdown or null to remove it. In escalations, map each "
-        "changed name to an object with optional summary (Markdown) and occurrences (event ID to evidence), "
-        "or null to resolve the problem and remove both active files. Use the same name for repeated problems. "
-        "Use a stable card/run or event ID per distinct occurrence so a retry does not add another record. "
-        "Omit unchanged names and use {} for an unchanged category. Keep secrets and personal details out."
-    ), toolset=MEMORY_TOOLSET, fields={"facts": {"type": "object"}, "escalations": {"type": "object"}})
-    context.register_hook("pre_llm_call", load_workprompt)
+    memory_fields = {"expected_revision": {"type": "string"}, "facts": {"type": "object"},
+                     "escalations": {"type": "object"}}
+
+    def project_memory(args, **_):
+        action = args.get("action")
+        if action == "read" and set(args) == {"action"}:
+            result = invoke("memory-read")
+        elif action == "commit" and set(args) == {*memory_fields, "action"}:
+            result = invoke("memory-commit", data={key: args[key] for key in memory_fields})
+        else:
+            result = {"status": "blocked", "reason": "Read project memory or supply its revision, facts, and escalations"}
+        return json.dumps(result, ensure_ascii=False)
+
+    context.register_tool(name=MEMORY, toolset=MEMORY_TOOLSET, handler=project_memory, schema={
+        "name": MEMORY,
+        "description": "Read or commit this profile's durable facts and escalations. "
+                       "Use the project-memory skill for the update procedure.",
+        "parameters": {
+            "type": "object", "additionalProperties": False, "required": ["action"],
+            "properties": {"action": {"type": "string", "enum": ["read", "commit"]}, **memory_fields},
+        },
+    })
+    context.register_skill(
+        "project-memory", home / "kanban-workflow/code/skills/project-memory/SKILL.md",
+        "Save durable project facts, log recurring problems, and review memory and escalations.",
+        {"metadata": {"hermes": {"requires_tools": [MEMORY]}}},
+    )
+    context.register_hook("pre_llm_call", load_project_context)
 
     if role == "developer":
         def verify_review_references(tool_name="", args=None, **_):

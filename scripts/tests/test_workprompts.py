@@ -49,17 +49,17 @@ class WorkpromptsTest(unittest.TestCase):
         unrelated.write_text("unstaged content\n")
         other = self.path / "scratch.md"
         other.write_text("untracked content\n")
-        content = "# Review guidance\n\nCheck the queue.\n"
-        revision = workprompts.edit_prompt(self.path, "reviewer", content, expected_commit=old)
+        fact = "Check repeating queue failures."
+        revision = workprompts.edit_memory(self.path, "reviewer", expected_commit=old,
+                                           facts={"queue": fact}, escalations={})
         self.assertEqual(revision, workprompts.prompt_commit(self.path))
-        self.assertEqual("reviewer/prompt.md", git(self.path, "diff", "--name-only", old, revision))
+        self.assertEqual("reviewer/memory/queue.md", git(self.path, "diff", "--name-only", old, revision))
         self.assertEqual("operator.md", git(self.path, "diff", "--cached", "--name-only"))
         self.assertEqual("staged content", git(self.path, "show", ":operator.md"))
         self.assertEqual("unstaged content\n", unrelated.read_text())
         self.assertEqual("untracked content\n", other.read_text())
-        self.assertEqual(content, (self.path / "reviewer/prompt.md").read_text())
-        self.assertEqual(content, workprompts.read_prompt(self.path, "reviewer"))
-        self.assertEqual(workprompts.DEFAULT_PROMPTS["reviewer"], workprompts.read_prompt(self.path, "reviewer", revision=old))
+        self.assertEqual(fact, (self.path / "reviewer/memory/queue.md").read_text())
+        self.assertEqual(workprompts.DEFAULT_PROMPTS["reviewer"], workprompts.read_prompt(self.path, "reviewer"))
 
     def test_initialize_adopts_existing_git_checkout_without_overwriting_local_files(self):
         self.path.mkdir()
@@ -87,49 +87,57 @@ class WorkpromptsTest(unittest.TestCase):
 
     def test_dirty_and_staged_target_block_without_overwriting_existing_text(self):
         workprompts.initialize(self.path)
-        original = workprompts.prompt_commit(self.path)
-        file = self.path / "architect/prompt.md"
+        start = workprompts.prompt_commit(self.path)
+        original = workprompts.edit_memory(self.path, "architect", expected_commit=start,
+                                           facts={"direction": "Existing direction\n"}, escalations={})
+        file = self.path / "architect/memory/direction.md"
         file.write_text("Private operator change\n")
         for stage in (False, True):
             with self.subTest(staged=stage):
                 if stage:
-                    git(self.path, "add", "architect/prompt.md")
-                self.assertEqual(workprompts.DEFAULT_PROMPTS["architect"], workprompts.read_prompt(self.path, "architect"))
+                    git(self.path, "add", "architect/memory/direction.md")
                 with self.assertRaisesRegex(ValueError, "local or staged changes"):
-                    workprompts.edit_prompt(self.path, "architect", "New draft\n", expected_commit=original)
+                    workprompts.edit_memory(self.path, "architect", expected_commit=original,
+                                            facts={"direction": "New draft\n"}, escalations={})
                 self.assertEqual("Private operator change\n", file.read_text())
                 self.assertEqual(original, workprompts.prompt_commit(self.path))
 
     def test_worktree_edits_hidden_from_git_status_are_preserved(self):
         workprompts.initialize(self.path)
-        git(self.path, "update-index", "--assume-unchanged", "architect/prompt.md")
-        prompt = self.path / "architect/prompt.md"
-        prompt.write_text("A local edit hidden from status\n")
-        self.assertEqual("", git(self.path, "status", "--porcelain", "--", "architect/prompt.md"))
+        start = workprompts.prompt_commit(self.path)
+        revision = workprompts.edit_memory(self.path, "architect", expected_commit=start,
+                                           facts={"direction": "Existing direction\n"}, escalations={})
+        relative = "architect/memory/direction.md"
+        git(self.path, "update-index", "--assume-unchanged", relative)
+        fact = self.path / relative
+        fact.write_text("A local edit hidden from status\n")
+        self.assertEqual("", git(self.path, "status", "--porcelain", "--", relative))
         with self.assertRaisesRegex(ValueError, "local or staged changes"):
-            workprompts.edit_prompt(self.path, "architect", "Conflicting managed change\n")
-        self.assertEqual("A local edit hidden from status\n", prompt.read_text())
+            workprompts.edit_memory(self.path, "architect", expected_commit=revision,
+                                    facts={"direction": "Conflicting managed change\n"}, escalations={})
+        self.assertEqual("A local edit hidden from status\n", fact.read_text())
 
     def test_concurrent_expected_edit_cannot_overwrite_committed_work(self):
         workprompts.initialize(self.path)
         old = workprompts.prompt_commit(self.path)
         ready = Barrier(2)
 
-        def edit(profile):
+        def edit(text):
             ready.wait(timeout=10)
             try:
-                return workprompts.edit_prompt(self.path, profile, f"{profile} change\n", expected_commit=old)
+                return workprompts.edit_memory(self.path, "developer", expected_commit=old,
+                                               facts={"fact": text}, escalations={})
             except ValueError as error:
-                self.assertIn("commit changed", str(error))
+                self.assertIn("profile memory or escalation changed", str(error))
                 return None
 
-        profiles = ("developer", "reviewer")
+        contents = ("First change", "Second change")
         with ThreadPoolExecutor(max_workers=2) as pool:
-            outcomes = dict(zip(profiles, pool.map(edit, profiles)))
+            outcomes = dict(zip(contents, pool.map(edit, contents)))
         self.assertEqual(1, sum(bool(value) for value in outcomes.values()))
-        profile = next(profile for profile, revision in outcomes.items() if revision)
-        self.assertEqual(outcomes[profile], workprompts.edit_prompt(
-            self.path, profile, f"{profile} change\n", expected_commit=old,
+        text = next(text for text, revision in outcomes.items() if revision)
+        self.assertEqual(outcomes[text], workprompts.edit_memory(
+            self.path, "developer", expected_commit=old, facts={"fact": text}, escalations={},
         ))
         self.assertEqual("2", git(self.path, "rev-list", "--count", "HEAD"))
         self.assertEqual("", git(self.path, "status", "--porcelain"))
@@ -147,9 +155,10 @@ class WorkpromptsTest(unittest.TestCase):
 
         with patch.object(workprompts, "_git", side_effect=write_external_commit):
             with self.assertRaisesRegex(ValueError, "changed while preparing"):
-                workprompts.edit_prompt(self.path, "developer", "Conflicting change\n", expected_commit=old)
+                workprompts.edit_memory(self.path, "developer", expected_commit=old,
+                                        facts={"fact": "Conflicting change\n"}, escalations={})
         self.assertEqual("Another operator commit", git(self.path, "log", "-1", "--format=%s"))
-        self.assertEqual(workprompts.DEFAULT_PROMPTS["developer"], (self.path / "developer/prompt.md").read_text())
+        self.assertFalse((self.path / "developer/memory/fact.md").exists())
         self.assertEqual("", git(self.path, "status", "--porcelain"))
 
     def test_rejects_other_names_and_refuses_to_replace_uncommitted_initial_prompt(self):

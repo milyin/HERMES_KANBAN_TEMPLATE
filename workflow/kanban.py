@@ -164,6 +164,7 @@ def cmd_install(args):
     needs_lock = []
     configured_workprompts = (destination / "workprompts-root").exists()
     runners = {role: ("run", role) for role in ("architect", "coordinator")}
+    retired_toolsets = {"hermes_workprompt", "hermes_kanban_role", "hermes_kanban_planning"}
     for profile, (model, provider) in profiles.items():
         profile_home = home / "profiles" / profile
         existed = profile in existing_profiles
@@ -192,21 +193,25 @@ def cmd_install(args):
         if scoped_role:
             # Present these tools directly to the profile.
             command([*profile_config, "tools.tool_search.enabled", "off"], env=env)
-            settings = read_yaml(profile_home / "config.yaml") or {}
-            platforms = settings.get("platform_toolsets") or {}
-            defaults = ["hermes_workprompt", "hermes_kanban_memory"]
-            native = ["kanban", "terminal", "file"]
-            if profile == "coordinator":
-                native.append("hermes_kanban_delivery")
-            for platform in ("cli", "local", "cron"):
-                current = platforms.get(platform)
-                existing = defaults if current is None else current
-                enabled = list(dict.fromkeys([
-                    *(name for name in existing if name not in {"hermes_kanban_role", "hermes_kanban_planning"}),
-                    *native,
-                ]))
-                if enabled != current:
-                    command([*profile_config, f"platform_toolsets.{platform}", json.dumps(enabled)], env=env)
+        settings = read_yaml(profile_home / "config.yaml") or {}
+        platforms = settings.get("platform_toolsets") or {}
+        required = ["hermes_kanban_memory", "skills"]
+        if scoped_role:
+            required = [*required, "kanban", "terminal", "file"]
+        if profile == "coordinator":
+            required.append("hermes_kanban_delivery")
+        for platform in dict.fromkeys(("cli", "local", "cron", *platforms)):
+            current = platforms.get(platform)
+            if current is None and not scoped_role:
+                continue  # Hermes defaults include skills and newly installed plugin tools.
+            if not (scoped_role or configured_workprompts):
+                continue
+            enabled = list(dict.fromkeys([
+                *(name for name in current or [] if name not in retired_toolsets),
+                *required,
+            ]))
+            if enabled != current:
+                command([*profile_config, f"platform_toolsets.{platform}", json.dumps(enabled)], env=env)
     if configured_workprompts:
         runners["memory-refresh"] = ("refresh-memory",)
     for name, arguments in runners.items():
@@ -371,7 +376,7 @@ def workprompt_context(snapshot):
             "Verify remembered facts against current project evidence before acting.\n\n" + facts)
     if memory["escalations"]:
         problems = "\n\n".join(f"### {name}\n{entry['summary'].strip()}" for name, entry in memory["escalations"].items())
-        sections.append("Open project escalations. Log a new occurrence through hermes_project_memory.\n\n" + problems)
+        sections.append("Open project escalations.\n\n" + problems)
     return "\n\n".join(sections)
 
 

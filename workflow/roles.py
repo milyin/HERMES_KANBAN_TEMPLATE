@@ -35,10 +35,9 @@ WORKFLOW_TOOLSETS = {
     "hermes_return_merge_conflict": "hermes_kanban_delivery",
     "hermes_archive_delivered_card": "hermes_kanban_delivery",
     "hermes_project_memory": MEMORY_TOOLSET,
-    "hermes_workprompt": "hermes_workprompt",
 }
-ROLE_TOOLSETS = f"kanban,terminal,file,hermes_workprompt,{MEMORY_TOOLSET}"
-PROJECT_DOCUMENT_ACTIONS = {"workprompt-read", "workprompt-commit", "memory-read", "memory-commit"}
+ROLE_TOOLSETS = f"kanban,terminal,file,skills,{MEMORY_TOOLSET}"
+PROJECT_DOCUMENT_ACTIONS = {"workprompt-read", "memory-read", "memory-commit"}
 ROLE_PROFILES = {"architect", "coordinator", "developer", "reviewer"}
 ARCHITECT = {"project", "document", "list", "show", "github",
              "comment", "create"}
@@ -1047,7 +1046,7 @@ def refresh_memory():
             try:
                 with private_role_directory(home, root) as directory:
                     summary = fresh_role_chat(role, Path(directory), instructions, env,
-                                              toolsets=MEMORY_TOOLSET, timeout=300)
+                                              toolsets=f"skills,{MEMORY_TOOLSET}", timeout=300)
                 results[role] = {"status": "completed", "summary": summary.strip()}
             except (WorkflowError, OSError, ValueError) as error:
                 results[role] = {"status": "blocked", "summary": str(error)}
@@ -1116,8 +1115,7 @@ def role_document(args):
             del snapshot["memory"]
         return snapshot
     data = json.load(sys.stdin)
-    fields = {"facts", "escalations"} if memory else {"content"}
-    if not isinstance(data, dict) or set(data) != fields | {"expected_revision"}:
+    if not isinstance(data, dict) or set(data) != {"facts", "escalations", "expected_revision"}:
         raise WorkflowError("Supply the document changes and the revision returned by read")
     revision = data["expected_revision"]
     if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", revision):
@@ -1125,13 +1123,10 @@ def role_document(args):
     repository = workprompt_repository()
     if repository is None:
         raise WorkflowError("No project workflow prompts repository is registered")
-    from workprompts import edit_memory, edit_prompt
+    from workprompts import edit_memory
 
-    if memory:
-        commit = edit_memory(repository, args.role, expected_commit=revision,
-                             facts=data["facts"], escalations=data["escalations"])
-    else:
-        commit = edit_prompt(repository, args.role, data["content"], expected_commit=revision)
+    commit = edit_memory(repository, args.role, expected_commit=revision,
+                         facts=data["facts"], escalations=data["escalations"])
     return {"status": "committed", "profile": args.role, "revision": commit}
 
 
