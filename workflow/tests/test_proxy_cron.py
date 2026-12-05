@@ -120,8 +120,8 @@ jobs:
         cards = jobs["tactical"]["elements"]["cards"]
         self.assertEqual("architect", cards["profile"])
         self.assertEqual("hermes_kanban_role", cards["toolsets"])
-        self.assertIn("Translate actionable priorities", cards["prompt"])
-        self.assertTrue(cards["prompt"].endswith("Project-specific instruction."))
+        base_prompt = (self.system / "cron-prompts/cards.md").read_text(encoding="utf-8").strip()
+        self.assertEqual(f"{base_prompt}\n\nProject-specific instruction.", cards["prompt"])
         flow = jobs["operational"]["elements"]["keep-flowing"]
         self.assertEqual("Project-specific instruction.", flow["prompt"])
         self.assertEqual("hermes_workprompt", flow["toolsets"])
@@ -131,6 +131,9 @@ jobs:
 
     def test_tick_deduplicates_and_runs_later_elements_after_failure(self):
         jobs = proxy_cron.effective_jobs(self.system, self.project)
+        for job, element in (("strategic", "plan"), ("tactical", "cards")):
+            self.assertTrue({"hermes_kanban_role", "terminal", "file"}.issubset(
+                jobs[job]["elements"][element]["toolsets"].split(",")))
         first = datetime(2026, 12, 4, 3, 5, tzinfo=timezone.utc).timestamp()
         launches = []
 
@@ -209,7 +212,7 @@ jobs:
             with self.assertRaisesRegex(proxy_cron.WorkflowError, "Quota unavailable"):
                 proxy_cron.run_element(flow, None, None, {})
         self.assertEqual([
-            call("architect", plan["prompt"], toolsets="hermes_kanban_planning"),
+            call("architect", plan["prompt"], toolsets="hermes_kanban_role"),
             call("coordinator", flow["prompt"], toolsets=flow["toolsets"]),
         ], run.call_args_list)
         self.assertEqual(5, quota.call_count)

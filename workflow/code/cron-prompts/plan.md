@@ -1,5 +1,3 @@
 <!-- Copyright (c) 2026 -->
 
-Read the approved project goals and governing documents, durable planning decisions in project memory, and current evidence from the board and repositories. Use `hermes_kanban_plan` to gather evidence.
-
-Identify the next priorities, their rationale and dependencies, and decisions that need operator input. Cite the evidence behind significant changes in direction. Record durable priorities and decisions in project memory for later passes.
+Assess where the project stands today. Review and update the rough plans you memorised for achieving its goals, or draft plans if none exist. Save the current plans in project memory.

@@ -294,8 +294,13 @@ class RolesTest(unittest.TestCase):
                 self.assertFalse((cwd / "AGENTS.md").exists())
                 self.assertEqual(argv[argv.index("--in") + 1], str(cwd))
                 self.assertNotIn("--no-restore-cwd", argv)
-                self.assertEqual(argv[argv.index("--toolsets") + 1], roles.ROLE_TOOLSETS)
-                self.assertEqual(argv[argv.index("--skills") + 1], "hermes-kanban-coordinator")
+                if argv[2] == "architect":
+                    self.assertNotIn("--skills", argv)
+                    self.assertEqual(argv[argv.index("--toolsets") + 1], f"{roles.ROLE_TOOLSETS},terminal,file")
+                    self.assertTrue(argv[argv.index("-q") + 1].startswith(f"Project checkout: {workspace}\n\n"))
+                else:
+                    self.assertEqual(argv[argv.index("--toolsets") + 1], roles.ROLE_TOOLSETS)
+                    self.assertEqual(argv[argv.index("--skills") + 1], "hermes-kanban-coordinator")
                 self.assertNotIn(cwd, launches)
                 self.assertTrue({"--resume", "--continue", "--create-if-missing"}.isdisjoint(argv))
                 launches.append(cwd)
@@ -308,12 +313,13 @@ class RolesTest(unittest.TestCase):
                     patch.object(roles, "hermes_home", return_value=home), \
                     patch.object(roles, "lock", return_value=nullcontext(object())), \
                     patch.object(roles, "policy_and_revision",
-                                 side_effect=[(manifest, HEAD)] * 2 + [(manifest, OLD_HEAD)] * 2), \
-                    patch.object(roles, "git", side_effect=["https://github.com/example/project.git", ""] * 2) as git, \
+                                 side_effect=[(manifest, HEAD)] * 2 + [(manifest, OLD_HEAD)] * 4), \
+                    patch.object(roles, "git", side_effect=["https://github.com/example/project.git", ""] * 3) as git, \
                     patch.object(roles, "command", side_effect=launch):
                 self.assertEqual(roles.scheduled_run("coordinator")["status"], "reconciled")
                 self.assertEqual(roles.scheduled_run("coordinator")["status"], "reconciled")
-            self.assertEqual(2, len(launches))
+                self.assertEqual(roles.scheduled_run("architect")["status"], "reconciled")
+            self.assertEqual(3, len(launches))
             self.assertTrue(all(not path.exists() for path in launches))
             self.assertEqual("old-gateway-session", roles.load(state)["session_id"])
             self.assertFalse((home / "kanban-workflow" / "coordinator-scheduled-revision.json").exists())

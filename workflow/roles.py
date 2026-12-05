@@ -28,7 +28,7 @@ from role_evidence import archive_done, preserve_artifacts, referenced_attachmen
 MEMORY_TOOLSET = "hermes_kanban_memory"
 WORKFLOW_TOOLSETS = {
     "hermes_kanban_role": "hermes_kanban_role",
-    "hermes_kanban_plan": "hermes_kanban_planning",
+    "hermes_kanban_plan": "hermes_kanban_role",  # Existing project cron overrides use this name.
     "hermes_project_memory": MEMORY_TOOLSET,
     "hermes_workprompt": "hermes_workprompt",
 }
@@ -1067,7 +1067,9 @@ def scheduled_run(role, prompt=None, *, toolsets=ROLE_TOOLSETS):
                 policy()
         instructions = {
             "architect": ("Read the approved project documents and the live board. "
-                          "Record actionable direction on verified cards and summarize the next priorities."),
+                          "Record actionable direction on verified cards and summarize the next priorities. "
+                          "During rework, keep the PR link in References and cite the draft in comments as "
+                          "owner/repo#NUMBER with its exact head SHA."),
             "coordinator": ("Reconcile the current board and review every parked card. "
                             "Dispatch eligible work and resolve or escalate blockers. Check Done cards for authorized final merges "
                             "or merge conflicts that require Developer rework. Summarize actual changes and operator requests."),
@@ -1075,9 +1077,14 @@ def scheduled_run(role, prompt=None, *, toolsets=ROLE_TOOLSETS):
         env = {**environment(root, home=home), "HERMES_ENABLE_PROJECT_PLUGINS": "0"}
         for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME"):
             env.pop(name, None)
+        task = prompt or instructions[role]
+        if role == "architect":
+            task = f"Project checkout: {root}\n\n{task}"
+            if prompt is None and toolsets == ROLE_TOOLSETS:
+                toolsets += ",terminal,file"
         with private_role_directory(home, root) as directory:
-            content = fresh_role_chat(role, Path(directory), prompt or instructions[role], env,
-                                      toolsets=toolsets, skill=f"hermes-kanban-{role}")
+            skill = "hermes-kanban-coordinator" if role == "coordinator" else None
+            content = fresh_role_chat(role, Path(directory), task, env, toolsets=toolsets, skill=skill)
         return {"status": "reconciled", "summary": content}
 
 

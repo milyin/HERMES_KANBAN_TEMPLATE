@@ -27,6 +27,7 @@ OWNERSHIP_FILE = Path("kanban-workflow/runtime-packages.json")
 BUILTINS = {**{name: f"workflow/{name}" for name in WORKFLOW_FILES},
             **{name: f"scripts/{name}" for name in PROJECT_FILES}, **RETIRED_BUILTINS}
 SKILL_ROOTS = {role: Path(f"profiles/{role}/skills/hermes-kanban-{role}") for role in ROLES}
+RETIRED_SKILLS = {"architect"}  # Keep the old path in the ownership map so updates can remove it.
 
 
 def ignored(name):
@@ -164,6 +165,13 @@ class PackagePlan:
 
 def prepare(template, home):
     template, home = Path(template), Path(home)
+    skill_sources = {}
+    for role in SKILL_ROOTS:
+        source = template / "workflow/skills" / role
+        check_parents(template, source)
+        if role in RETIRED_SKILLS and (not check_directory(source) or info(source / "SKILL.md") is None):
+            continue
+        skill_sources[role] = source
     state = read_state(home)
     previous = {} if state is None else dict(state["files"])
     aliases = set() if state is None else set(state["legacy_aliases"])
@@ -174,6 +182,8 @@ def prepare(template, home):
             raise ValueError(f"The managed code directory is occupied without installer ownership at {code}")
         staged = {role for role in ROLES if legacy_profile(home, role)}
         for role, relative in SKILL_ROOTS.items():
+            if role not in staged and role not in skill_sources:
+                continue
             root = home / relative
             check_parents(home, root)
             if check_directory(root):
@@ -205,11 +215,12 @@ def prepare(template, home):
         check_parents(template, path)
         add(CODE_ROOT / name, path, read_file(path))
     for source_root, destination in ((template / "workflow/code", CODE_ROOT), *(
-            (template / "workflow/skills" / role, relative) for role, relative in SKILL_ROOTS.items())):
+            (source, SKILL_ROOTS[role]) for role, source in skill_sources.items())):
         check_parents(template, source_root)
         for path, value in read_tree(source_root):
             add(destination / path.relative_to(source_root), path, value)
-    for root in SKILL_ROOTS.values():
+    for role in skill_sources:
+        root = SKILL_ROOTS[role]
         if (root / "SKILL.md").as_posix() not in files:
             raise ValueError(f"The source for managed skill {root.name} has no SKILL.md")
 

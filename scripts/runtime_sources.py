@@ -10,7 +10,8 @@ import stat
 import subprocess
 import tempfile
 
-from runtime_packages import BUILTINS, CODE_ROOT, RETIRED_BUILTINS, ROLES, SKILL_ROOTS, ignored, managed_source, read_state
+from runtime_packages import (BUILTINS, CODE_ROOT, RETIRED_BUILTINS, RETIRED_SKILLS, ROLES, SKILL_ROOTS,
+                              ignored, managed_source, read_state)
 
 
 SCHEDULED = ("coordinator", "architect")
@@ -276,13 +277,22 @@ def _capture_changes(template, home, baseline, *, also_installed=None):
         _capture_builtins(changes, template, root, entries, other_entries, state)
         _capture_tree(changes, template, root, "workflow/code", CODE_ROOT, entries, other_entries, owned, exclude=BUILTINS)
         for role, destination in SKILL_ROOTS.items():
+            source = f"workflow/skills/{role}"
+            attempted = other_entries
+            required = ("SKILL.md",)
+            if role in RETIRED_SKILLS:
+                manifest = f"{source}/SKILL.md"
+                if manifest not in entries and manifest not in (other_entries or {}):
+                    continue
+                if other_entries is not None and manifest not in other_entries:
+                    attempted = {}
+                    required = ()
             if state is None and _directory_exists(root, destination):
                 staging = f"kanban-workflow/profiles/{role}"
                 if (_runtime_file(root, f"{staging}/distribution.yaml") != _distribution_yaml(role)
                         or not _runtime_file(root, f"{staging}/SOUL.md")):
                     raise ValueError(f"The managed skill directory {destination} is occupied without installer ownership.")
-            _capture_tree(changes, template, root, f"workflow/skills/{role}", destination,
-                          entries, other_entries, owned, required=("SKILL.md",))
+            _capture_tree(changes, template, root, source, destination, entries, attempted, owned, required=required)
         configured = _runtime_file(root, "kanban-workflow/workprompts-root") is not None
         for name, installed in _sources(configured):
             if name not in entries:
