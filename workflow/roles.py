@@ -18,7 +18,7 @@ from websockets.exceptions import WebSocketException
 
 from codex_session import WorkflowError
 from kanban import (CARD_PATTERN, SESSION_RESTART, card_dir, emit, hermes_home, load, lock,
-                    publisher_available, references_db, save, saved_thread, workprompt_context,
+                    pending_session_restart, references_db, save, saved_thread, workprompt_context,
                     workprompt_repository, workprompt_snapshot)
 from references import add_references
 from repository import PR_PATTERN, command, git, github_repo
@@ -678,7 +678,21 @@ def board_action(args):
             options.extend(("--status", args.status))
         return json.loads(kanban("list", "--json", *options))
     if action == "show":
-        return show(args.card)
+        card = show(args.card)
+        latest = max(card["runs"], key=lambda run: run["id"], default={})
+        if args.role == "coordinator" and latest.get("profile") == "developer":
+            directory = hermes_home() / "kanban-workflow" / "cards" / policy()["board"] / args.card
+            try:
+                result = load(directory / "runs" / str(latest["id"]) / "result.json", {})
+            except (OSError, ValueError):
+                result = {"status": "blocked", "reason": "The saved launcher result is unreadable."}
+            if result.get("status") == "blocked":
+                card["launcher_failure"] = {"run_id": latest["id"], "reason": str(result.get("reason", ""))[:2000]}
+                if recovery := result.get("session_recovery"):
+                    card["launcher_failure"]["session_recovery"] = recovery
+            if pending := pending_session_restart(directory, saved_thread(directory)):
+                card["session_restart"] = pending
+        return card
     if action == "attachments":
         return json.loads(kanban("attachments", "--json", "--", args.card))
     if action == "comment":
@@ -718,6 +732,9 @@ def board_action(args):
 
 
 def restart_session(args):
+    reason = PR_PATTERN.sub(r"\1#\2", " ".join(args.reason.split()))
+    if not reason:
+        raise WorkflowError("Give the diagnosed session problem and why a fresh session will help")
     scope = SimpleNamespace(card=args.card, board=policy()["board"])
     directory = card_dir(scope)
     with lock(directory / "run.lock", blocking=False) as lease:
@@ -726,26 +743,31 @@ def restart_session(args):
         card = show(args.card)
         task = card["task"]
         latest = max(card["runs"], key=lambda run: run["id"], default={})
+        outcome = latest.get("outcome")
         if (task["assignee"] != "developer" or task.get("current_run_id") or task.get("claim_lock")
                 or task["status"] not in {"blocked", "triage", "ready", "todo"}
-                or latest.get("profile") != "developer" or latest.get("outcome") != "blocked"
+                or latest.get("profile") != "developer"
+                or outcome not in {"blocked", "crashed", "timed_out", "failed", "gave_up"}
                 or not latest.get("ended_at")):
-            raise WorkflowError("Session recovery requires a settled Developer card and its latest blocked run")
+            raise WorkflowError("Session recovery requires a settled Developer card and its latest unsuccessful run")
         thread = saved_thread(directory)
         work = load(directory / "work.json", {})
-        if (not thread or not work.get("host_publication") or thread.get("cwd") != work.get("cwd")
-                or not any(component.get("mode") == "pr" for component in work.get("components", []))):
-            raise WorkflowError("There is no saved project PR session and component plan for this card")
-        if publisher_available(thread) is not False:
-            raise WorkflowError("The saved session must be verified missing github_app_publish before restarting it")
+        if not thread or not work or thread.get("cwd") != work.get("cwd"):
+            raise WorkflowError("There is no saved session and matching checkout for this card")
         run = latest["id"]
+        intake_run = work.get("run_id") or thread.get("run_id")
+        if type(intake_run) is not int or not (directory / "runs" / str(intake_run) / "intake.json").is_file():
+            raise WorkflowError("The saved intake needed to restart this session is unavailable")
         database = references_db(scope)
-        starter = {"thread_id": thread["thread_id"], "run_id": run,
-                   "intake_run_id": work.get("run_id", thread.get("run_id"))}
-        save(directory / "runs" / str(run) / "previous-thread.json", thread)
-        save(directory / SESSION_RESTART, starter)
+        pending = pending_session_restart(directory, thread)
+        first_request = not pending or pending["run_id"] != run
+        if first_request:
+            save(directory / "runs" / str(run) / "previous-thread.json", thread)
+            save(directory / SESSION_RESTART, {"thread_id": thread["thread_id"], "run_id": run,
+                                               "intake_run_id": intake_run, "reason": reason})
         return {"status": "restart_pending", "card": args.card, "run_id": run,
-                "thread_id": thread["thread_id"], "database": str(database)}
+                "thread_id": thread["thread_id"], "database": str(database), "outcome": outcome,
+                "reason": reason if first_request else pending["reason"], "first_request": first_request}
 
 
 def publish_locked(args):
@@ -1014,7 +1036,7 @@ def parser():
             p.add_argument("--priority", type=int)
         elif action == "link":
             p.add_argument("parent", type=card_id)
-        elif action in {"promote", "schedule", "unblock", "reopen-review"}:
+        elif action in {"promote", "schedule", "unblock", "reopen-review", "restart-session"}:
             p.add_argument("reason")
         elif action == "escalate":
             p.add_argument("question")

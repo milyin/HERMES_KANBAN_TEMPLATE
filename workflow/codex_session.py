@@ -80,6 +80,7 @@ def is_model_rejection(error):
 
 class RpcError(WorkflowError):
     def __init__(self, method, error):
+        self.method = method
         self.code = error.get("code")
         self.message = error.get("message", "Codex error")
         self.model_rejected = (

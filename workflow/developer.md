@@ -26,7 +26,7 @@ Start the returned run command with `terminal(background=true, notify=true)`. Wa
 
 For a result with `allowlist_hosts`, use the exact returned reason in `kanban_block(kind="needs_input")` and preserve the hostname and config path. Add relevant evidence. Route other blockers with a specific reason and preserve the active thread and checkout.
 
-For `session_recovery.kind = missing_publisher`, use the launcher’s reason in `kanban_block(kind="capability")` so the Coordinator can run `restart-session`. Preserve the existing checkout, evidence, and draft. For an unverified publisher, record the error so the Coordinator can diagnose it.
+If the launcher identifies a session recovery problem, record the exact error, what was already tried, and whether a fresh session would help. Use a capability block for a session known to be unusable. Preserve the existing checkout, evidence, and draft so the Coordinator can request a restart if warranted.
 
 For project App publication, the Codex turn uses `github_app_publish` to open or update the draft PRs. The launcher verifies the returned heads. If PR links are pending, the Developer’s native `kanban_request_review` records them in References before handing the card to the Reviewer. If publication or the handoff reports an error, record the exact error and preserve the candidate or existing PR for recovery.
 

@@ -38,7 +38,8 @@ class KanbanConflictReopenTest(unittest.TestCase):
                         if lane == "triage":
                             connection.execute("UPDATE tasks SET status = 'triage' WHERE id = ?", (card,))
                             board.add_comment(connection, card, "operator", "https://github.com/example/project/pull/42")
-                        args = {"card": card, "run_id": run, "thread_id": "old", "database": str(path)}
+                        args = {"card": card, "run_id": run, "thread_id": "old", "database": str(path),
+                                "outcome": "blocked", "first_request": True, "reason": "Saved conversation is unreadable."}
                         result = role_plugin.requeue_session_restart(args)
                         self.assertEqual("restart", result["codex_session"])
                         self.assertIn(result["status"], {"ready", "todo"})

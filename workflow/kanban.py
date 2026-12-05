@@ -586,6 +586,7 @@ def cmd_prepare(args):
             if intake.is_file():
                 prepared["previous_intake_path"] = str(intake)
         if restart:
+            prepared["recovery_reason"] = restart["reason"]
             failed_intake = directory / "runs" / str(restart["run_id"]) / "intake.json"
             if failed_intake.is_file():
                 prepared["recovery_intake_path"] = str(failed_intake)
@@ -731,8 +732,8 @@ def codex_instruction(card, intake, workspace_context, thread, *, restarting=Fal
         sections.append(workspace_context)
     if restarting:
         sections.append("Continue from the existing checkout and saved evidence. Inspect the current candidate before "
-                        "editing. Verify tests on the exact commit you publish, rerunning them if the saved evidence "
-                        "does not prove that head. Update the existing draft through github_app_publish.")
+                        "editing. If this task publishes a PR, verify tests on the exact commit you publish and use "
+                        "the publication instructions for this checkout. Rerun tests if the saved evidence does not prove that head.")
     if intake["instruction"].strip():
         sections.append(intake["instruction"])
     return "\n\n".join(sections)
@@ -1063,6 +1064,7 @@ def cmd_run(args):
         fallback_from = None
         network_proxy = "inherit"
         sandbox = None
+        thread = None
         try:
             card, comments = read_card(args)
             verify_run(args, card)
@@ -1079,14 +1081,14 @@ def cmd_run(args):
             manifest = project_manifest(args) if source is None else None
             intake = read_intake(run_dir / "intake.json", plain=source is not None)
             restart = pending_session_restart(directory, thread)
-            if restart and (not manifest or intake["deliverable"] != "pr" or Path(thread["cwd"]).resolve() != workspace):
-                raise WorkflowError("Session recovery requires the same project PR worktree")
+            if restart and Path(thread["cwd"]).resolve() != workspace:
+                raise WorkflowError("Session recovery requires the same checkout")
             if (not thread or restart) and not intake["instruction"].strip():
                 raise WorkflowError("Supply the relevant source excerpts to start a new Codex task")
             if manifest and intake["deliverable"] == "pr" and thread and not restart:
                 publisher = publisher_available(thread)
                 if publisher is not True:
-                    reason = ("The saved Codex session has no github_app_publish. Coordinator: use restart-session."
+                    reason = ("The saved Codex session has no github_app_publish. A fresh session can register it."
                               if publisher is False else "Could not verify github_app_publish on the saved Codex session.")
                     result = {"status": "blocked", "reason": reason, "managed_network_proxy": network_proxy,
                               "session_recovery": {
@@ -1102,8 +1104,12 @@ def cmd_run(args):
             ):
                 raise WorkflowError("Use the project's isolated Hermes card workspace for component builds")
             specs = component_specs(intake, manifest) if source is None else None
-            if restart and (not previous or component_plans(specs, manifest) != previous.get("component_plans")):
-                raise WorkflowError("Session recovery requires the saved component plan")
+            if restart:
+                prior_path = directory / "runs" / str(restart["intake_run_id"]) / "intake.json"
+                saved = read_intake(prior_path, plain=source is not None)
+                saved.pop("instruction")
+                if saved != {key: value for key, value in intake.items() if key != "instruction"}:
+                    raise WorkflowError("Session recovery requires the saved intake plan")
             if source is not None:
                 if kind != "worktree":
                     raise WorkflowError("Choose a native worktree for this single-repository card")
@@ -1140,6 +1146,9 @@ def cmd_run(args):
             denial = (allowlist_block(log_path, reason, sandbox=sandbox)
                       if NETWORK_DENIAL.search(reason) or PROXY_DENIAL.search(reason) else None)
             result = denial or {"status": "blocked", "reason": reason}
+            if (thread and not denial and isinstance(exc, RpcError)
+                    and exc.method == "thread/resume" and not exc.model_rejected):
+                result["session_recovery"] = {"kind": "resume_failed", "thread_id": thread["thread_id"]}
         finally:
             with lock(directory / "join.lock"):
                 (directory / "live.json").unlink(missing_ok=True)
