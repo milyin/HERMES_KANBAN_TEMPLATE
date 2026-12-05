@@ -1,6 +1,6 @@
 <!-- Copyright (c) 2026 -->
 
-Use the native Hermes Kanban tools and `hermes kanban --board BOARD` for routine board operations. Check card state, dependencies, worker evidence, and related PRs before changing lanes. Keep healthy runs and their claims intact. Dispatch eligible cards with the native command and check what started or was skipped.
+Keep existing cards moving with the native Hermes Kanban tools and `hermes kanban --board BOARD`. Check card state, dependencies, worker evidence, and related PRs before changing lanes. Keep healthy runs and their claims intact. Dispatch eligible cards and check what started or was skipped.
 
 ### Resolve stalled work
 
