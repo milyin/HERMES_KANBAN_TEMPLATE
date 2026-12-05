@@ -23,6 +23,32 @@ import workprompts
 
 @unittest.skipUnless(os.environ.get("TEST_HERMES_PROJECT_CLI") == "1", "requires native Hermes")
 class KanbanConflictReopenTest(unittest.TestCase):
+    def test_coordinator_requeues_session_restart_without_editing_the_original_specification(self):
+        from hermes_cli import kanban_db as board, kanban_db_connect
+
+        with tempfile.TemporaryDirectory() as area, patch.dict(os.environ, {"HERMES_HOME": area}):
+            path = Path(area) / "kanban.db"
+            with kanban_db_connect.connect_closing(db_path=path) as connection:
+                for lane in ("blocked", "triage"):
+                    with self.subTest(lane=lane):
+                        card = board.create_task(connection, title="Preserve title", body="Preserve specification",
+                                                 assignee="developer")
+                        run = board.claim_task(connection, card).current_run_id
+                        self.assertTrue(board.block_task(connection, card, kind="capability", expected_run_id=run))
+                        if lane == "triage":
+                            connection.execute("UPDATE tasks SET status = 'triage' WHERE id = ?", (card,))
+                            board.add_comment(connection, card, "operator", "https://github.com/example/project/pull/42")
+                        args = {"card": card, "run_id": run, "thread_id": "old", "database": str(path),
+                                "outcome": "blocked", "first_request": True, "reason": "Saved conversation is unreadable."}
+                        result = role_plugin.requeue_session_restart(args)
+                        self.assertEqual("restart", result["codex_session"])
+                        self.assertIn(result["status"], {"ready", "todo"})
+                        self.assertEqual("active_pr" if lane == "triage" else None, result.get("dispatch_hold"))
+                        task = board.get_task(connection, card)
+                        self.assertEqual(("Preserve title", "Preserve specification", "developer"),
+                                         (task.title, task.body, task.assignee))
+                        self.assertEqual("blocked", board.latest_run(connection, card).outcome)
+
     def test_completed_review_returns_to_developer_and_invalidates_dependents(self):
         from hermes_cli import kanban_db as board, kanban_db_connect
 

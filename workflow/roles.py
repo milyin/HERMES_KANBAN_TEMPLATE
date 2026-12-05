@@ -17,8 +17,9 @@ from urllib.parse import quote
 from websockets.exceptions import WebSocketException
 
 from codex_session import WorkflowError
-from kanban import (CARD_PATTERN, emit, hermes_home, load, lock, references_db, save,
-                    workprompt_context, workprompt_repository, workprompt_snapshot)
+from kanban import (CARD_PATTERN, SESSION_RESTART, card_dir, emit, hermes_home, load, lock,
+                    pending_session_restart, references_db, save, saved_thread, workprompt_context,
+                    workprompt_repository, workprompt_snapshot)
 from references import add_references
 from repository import PR_PATTERN, command, git, github_repo
 from role_evidence import archive_done, preserve_artifacts, referenced_attachments
@@ -38,7 +39,7 @@ ARCHITECT = {"project", "document", "list", "show", "github",
              "comment", "create"}
 COORDINATOR = {"project", "document", "list", "show", "github", "attachments",
                "comment", "assign", "edit", "link", "specify", "promote", "schedule", "unblock", "reopen-review",
-               "escalate", "clear-escalation", "dispatch", "resume-stack", "merge", "rework-conflict", "archive"}
+               "escalate", "clear-escalation", "dispatch", "restart-session", "resume-stack", "merge", "rework-conflict", "archive"}
 OPERATOR_PUBLICATION_ACTIONS = {"publish", "ready", "draft", "retarget"}
 STACK_REVIEW_ACCEPTED = "Stack accepted for final-base retargeting"
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -677,7 +678,21 @@ def board_action(args):
             options.extend(("--status", args.status))
         return json.loads(kanban("list", "--json", *options))
     if action == "show":
-        return show(args.card)
+        card = show(args.card)
+        latest = max(card["runs"], key=lambda run: run["id"], default={})
+        if args.role == "coordinator" and latest.get("profile") == "developer":
+            directory = hermes_home() / "kanban-workflow" / "cards" / policy()["board"] / args.card
+            try:
+                result = load(directory / "runs" / str(latest["id"]) / "result.json", {})
+            except (OSError, ValueError):
+                result = {"status": "blocked", "reason": "The saved launcher result is unreadable."}
+            if result.get("status") == "blocked":
+                card["launcher_failure"] = {"run_id": latest["id"], "reason": str(result.get("reason", ""))[:2000]}
+                if recovery := result.get("session_recovery"):
+                    card["launcher_failure"]["session_recovery"] = recovery
+            if pending := pending_session_restart(directory, saved_thread(directory)):
+                card["session_restart"] = pending
+        return card
     if action == "attachments":
         return json.loads(kanban("attachments", "--json", "--", args.card))
     if action == "comment":
@@ -714,6 +729,45 @@ def board_action(args):
     else:
         kanban(action, "--", args.card, args.reason)
     return show(args.card)["task"]
+
+
+def restart_session(args):
+    reason = PR_PATTERN.sub(r"\1#\2", " ".join(args.reason.split()))
+    if not reason:
+        raise WorkflowError("Give the diagnosed session problem and why a fresh session will help")
+    scope = SimpleNamespace(card=args.card, board=policy()["board"])
+    directory = card_dir(scope)
+    with lock(directory / "run.lock", blocking=False) as lease:
+        if lease is None:
+            raise WorkflowError("Wait for the current card launcher to finish before restarting the session")
+        card = show(args.card)
+        task = card["task"]
+        latest = max(card["runs"], key=lambda run: run["id"], default={})
+        outcome = latest.get("outcome")
+        if (task["assignee"] != "developer" or task.get("current_run_id") or task.get("claim_lock")
+                or task["status"] not in {"blocked", "triage", "ready", "todo"}
+                or latest.get("profile") != "developer"
+                or outcome not in {"blocked", "crashed", "timed_out", "failed", "gave_up"}
+                or not latest.get("ended_at")):
+            raise WorkflowError("Session recovery requires a settled Developer card and its latest unsuccessful run")
+        thread = saved_thread(directory)
+        work = load(directory / "work.json", {})
+        if not thread or not work or thread.get("cwd") != work.get("cwd"):
+            raise WorkflowError("There is no saved session and matching checkout for this card")
+        run = latest["id"]
+        intake_run = work.get("run_id") or thread.get("run_id")
+        if type(intake_run) is not int or not (directory / "runs" / str(intake_run) / "intake.json").is_file():
+            raise WorkflowError("The saved intake needed to restart this session is unavailable")
+        database = references_db(scope)
+        pending = pending_session_restart(directory, thread)
+        first_request = not pending or pending["run_id"] != run
+        if first_request:
+            save(directory / "runs" / str(run) / "previous-thread.json", thread)
+            save(directory / SESSION_RESTART, {"thread_id": thread["thread_id"], "run_id": run,
+                                               "intake_run_id": intake_run, "reason": reason})
+        return {"status": "restart_pending", "card": args.card, "run_id": run,
+                "thread_id": thread["thread_id"], "database": str(database), "outcome": outcome,
+                "reason": reason if first_request else pending["reason"], "first_request": first_request}
 
 
 def publish_locked(args):
@@ -957,7 +1011,7 @@ def parser():
         p = sub.add_parser(action, allow_abbrev=False)
         if action in {"show", "attachments", "comment", "assign", "edit", "link", "specify", "promote",
                       "schedule", "unblock", "reopen-review", "escalate", "clear-escalation", "publish", "ready",
-                      "draft", "retarget", "merge", "rework-conflict", "archive", "resume-stack", "finish-review"}:
+                      "draft", "retarget", "merge", "rework-conflict", "archive", "restart-session", "resume-stack", "finish-review"}:
             p.add_argument("card", type=card_id)
         if action == "list":
             p.add_argument("--archived", action="store_true")
@@ -982,7 +1036,7 @@ def parser():
             p.add_argument("--priority", type=int)
         elif action == "link":
             p.add_argument("parent", type=card_id)
-        elif action in {"promote", "schedule", "unblock", "reopen-review"}:
+        elif action in {"promote", "schedule", "unblock", "reopen-review", "restart-session"}:
             p.add_argument("reason")
         elif action == "escalate":
             p.add_argument("question")
@@ -1033,6 +1087,8 @@ def perform(args):
         return dispatcher(args)
     if action == "publish":
         return publish(args)
+    if action == "restart-session":
+        return restart_session(args)
     if action == "resume-stack":
         return resume_stack(args)
     if action == "rework-conflict":

@@ -20,7 +20,7 @@ from types import SimpleNamespace
 
 from websockets.exceptions import WebSocketException
 
-from codex_session import Cancelled, RpcError, WorkflowError, app_server, read_report
+from codex_session import Cancelled, RpcError, WorkflowError, app_server, read_report, saved_dynamic_tools
 from components import (COMMIT, check_component_stack, check_components, component_plans, intake_components,
                         prepare_components, project_final, save_verified_components)
 from references import add_references, reference_url, write_references
@@ -32,6 +32,7 @@ from worker_sandbox import DEFAULT_POLICY, POLICY_PATH, launch_configuration, va
 SOURCE = Path(__file__).resolve().parent
 CODEX_MODEL_FILE = "default-codex-model"
 NEXT_NETWORK_PROXY = "network-proxy.next.json"
+SESSION_RESTART = "session-restart.json"
 OPERATOR_COMMENT_AUTHORS = {"dashboard", "desktop", "default", "user", "operator"}
 DESCRIPTION_MODEL = re.compile(r"^model:[ \t]*(\S+)[ \t\r]*$", re.MULTILINE)
 CARD_PATTERN = re.compile(r"t_[0-9a-f]+")
@@ -524,6 +525,18 @@ def saved_thread(directory):
     return thread if thread.get("started", True) and thread.get("thread_id") else None
 
 
+def publisher_available(thread):
+    tools = saved_dynamic_tools(hermes_home() / "codex", thread["thread_id"])
+    if tools is None:
+        tools = thread.get("dynamic_tools")
+    return None if tools is None else PUBLISH_TOOL["name"] in tools
+
+
+def pending_session_restart(directory, thread):
+    restart = load(directory / SESSION_RESTART, {})
+    return restart if thread and restart.get("thread_id") == thread["thread_id"] else None
+
+
 def operator_session_command(args):
     if project_pin().is_file() or plain_repository_marker().is_file():
         from project import WORKSPACE_ROOT_FILE
@@ -565,11 +578,18 @@ def cmd_prepare(args):
         "codex_session": "new",
     }
     if thread := saved_thread(directory):
-        prepared["codex_session"] = "resume"
-        if type(thread.get("run_id")) is int:
-            intake = directory / "runs" / str(thread["run_id"]) / "intake.json"
+        restart = pending_session_restart(directory, thread)
+        prepared["codex_session"] = "restart" if restart else "resume"
+        previous_run = restart.get("intake_run_id") if restart else thread.get("run_id")
+        if type(previous_run) is int:
+            intake = directory / "runs" / str(previous_run) / "intake.json"
             if intake.is_file():
                 prepared["previous_intake_path"] = str(intake)
+        if restart:
+            prepared["recovery_reason"] = restart["reason"]
+            failed_intake = directory / "runs" / str(restart["run_id"]) / "intake.json"
+            if failed_intake.is_file():
+                prepared["recovery_intake_path"] = str(failed_intake)
     if plain_repository_workspace(args):
         prepared.update(workspace_mode="single-repository", workspace_path=card["workspace_path"],
                         worktree_branch=card.get("branch_name") or f"wt/{args.card}")
@@ -703,13 +723,17 @@ def codex_workspace_context(work):
     return instruction.strip()
 
 
-def codex_instruction(card, intake, workspace_context, thread):
+def codex_instruction(card, intake, workspace_context, thread, *, restarting=False):
     task = "Continue the task from this conversation." if thread else f"Implement the task {card['title']}."
     sections = [task + " Work and verify in the current workspace. Return the result to the Developer, who handles "
                 "the Kanban card and review handoff. Report what changed, the PR URLs, and verification evidence. "
                 "Use blocked if the task cannot be completed. List deliverable files relative to the workspace."]
     if not thread or thread.get("workspace_context") != workspace_context:
         sections.append(workspace_context)
+    if restarting:
+        sections.append("Continue from the existing checkout and saved evidence. Inspect the current candidate before "
+                        "editing. If this task publishes a PR, verify tests on the exact commit you publish and use "
+                        "the publication instructions for this checkout. Rerun tests if the saved evidence does not prove that head.")
     if intake["instruction"].strip():
         sections.append(intake["instruction"])
     return "\n\n".join(sections)
@@ -967,7 +991,7 @@ def allowlist_block(log_path, error="", *, sandbox=None):
 
 
 def run_codex(directory, run_id, work, instruction, model, log_path, lease, *, network_proxy="inherit", sandbox=None,
-              publication_args=None, thread=None):
+              publication_args=None, thread=None, restarting=False):
     cwd = Path(work["cwd"])
     if thread and Path(thread["cwd"]).resolve() != cwd:
         raise WorkflowError("The saved Codex thread belongs to a different workspace")
@@ -994,14 +1018,17 @@ def run_codex(directory, run_id, work, instruction, model, log_path, lease, *, n
             thread_id = client.open_thread(cwd, model, permissions=profile)
         if profile and client.permission_profile != profile:
             raise WorkflowError("Codex did not report the configured sandbox profile for this thread")
-        current = {"thread_id": thread_id, "cwd": str(cwd)}
+        tool_names = thread.get("dynamic_tools") if thread else list(client.tools)
+        current = {"thread_id": thread_id, "cwd": str(cwd), "dynamic_tools": tool_names}
         if profile:
             current["sandbox_profile"] = profile
-        if not thread:
+        if not thread and not restarting:
             save(directory / "thread.json", {**current, "started": False})
         initial = client.start_turn(cwd, model, instruction)
         save(directory / "thread.json", {**current, "started": True, "run_id": run_id,
                                          "workspace_context": codex_workspace_context(work)})
+        if restarting:
+            (directory / SESSION_RESTART).unlink(missing_ok=True)
         live = {"run_id": run_id, "thread_id": thread_id, "socket": str(endpoint),
                 "accepting": True, "managed_network_proxy": network_proxy}
         save(directory / "live.json", live)
@@ -1037,6 +1064,7 @@ def cmd_run(args):
         fallback_from = None
         network_proxy = "inherit"
         sandbox = None
+        thread = None
         try:
             card, comments = read_card(args)
             verify_run(args, card)
@@ -1052,14 +1080,36 @@ def cmd_run(args):
             source = plain_repository_workspace(args)
             manifest = project_manifest(args) if source is None else None
             intake = read_intake(run_dir / "intake.json", plain=source is not None)
-            if not thread and not intake["instruction"].strip():
+            restart = pending_session_restart(directory, thread)
+            if restart and Path(thread["cwd"]).resolve() != workspace:
+                raise WorkflowError("Session recovery requires the same checkout")
+            if (not thread or restart) and not intake["instruction"].strip():
                 raise WorkflowError("Supply the relevant source excerpts to start a new Codex task")
+            if manifest and intake["deliverable"] == "pr" and thread and not restart:
+                publisher = publisher_available(thread)
+                if publisher is not True:
+                    reason = ("The saved Codex session has no github_app_publish. A fresh session can register it."
+                              if publisher is False else "Could not verify github_app_publish on the saved Codex session.")
+                    result = {"status": "blocked", "reason": reason, "managed_network_proxy": network_proxy,
+                              "session_recovery": {
+                        "kind": "missing_publisher" if publisher is False else "unverified_publisher",
+                        "thread_id": thread["thread_id"],
+                    }}
+                    save(run_dir / "result.json", result)
+                    emit(result)
+                    return
             if manifest and not (
                 workspace.is_relative_to(hermes_home() / "kanban")
                 or workspace == project_workspace() / ".worktrees" / args.card
             ):
                 raise WorkflowError("Use the project's isolated Hermes card workspace for component builds")
             specs = component_specs(intake, manifest) if source is None else None
+            if restart:
+                prior_path = directory / "runs" / str(restart["intake_run_id"]) / "intake.json"
+                saved = read_intake(prior_path, plain=source is not None)
+                saved.pop("instruction")
+                if saved != {key: value for key, value in intake.items() if key != "instruction"}:
+                    raise WorkflowError("Session recovery requires the saved intake plan")
             if source is not None:
                 if kind != "worktree":
                     raise WorkflowError("Choose a native worktree for this single-repository card")
@@ -1075,25 +1125,30 @@ def cmd_run(args):
                                           lambda *pos, **kw: verified_stack_base(args, *pos, **kw))
                 work = {**work, "title": card["title"], "run_id": args.run_id}
             save(directory / "work.json", work)
-            instruction = codex_instruction(card, intake, codex_workspace_context(work), thread)
+            if restart:
+                thread = None
+            instruction = codex_instruction(card, intake, codex_workspace_context(work), thread, restarting=bool(restart))
             network_proxy = take_network_proxy_override(directory / NEXT_NETWORK_PROXY)
             publication_args = args if manifest and any(item["mode"] == "pr" for item in work["components"]) else None
             try:
                 result = run_codex(directory, args.run_id, work, instruction, model, log_path, lease,
                                    network_proxy=network_proxy, sandbox=sandbox, publication_args=publication_args,
-                                   thread=thread)
+                                   thread=thread, restarting=bool(restart))
             except RpcError as exc:
                 if model == default_model or not exc.model_rejected:
                     raise
                 fallback_from = model
                 result = run_codex(directory, args.run_id, work, instruction, default_model, log_path, lease,
                                    network_proxy=network_proxy, sandbox=sandbox, publication_args=publication_args,
-                                   thread=thread)
+                                   thread=thread, restarting=bool(restart))
         except (WorkflowError, OSError, ValueError, KeyError, WebSocketException) as exc:
             reason = str(exc)
             denial = (allowlist_block(log_path, reason, sandbox=sandbox)
                       if NETWORK_DENIAL.search(reason) or PROXY_DENIAL.search(reason) else None)
             result = denial or {"status": "blocked", "reason": reason}
+            if (thread and not denial and isinstance(exc, RpcError)
+                    and exc.method == "thread/resume" and not exc.model_rejected):
+                result["session_recovery"] = {"kind": "resume_failed", "thread_id": thread["thread_id"]}
         finally:
             with lock(directory / "join.lock"):
                 (directory / "live.json").unlink(missing_ok=True)
