@@ -23,7 +23,7 @@ from kanban import (CODEX_MODEL_FILE, PUBLICATION_EVIDENCE, SESSION_RESTART, SOU
                     native_worktree_evidence, pending_session_restart, plain_repository_marker,
                     plain_repository_workspace, project_manifest, project_pin, project_workspace, read_card,
                     read_card_data, read_intake, references_db, save, saved_thread, verified_reference_urls,
-                    verified_stack_base, verify_run, workprompt_repository, writeback_references)
+                    validate_intake, verified_stack_base, verify_run, workprompt_repository, writeback_references)
 from repository import git_evidence, github_repo, prepare_native_workspace, prepare_workspace, verify_pr_checkout
 from worker_github import developer_environment
 from worker_sandbox import DEFAULT_POLICY, POLICY_PATH, launch_configuration, validate_policy
@@ -110,91 +110,6 @@ def operator_session_command(args):
         return codex_cli("connect", args.card, "--board", args.board)
     board = () if args.board == "default" else ("--board", args.board)
     return shlex.join(["./workflow/session.sh", args.card, *board])
-
-
-def developer_intake_instructions(session, *, plain=False, managed=False):
-    if session == "evidence-only":
-        return (
-            "Write only instruction in the intake JSON, with the test or diagnosis criteria and the source of any saved evidence. "
-            "Keep the existing References and session link. For review, include metadata.evidence_draft, the verified components, "
-            "and artifact_attachment_ids. Leave pr_url and pull_requests empty."
-        )
-
-    if session == "restart":
-        return ("Copy the saved plan from previous_intake_path. Include the task, acceptance criteria, current feedback and "
-                "pointers to saved evidence. Use recovery_intake_path if supplied for relevant excerpts from the failed run.")
-    if session == "resume":
-        context = ("Use previous_intake_path when supplied. For ordinary rework, keep the plan fields unchanged, including the "
-                   "original base and any null pr. Pass only new or changed excerpts. Use an empty instruction if there are none.")
-    else:
-        context = "Include the relevant original task and acceptance criteria."
-
-    if plain:
-        return (f"{context} Write instruction and deliverable (pr or other). Use the reported native worktree and read AGENTS.md "
-                "when present. For a PR, branch can specify the base and pr can specify an existing PR URL.")
-
-    fields = ("Write instruction, deliverable (pr or other), repository, branch and pr, using null for absent values. "
-              "For a new session adopting a PR, branch is its head branch. For multiple repositories, use components "
-              "instead of repository, branch and pr. Each entry has name, repository, mode, branch, pr and revision. "
-              "Use mode pr with a null revision or mode read_only with an exact commit and null branch and pr.")
-    if managed and session == "new":
-        fields += (" For a new stack, use components with stack_parent set to the predecessor card ID and branch set to "
-                   "kanban/PREDECESSOR_CARD_ID.")
-    elif managed and session == "resume":
-        fields += (" For a verified stack retarget after the predecessor merges, remove stack_parent, provide the existing "
-                   "draft URL in pr, and set branch to null or its current head branch.")
-    return f"{context} {fields}"
-
-
-def cmd_prepare(args):
-    directory = card_dir(args)
-    card, _ = read_card(args)
-    verify_run(args, card)
-    run_id = card["current_run_id"]
-    run_dir = files_for_run(directory, run_id)
-    board = ("--board", args.board)
-    description_path = run_dir / "description.md"
-    edit = shlex.join(["env", f"HERMES_HOME={hermes_home()}", "hermes", "kanban", *board, "edit", args.card])
-    read_description = f"kanban_description=$(cat -- {shlex.quote(str(description_path))})"
-    prepared = {
-        "board": args.board,
-        "run_id": run_id,
-        "intake_path": str(run_dir / "intake.json"),
-        "description_path": str(description_path),
-        "description_command": f'{read_description} && test -n "$kanban_description" && {edit} --body="$kanban_description"',
-        "operator_command": operator_session_command(args),
-        "session_command": codex_cli("session", args.card, run_id, *board),
-        "result_path": str(run_dir / "result.json"),
-        "codex_session": "new",
-    }
-    if request := evidence_for_run(args, directory, card, run_id):
-        prepared.update(codex_session="evidence-only", operator_command=None,
-                        intake_instructions=developer_intake_instructions("evidence-only"), evidence_only={
-            key: request[key] for key in ("url", "head", "base")
-        })
-        emit(prepared)
-        return
-    if thread := saved_thread(directory):
-        restart = pending_session_restart(directory, thread)
-        prepared["codex_session"] = "restart" if restart else "resume"
-        previous_run = restart.get("intake_run_id") if restart else thread.get("run_id")
-        if type(previous_run) is int:
-            intake = directory / "runs" / str(previous_run) / "intake.json"
-            if intake.is_file():
-                prepared["previous_intake_path"] = str(intake)
-        if restart:
-            prepared["recovery_reason"] = restart["reason"]
-            failed_intake = directory / "runs" / str(restart["run_id"]) / "intake.json"
-            if failed_intake.is_file():
-                prepared["recovery_intake_path"] = str(failed_intake)
-    plain = plain_repository_workspace(args) is not None
-    if plain:
-        prepared.update(workspace_mode="single-repository", workspace_path=card["workspace_path"],
-                        worktree_branch=card.get("branch_name") or f"wt/{args.card}")
-    prepared["intake_instructions"] = developer_intake_instructions(
-        prepared["codex_session"], plain=plain, managed=project_pin().is_file(),
-    )
-    emit(prepared)
 
 
 def codex_model(card, comments, default):
@@ -550,10 +465,10 @@ def run_codex(directory, run_id, work, instruction, model, log_path, lease, *, n
     )
 
 
-def run_evidence(args, run_dir, request, card, model, log_path, lease, sandbox):
-    intake = load(run_dir / "intake.json", {})
-    if set(intake) != {"instruction"} or not isinstance(intake["instruction"], str) or not intake["instruction"].strip():
-        raise WorkflowError("Evidence-only intake requires only a nonempty instruction")
+def run_evidence(args, run_dir, request, card, instruction, model, log_path, lease, sandbox):
+    if not instruction.strip():
+        raise WorkflowError("Supply the test or diagnosis to run on the pinned draft")
+    save(run_dir / "intake.json", {"instruction": instruction})
     manifest = project_manifest(args)
     if not manifest or approved_base(manifest, request["repository"]) != request["base"]:
         raise WorkflowError("The draft base no longer matches approved project policy")
@@ -573,7 +488,7 @@ def run_evidence(args, run_dir, request, card, model, log_path, lease, sandbox):
     details = ("Test the pinned draft commit and dependencies. Keep pinned checkouts unchanged. Use cached dependencies "
                "and write build output or logs in a separate directory under this workspace. Report the exact head, "
                "commands, and results. Return test receipts as artifacts.")
-    instruction = codex_instruction(card, {"instruction": details + "\n\n" + intake["instruction"]}, codex_workspace_context(work), None)
+    instruction = codex_instruction(card, {"instruction": details + "\n\n" + instruction}, codex_workspace_context(work), None)
     try:
         result = run_codex(evidence_directory, args.run_id, work, instruction, model, log_path, lease,
                            sandbox=sandbox or DEFAULT_POLICY, evidence_paths=[item["cwd"] for item in work["components"]])
@@ -609,8 +524,12 @@ def cmd_run(args):
             sandbox = worker_sandbox_policy()
             default_model = (hermes_home() / "kanban-workflow" / CODEX_MODEL_FILE).read_text().strip()
             model = codex_model(card, comments, default_model)
+            intake_path = run_dir / "intake.json"
+            supplied = load(args.input or intake_path)
+            if not isinstance(supplied, dict) or not isinstance(supplied.get("instruction"), str):
+                raise WorkflowError("Supply an instruction string in the input JSON")
             if request := evidence_for_run(args, directory, card, args.run_id):
-                result = run_evidence(args, run_dir, request, card, model, log_path, lease, sandbox)
+                result = run_evidence(args, run_dir, request, card, supplied["instruction"], model, log_path, lease, sandbox)
                 save(run_dir / "result.json", result)
                 emit(result)
                 return
@@ -622,10 +541,19 @@ def cmd_run(args):
             thread = saved_thread(directory)
             source = plain_repository_workspace(args)
             manifest = project_manifest(args) if source is None else None
-            intake = read_intake(run_dir / "intake.json", plain=source is not None)
             restart = pending_session_restart(directory, thread)
             if restart and Path(thread["cwd"]).resolve() != workspace:
                 raise WorkflowError("Session recovery requires the same checkout")
+            saved_plan = None
+            if restart or (thread and set(supplied) == {"instruction"}):
+                prior_run = restart["intake_run_id"] if restart else thread.get("run_id")
+                if type(prior_run) is not int:
+                    raise WorkflowError("The saved Codex session has no input plan. Supply the repository or deliverable details.")
+                prior_path = directory / "runs" / str(prior_run) / "intake.json"
+                saved_plan = read_intake(prior_path, plain=source is not None)
+                if set(supplied) == {"instruction"}:
+                    supplied = {**saved_plan, **supplied}
+            intake = validate_intake(supplied, plain=source is not None)
             if (not thread or restart) and not intake["instruction"].strip():
                 raise WorkflowError("Supply the relevant source excerpts to start a new Codex task")
             if manifest and not (
@@ -634,12 +562,9 @@ def cmd_run(args):
             ):
                 raise WorkflowError("Use the project's isolated Hermes card workspace for component builds")
             specs = component_specs(intake, manifest) if source is None else None
-            if restart:
-                prior_path = directory / "runs" / str(restart["intake_run_id"]) / "intake.json"
-                saved = read_intake(prior_path, plain=source is not None)
-                saved.pop("instruction")
-                if saved != {key: value for key, value in intake.items() if key != "instruction"}:
-                    raise WorkflowError("Session recovery requires the saved intake plan")
+            if restart and intake != {**saved_plan, "instruction": intake["instruction"]}:
+                raise WorkflowError("Session recovery requires the saved intake plan")
+            save(intake_path, intake)
             if source is not None:
                 if kind != "worktree":
                     raise WorkflowError("Choose a native worktree for this single-repository card")
@@ -791,12 +716,13 @@ def main():
     proxy.add_argument("mode", choices=("on", "off", "inherit"))
     proxy.add_argument("--board", default=os.environ.get("HERMES_KANBAN_BOARD") or "default")
     proxy.set_defaults(handler=cmd_network_proxy)
-    for name, handler in (("prepare", cmd_prepare), ("run", cmd_run), ("session", cmd_session),
-                          ("connect", cmd_connect)):
+    for name, handler in (("run", cmd_run), ("session", cmd_session), ("connect", cmd_connect)):
         sub = subcommands.add_parser(name)
         sub.add_argument("card")
         if name in ("run", "session"):
             sub.add_argument("run_id", type=int)
+        if name == "run":
+            sub.add_argument("--input", type=Path, help="JSON file with the Developer's request")
         sub.add_argument("--board", default=os.environ.get("HERMES_KANBAN_BOARD") or "default")
         sub.set_defaults(handler=handler)
     args = parser.parse_args()

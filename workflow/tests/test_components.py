@@ -141,10 +141,12 @@ class ProjectHandoffTest(unittest.TestCase):
             raise repository.WorkflowError(result.stderr)
         return result.stdout.strip()
 
-    def invoke(self, subcommand, with_run=True):
+    def invoke(self, subcommand, with_run=True, *, input_path=None):
         output = io.StringIO()
-        launcher = codex_runner if subcommand in ("prepare", "run") else kanban
+        launcher = codex_runner if subcommand == "run" else kanban
         args = [launcher.__file__, subcommand, CARD, *([self.run_id] if with_run else []), "--board", BOARD]
+        if input_path is not None:
+            args.extend(["--input", str(input_path)])
         with patch.object(sys, "argv", args), contextlib.redirect_stdout(output):
             code = launcher.main()
         return code, json.loads(output.getvalue())
@@ -152,16 +154,18 @@ class ProjectHandoffTest(unittest.TestCase):
     def run_candidate(self, *, write_names=("client", "server"), pins=("shared",), dirty_pin=False,
                       overrides=None, merge_final=False, merge_current_base=False, reported_urls=None,
                       merged_components=(), publish=False, legacy=False, excerpt="Exercise every component",
-                      terminal=False, resume_error=None):
+                      terminal=False, resume_error=None, reuse_plan=False):
         specs = [{"name": name, "repository": f"example/{name}", "mode": "pr", "branch": "main"}
                  for name in write_names]
         for item in specs:
             item.update((overrides or {}).get(item["name"], {}))
         specs += [{"name": name, "repository": f"example/{name}", "mode": "read_only",
                    "revision": self.revisions[name]} for name in pins]
-        kanban.save(self.run_dir / "intake.json", dict(
-            instruction=excerpt, deliverable="pr" if write_names else "other", components=specs,
-        ))
+        request = {"instruction": excerpt}
+        if not reuse_plan:
+            request.update(deliverable="pr" if write_names else "other", components=specs)
+        input_path = self.run_dir / "request.json"
+        kanban.save(input_path, request)
         client = MagicMock()
         client.completed = {"turn": {"status": "completed"}}
         client.messages = {}
@@ -220,7 +224,7 @@ class ProjectHandoffTest(unittest.TestCase):
                 patch.object(github_app, "developer_tokens", side_effect=lambda config, repos: dict.fromkeys(repos, "fixture")), \
                 patch.object(codex_runner, "app_server", return_value=contextlib.nullcontext((client, None))), \
                 patch.object(codex_runner, "wait_for_handoff", return_value=False):
-            code, result = self.invoke("run")
+            code, result = self.invoke("run", input_path=input_path)
         self.assertEqual(code, 0)
         if client.start_turn.called:
             if previous and not restarting:
@@ -411,14 +415,12 @@ class ProjectHandoffTest(unittest.TestCase):
             first_intake = self.run_dir / "intake.json"
 
             self.next_run()
-            _, prepared = self.invoke("prepare", with_run=False)
-            self.assertEqual("resume", prepared["codex_session"])
-            self.assertEqual((BOARD, int(self.run_id)), (prepared["board"], prepared["run_id"]))
-            self.assertEqual(str(first_intake), prepared["previous_intake_path"])
-            self.assertIn("keep the plan fields unchanged", prepared["intake_instructions"])
+            feedback = "Reviewer feedback\n\n  Cover the reported boundary case.\n"
             revised = self.run_candidate(write_names=("client",), pins=(), publish=True, terminal=True,
-                                         excerpt="Reviewer feedback\n\n  Cover the reported boundary case.\n")
+                                         reuse_plan=True, excerpt=feedback)
             self.assertEqual("ready", revised["status"])
+            self.assertEqual({**kanban.load(first_intake), "instruction": feedback},
+                             kanban.load(self.run_dir / "intake.json"))
             self.assertNotIn("Exercise every component", self.last_instruction)
             (updated,) = revised["metadata"]["pull_requests"]
             self.assertEqual(initial["pr_url"], updated["pr_url"])
@@ -494,11 +496,7 @@ class ProjectHandoffTest(unittest.TestCase):
             self.assertFalse(roles.perform(args)["first_request"])
 
         self.next_run()
-        _, prepared = self.invoke("prepare", with_run=False)
-        self.assertEqual("restart", prepared["codex_session"])
-        self.assertIn("could not read the transcript", prepared["recovery_reason"])
-        self.assertIn("Copy the saved plan", prepared["intake_instructions"])
-        local = self.run_candidate(write_names=())
+        local = self.run_candidate(write_names=(), reuse_plan=True)
         self.assertEqual("ready", local["status"])
         self.assertEqual("replacement", local["metadata"]["codex_thread_id"])
         self.assertEqual([], local["metadata"]["pull_requests"])
@@ -528,10 +526,8 @@ class ProjectHandoffTest(unittest.TestCase):
             self.assertEqual("evidence_pending", roles.perform(args)["status"])
 
         self.next_run()
-        prepared = self.invoke("prepare", with_run=False)[1]
-        self.assertEqual("evidence-only", prepared["codex_session"])
-        self.assertIn("Write only instruction", prepared["intake_instructions"])
-        kanban.save(self.run_dir / "intake.json", {"instruction": "Run the test and save a receipt"})
+        input_path = self.run_dir / "request.json"
+        kanban.save(input_path, {"instruction": "Run the test and save a receipt"})
         client = MagicMock()
         client.tools, client.completed, client.messages = {}, {"turn": {"status": "completed"}}, {}
         client.open_thread.return_value = "diagnostic-thread"
@@ -559,12 +555,12 @@ class ProjectHandoffTest(unittest.TestCase):
         client.start_turn.side_effect = test_turn
         with patch.object(codex_runner, "app_server", side_effect=app), patch.object(codex_runner, "wait_for_handoff", return_value=False):
             client.request.return_value = {"data": [{"tools": {"external_write": {}}}]}
-            _, denied = self.invoke("run")
+            _, denied = self.invoke("run", input_path=input_path)
             self.assertIn("exposed external MCP tools", denied["reason"])
             client.start_turn.assert_not_called()
             (self.run_dir / "result.json").unlink()
             client.request.return_value = {"data": [], "nextCursor": None}
-            _, result = self.invoke("run")
+            _, result = self.invoke("run", input_path=input_path)
         self.assertEqual("ready", result["status"])
         self.assertEqual(head, result["metadata"]["evidence_draft"]["head"])
         self.assertEqual([], result["metadata"]["pull_requests"])

@@ -473,7 +473,10 @@ def pending_session_restart(directory, thread):
 
 
 def read_intake(path, *, plain=False):
-    value = load(path)
+    return validate_intake(load(path), plain=plain)
+
+
+def validate_intake(value, *, plain=False):
     if not isinstance(value, dict):
         raise WorkflowError("Supply the task information in the intake JSON file")
     if set(value) == {"instruction", "deliverable", "components"}:
@@ -653,6 +656,6 @@ def main():
 
 if __name__ == "__main__":
     # Older cards can contain a command pointing to this script.
-    if len(sys.argv) > 1 and sys.argv[1] in ("prepare", "run", "session", "connect", "network-proxy"):
+    if len(sys.argv) > 1 and sys.argv[1] in ("run", "session", "connect", "network-proxy"):
         os.execv(sys.executable, [sys.executable, str(SOURCE / "codex_runner.py"), *sys.argv[1:]])
     sys.exit(main())
