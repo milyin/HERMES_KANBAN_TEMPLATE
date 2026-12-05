@@ -141,9 +141,11 @@ class PlainWorktreeTest(unittest.TestCase):
 
         client.start_turn.side_effect = finish_test
         client.open_thread.side_effect = open_thread
-        with patch.object(kanban, "app_server", return_value=nullcontext((client, None))), \
+        with patch.object(kanban, "app_server", return_value=nullcontext((client, None))) as server, \
                 patch.object(kanban, "wait_for_handoff", return_value=False):
-            return self.invoke("run")
+            result = self.invoke("run")
+        self.worker_environment = server.call_args.args[1] if server.called else {}
+        return result
 
     def github_pr(self, url, target):
         self.assertEqual(PR_URL, url)
@@ -216,6 +218,21 @@ class PlainWorktreeTest(unittest.TestCase):
             self.assertEqual("main", evidence["base_branch"])
             self.assertEqual(evidence["head_sha"], evidence["published_head_sha"])
             self.assertEqual(str(self.workspace), evidence["verification_checkout"])
+
+    def test_native_app_worktree_passes_auth_to_codex(self):
+        import github_app
+
+        self.setup_pr_origin()
+        config = {"slug": "fixture-app"}
+
+        with patch.object(github_app, "read_project_config", return_value=config), \
+                patch.object(github_app, "load_config", return_value=config), \
+                patch.object(github_app, "developer_tokens", return_value={"example/repo": "fixture-token"}) as tokens, \
+                patch.object(repository, "read_pr", side_effect=self.github_pr):
+            result = self.run_developer(deliverable="pr", pr_url=PR_URL)
+        self.assertEqual("ready", result["status"])
+        self.assertEqual("fixture-token", self.worker_environment["GH_TOKEN"])
+        tokens.assert_called_once_with(config, ["example/repo"])
 
     def test_single_repository_cards_reject_nested_verification_checkout(self):
         self.setup_pr_origin()

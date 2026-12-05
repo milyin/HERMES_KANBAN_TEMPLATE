@@ -26,35 +26,6 @@ class Cancelled(WorkflowError):
     pass
 
 
-def saved_dynamic_tools(home, thread_id):
-    """Read only the session metadata. An unreadable rollout is not proof of missing tools."""
-    if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", thread_id):
-        return None
-    name = f"rollout-*-{thread_id}.jsonl"
-    for pattern in (f"sessions/*/*/*/{name}", f"archived_sessions/{name}"):
-        for path in home.glob(pattern):
-            try:
-                if path.is_symlink() or not path.is_file():
-                    continue
-                with path.open("rb") as rollout:
-                    line = rollout.readline(1_048_577)
-                if len(line) > 1_048_576:
-                    continue
-                record = json.loads(line)
-                meta = record["payload"]
-                if record["type"] != "session_meta" or meta["id"] != thread_id:
-                    continue
-                tools = meta.get("dynamic_tools")
-                if tools is None:
-                    return set()
-                if isinstance(tools, list) and all(isinstance(tool, dict) for tool in tools):
-                    return {tool["name"] for tool in tools if tool.get("namespace") is None
-                            and isinstance(tool.get("name"), str)}
-            except (OSError, ValueError, KeyError, TypeError):
-                continue
-    return None
-
-
 MODEL_REJECTION = re.compile(
     r"\b(?:model_not_found|unsupported_model|invalid_model)\b"
     r"|\b(?:unknown|unsupported|invalid|unrecognized) model\b"

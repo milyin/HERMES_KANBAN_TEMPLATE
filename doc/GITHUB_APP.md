@@ -1,6 +1,6 @@
 # Publish project work as a GitHub App
 
-Codex calls `github_app_publish` during a Developer run to publish tested work through a GitHub App installation. The App opens or updates the card’s draft pull requests. GitHub attributes those actions to the App bot. Pushing a Git commit preserves its recorded author and committer.
+Codex uses ordinary `git` and `gh` commands to publish tested work and open or update the card’s draft pull requests. The launcher supplies temporary App authentication for the card’s writable repositories. GitHub attributes those actions to the App bot. Pushing a Git commit preserves its recorded author and committer.
 
 ## Set up the installation
 
@@ -39,8 +39,6 @@ The check requests a short-lived installation token with Contents and Pull reque
 
 ## Draft pull requests
 
-After testing and committing, Codex calls `github_app_publish` with a summary, verification details, and any test receipt paths. The tool checks the card’s repositories and bases, publishes the clean commits to `kanban/CARD_ID`, and writes a managed verification section for the exact head on each draft. It preserves description text outside that section and confirms the head and description on GitHub before returning success. The Developer hands the verified result to the Reviewer in Kanban.
+The Developer run receives short-lived App installation tokens for its PR repositories. The App private key stays in the launcher. Allow `github.com` and `api.github.com` in the project’s Codex network policy so `git` and `gh` can publish. After Codex reports the draft links and test results, the launcher verifies the card’s repositories, bases and exact published commits. It records test evidence on each draft and preserves the rest of the description. The Developer hands the verified result to the Reviewer in Kanban.
 
-The publication callback also works when Hermes runs the launcher from the Developer’s background terminal. The App signing key and tokens stay in the helper, and board updates use the Developer’s native Kanban handoff.
-
-If a push succeeds but draft creation or the evidence update is interrupted, Codex can call the same tool again. The tool reuses the verified draft and skips the push when the exact head is already live. For a settled run with a saved test receipt, the Coordinator can use `repair-publication CARD RUN_ID` to refresh only the description evidence and request Review. Review completion makes the accepted heads ready for the human operator.
+If a push succeeds but draft creation is interrupted, Codex can resume the same checkout and finish the draft. For a settled run with a saved test receipt, the Coordinator can use `repair-publication CARD RUN_ID` to refresh only the description evidence and request Review. Review completion makes the accepted heads ready for the human operator.

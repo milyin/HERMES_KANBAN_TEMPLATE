@@ -233,9 +233,14 @@ def installation_token(config, repository, *, required_permissions=("contents", 
     installation = api(f"/repos/{repository}/installation", jwt)
     if installation.get("app_slug") != slug or installation.get("suspended_at"):
         raise ValueError("The configured GitHub App installation is inactive for this repository")
-    request_path = f"/app/installations/{int(installation['id'])}/access_tokens"
     requested = dict.fromkeys(required_permissions, "write")
-    response = api(request_path, jwt, {"repositories": [repository.split("/")[1]], "permissions": requested})
+    return request_installation_token(jwt, installation, [repository], requested)
+
+
+def request_installation_token(jwt, installation, repositories, requested):
+    request_path = f"/app/installations/{int(installation['id'])}/access_tokens"
+    response = api(request_path, jwt, {"repositories": [repo.split("/")[1] for repo in repositories],
+                                       "permissions": requested})
     granted = response.get("permissions") or {}
     missing = [permission for permission in requested if granted.get(permission) != "write"]
     if missing:
@@ -244,6 +249,33 @@ def installation_token(config, repository, *, required_permissions=("contents", 
     if not isinstance(token, str) or not token or any(char.isspace() for char in token):
         raise ValueError("GitHub did not return a usable App installation token")
     return token
+
+
+def developer_tokens(config, repositories):
+    """Mint a token per installation for the writable repositories on this card."""
+    host_only()
+    allowed = {name.casefold() for name in config["repositories"]}
+    if any(not valid_repo(repo) or repo.casefold() not in allowed for repo in repositories):
+        raise ValueError("A Developer PR repository is outside the GitHub App allowlist")
+    jwt = sign(config)
+    slug = config["slug"]
+    if api("/app", jwt).get("slug") != slug:
+        raise ValueError("The private key did not authenticate the configured App identity")
+    installations = {}
+    for repository in sorted(set(repositories)):
+        installation = api(f"/repos/{repository}/installation", jwt)
+        if installation.get("app_slug") != slug or installation.get("suspended_at"):
+            raise ValueError(f"The configured GitHub App installation is inactive for {repository}")
+        _, group = installations.setdefault(installation["id"], (installation, []))
+        group.append(repository)
+    tokens = {}
+    for installation, group in installations.values():
+        permissions = dict.fromkeys(("contents", "pull_requests"), "write")
+        if (installation.get("permissions") or {}).get("workflows") == "write":
+            permissions["workflows"] = "write"
+        token = request_installation_token(jwt, installation, group, permissions)
+        tokens.update(dict.fromkeys(group, token))
+    return tokens
 
 
 def clean_env():
