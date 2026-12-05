@@ -61,31 +61,29 @@ class WorkpromptsTest(unittest.TestCase):
         self.assertEqual(content, workprompts.read_prompt(self.path, "reviewer"))
         self.assertEqual(workprompts.DEFAULT_PROMPTS["reviewer"], workprompts.read_prompt(self.path, "reviewer", revision=old))
 
-    def test_initialize_moves_legacy_prompt_and_memory_without_overwriting_local_files(self):
+    def test_initialize_adopts_existing_git_checkout_without_overwriting_local_files(self):
         self.path.mkdir()
         git(self.path, "init", "--initial-branch=main")
-        prompt = self.path / "developer.md"
+        prompt = self.path / "developer/prompt.md"
+        prompt.parent.mkdir()
         prompt.write_text("Existing guidance\n")
-        memory = self.path / "developer.memory.md"
+        memory = self.path / "developer/memory/known-facts.md"
+        memory.parent.mkdir()
         memory.write_text("Known facts\n")
-        git(self.path, "add", "developer.md", "developer.memory.md")
+        git(self.path, "add", "developer/prompt.md", "developer/memory/known-facts.md")
         git(self.path, "commit", "-m", "Record my developer prompt")
         old = workprompts.prompt_commit(self.path)
         prompt.write_text("Uncommitted operator edits\n")
         operator = self.path / "operator-notes.txt"
         operator.write_text("Staged separately\n")
         git(self.path, "add", operator.name)
-        with self.assertRaisesRegex(ValueError, "local or staged changes"):
-            workprompts.initialize(self.path)
-        self.assertEqual("Uncommitted operator edits\n", prompt.read_text())
-        prompt.write_text("Existing guidance\n")
         workprompts.initialize(self.path)
-        self.assertEqual("Existing guidance\n", workprompts.read_prompt(self.path, "developer", revision=old))
-        self.assertEqual("Existing guidance\n", (self.path / "developer/prompt.md").read_text())
-        self.assertEqual("Known facts\n", (self.path / "developer/memory/legacy-notes.md").read_text())
-        self.assertFalse(prompt.exists())
-        self.assertFalse(memory.exists())
+        self.assertEqual("Existing guidance\n", workprompts.read_prompt(self.path, "developer"))
+        self.assertEqual("Uncommitted operator edits\n", prompt.read_text())
+        self.assertEqual("Known facts\n", memory.read_text())
         self.assertEqual("operator-notes.txt", git(self.path, "diff", "--cached", "--name-only"))
+        self.assertEqual(["architect/prompt.md", "coordinator/prompt.md", "reviewer/prompt.md"],
+                         git(self.path, "diff", "--name-only", old, "HEAD").splitlines())
 
     def test_dirty_and_staged_target_block_without_overwriting_existing_text(self):
         workprompts.initialize(self.path)

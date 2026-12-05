@@ -110,9 +110,6 @@ def read_prompt(path, profile, *, revision=None):
         raise ValueError("The specified project workflow prompts revision is unavailable")
     if entry := _entry(path, revision, name):
         return _read_text(path, name, entry)
-    legacy = f"{profile}.md"
-    if entry := _entry(path, revision, legacy):
-        return _read_text(path, legacy, entry)
     raise ValueError(f"No committed work prompt for {profile} at {revision}")
 
 
@@ -134,9 +131,6 @@ def read_memory(path, profile, revision, *, include_logs=False):
         elif folder + "/" == escalation_dir and (suffix == "md" or suffix == "log" and include_logs):
             escalations.setdefault(slug, {})["summary" if suffix == "md" else "log"] = _read_text(
                 path, name, (mode, oid))
-    legacy = f"{profile}.memory.md"
-    if "legacy-notes" not in facts and (entry := _entry(path, revision, legacy)):
-        facts["legacy-notes"] = _read_text(path, legacy, entry)
     return {"facts": facts, "escalations": {slug: entry for slug, entry in escalations.items() if "summary" in entry}}
 
 
@@ -243,35 +237,7 @@ def default_files(*, templates=None, sandbox_policy=None):
 
 
 def missing_defaults(path, revision, *, sandbox_policy):
-    path = Path(path)
-    missing = [name for name in default_files(sandbox_policy=sandbox_policy) if _entry(path, revision, name) is None]
-    return missing or list(_layout_changes(path, revision))
-
-
-def _layout_changes(path, head):
-    changes = {}
-    for profile in PROFILES:
-        for old, new in ((f"{profile}.md", filename(profile)),
-                         (f"{profile}.memory.md", f"{profile}/memory/legacy-notes.md")):
-            if not (entry := _entry(path, head, old)):
-                continue
-            data = _git(path, "cat-file", "blob", entry[1]).stdout
-            if existing := _entry(path, head, new):
-                if existing[1] != entry[1]:
-                    raise ValueError(f"Both {old} and {new} have different committed contents. Reconcile them before updating")
-            else:
-                changes[new] = data
-            changes[old] = None
-    return changes
-
-
-def migrate_layout(path):
-    path = _checkout(path)
-    with edit_lock(path):
-        head = _head(path)
-        if changes := _layout_changes(path, head):
-            _check_targets(path, head, changes)
-            _commit_prompts(path, head, changes, "Organize project workflow files by profile")
+    return [name for name in default_files(sandbox_policy=sandbox_policy) if _entry(Path(path), revision, name) is None]
 
 
 def initialize(path, *, templates=None, sandbox_policy=None):
@@ -283,13 +249,10 @@ def initialize(path, *, templates=None, sandbox_policy=None):
     path = _checkout(path)
     with edit_lock(path):
         head = _head(path)
-        changes = _layout_changes(path, head)
-        for name, content in defaults.items():
-            if name not in changes and _entry(path, head, name) is None:
-                changes[name] = content
-        if changes:
-            _check_targets(path, head, changes)
-            _commit_prompts(path, head, changes, "Initialize project workflow prompts")
+        missing = {name: content for name, content in defaults.items() if _entry(path, head, name) is None}
+        if missing:
+            _check_targets(path, head, missing)
+            _commit_prompts(path, head, missing, "Initialize project workflow prompts")
     return path
 
 

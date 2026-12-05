@@ -32,7 +32,7 @@ from project import (
     verify_workspace_registration, write_runtime_text,
 )
 from template_guard import protect_if_deployed
-from workprompts import migrate_layout, prompt_commit, read_prompt, register as register_workprompts
+from workprompts import prompt_commit, read_prompt, register as register_workprompts
 from workprompts import registered_repository
 from workspace_setup import (
     DEPLOYMENT_NAMES, ORIGIN_REFS, TEMPLATE_NAME, WORKPROMPTS_NAME, branch_name, clone_workspace, clone_workprompts,
@@ -512,7 +512,7 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, 
                   or not {"developer", "reviewer"}.issubset(existing_profiles(home))):
                 raise ValueError(f"No installed standalone workflow at {home}")
             if not legacy:
-                migrate_layout(configure_workprompts(workspace, home))
+                configure_workprompts(workspace, home)
             refresh_workflow(workspace, env)
             launcher = install_root_launcher(workspace, home)
             install_root_launcher(workspace, home, script="update.sh")

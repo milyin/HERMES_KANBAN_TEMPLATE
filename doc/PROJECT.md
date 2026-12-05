@@ -18,8 +18,6 @@ Each role starts a fresh conversation for each scheduled pass or card run. It lo
 
 During normal work, use `hermes_project_memory` to save durable lessons and log new occurrences of open problems. The nightly review updates memory and escalations in one commit per changed profile. It opens an escalation for a recurring problem that calls for operator action and removes the summary and log when there is evidence of resolution. Git retains the history. Inspect Coordinator escalations with `git -C .hermes-kanban-project-workflow log -p -- coordinator/escalate/`.
 
-Installation and updates move legacy `<profile>.md` prompts and `<profile>.memory.md` notes into their new paths in a Git commit. Existing memory moves intact to `<profile>/memory/legacy-notes.md` for the next review to split into named facts. Commit conflicting local edits before updating.
-
 The base profiles, managed skills and card workflow belong to the template. The deployment makes its tracked source files and their directories read-only during normal use. The updater opens the checkout for Git operations and leaves conflicts editable for the operator. File modes protect against ordinary writes. Use the installation branch to review and publish changes to managed workflow files.
 
 ### Edit project settings
