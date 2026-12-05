@@ -34,6 +34,7 @@ SOURCE = Path(__file__).resolve().parent
 CODEX_MODEL_FILE = "default-codex-model"
 NEXT_NETWORK_PROXY = "network-proxy.next.json"
 SESSION_RESTART = "session-restart.json"
+PUBLICATION_EVIDENCE = "publication-evidence.json"
 OPERATOR_COMMENT_AUTHORS = {"dashboard", "desktop", "default", "user", "operator"}
 DESCRIPTION_MODEL = re.compile(r"^model:[ \t]*(\S+)[ \t\r]*$", re.MULTILINE)
 CARD_PATTERN = re.compile(r"t_[0-9a-f]+")
@@ -45,13 +46,15 @@ NETWORK_DENIAL = re.compile(
 PUBLISH_TOOL = {
     "type": "function",
     "name": "github_app_publish",
-    "description": "Publish the tested commits for this Kanban card as GitHub App drafts. "
-                   "Returns the exact draft URLs and head SHAs. Call again to update the same drafts after changes.",
+    "description": "Publish the tested commits and refresh verified test evidence on the same GitHub App drafts. "
+                   "Returns the exact draft URLs and head SHAs after verifying the updates.",
     "inputSchema": {
         "type": "object",
         "properties": {
             "title": {"type": "string", "description": "PR title. Defaults to the card title."},
             "summary": {"type": "string", "description": "Describe the changes and the tests performed."},
+            "verification": {"type": "string", "description": "Test commands and results for the current exact commits."},
+            "artifacts": {"type": "array", "items": {"type": "string"}, "description": "Paths to test receipts relative to the workspace."},
             "verification_checkouts": {"type": "object", "additionalProperties": {"type": "string"},
                                        "description": "Optional component names mapped to relative Git checkout paths."},
         },
@@ -713,7 +716,8 @@ def codex_workspace_context(work):
             instruction += ("Include the specified base commit in each tested PR head. Preserve existing published "
                             "commits when integrating a new base. Commit tested PR changes and leave each checkout clean. "
                             "Call the github_app_publish tool to open or update this card's draft PRs as the project GitHub App. "
-                            "Supply a useful title and summarize your changes and tests. Include the returned URLs in your report.\n")
+                            "Summarize your changes and provide exact-head test commands and results. Use verification and artifacts "
+                            "when the tool exposes those fields. Otherwise include test evidence in summary. Include the returned URLs in your report.\n")
         elif has_pr:
             instruction += "Publish each PR component on its specified head branch and leave the checkouts clean.\n"
         instruction += ("Set top-level pr_url and verification_checkout to null. For each PR component, add a "
@@ -899,13 +903,19 @@ def publish_from_codex(args, directory, work, arguments):
     from publication import publish_candidates
     from roles import retarget_draft, return_to_draft
 
-    if not isinstance(arguments, dict) or set(arguments) - {"title", "summary", "verification_checkouts"}:
-        raise WorkflowError("Supply the PR summary, optional title and optional verification checkouts")
+    if not isinstance(arguments, dict) or set(arguments) - {"title", "summary", "verification", "artifacts", "verification_checkouts"}:
+        raise WorkflowError("Supply the PR summary and the test evidence for the current candidate")
     title = arguments.get("title", work["title"])
     summary = arguments.get("summary")
+    verification = arguments.get("verification", summary)
+    artifacts = arguments.get("artifacts", [])
     checkouts = arguments.get("verification_checkouts", {})
     if not isinstance(title, str) or not isinstance(summary, str) or not summary.strip() or len(summary) > 60000:
         raise WorkflowError("Supply a GitHub PR title and a concise summary of changes and tests")
+    if not isinstance(verification, str) or not verification.strip() or len(verification) > 60000:
+        raise WorkflowError("Supply the test evidence for the exact current candidate")
+    if not isinstance(artifacts, list) or not all(isinstance(item, str) for item in artifacts):
+        raise WorkflowError("Supply test receipt paths relative to the workspace")
     if not isinstance(checkouts, dict) or any(not isinstance(path, str) for path in checkouts.values()):
         raise WorkflowError("Use component names and relative paths for verification checkouts")
     card, _ = read_card(args)
@@ -926,6 +936,10 @@ def publish_from_codex(args, directory, work, arguments):
     declarations = {name: {"verification_checkout": path} for name, path in checkouts.items()}
     candidates = check_components(work, declarations)
     pending = [item for item in candidates if item["mode"] == "pr" and not item.get("already_merged")]
+    path = directory / "runs" / str(args.run_id) / PUBLICATION_EVIDENCE
+    evidence = {"summary": summary, "verification": verification,
+                "artifacts": safe_artifacts(Path(work["cwd"]), artifacts)}
+    save(path, {**evidence, "metadata": {"workspace": work["cwd"], "title": title, "components": candidates}})
     with app_callback():
         for item in pending:
             if url := item["pr_url"]:
@@ -936,12 +950,14 @@ def publish_from_codex(args, directory, work, arguments):
                 if pr["state"] == "OPEN" and not pr["isDraft"]:
                     return_to_draft(operation)
         receipts = publish_candidates(manifest, pending, args.card, title, body=summary,
+                                      verification=arguments.get("verification"),
                                       stack_verifier=stack_verifier) if pending else []
     urls = {item["name"]: item["pr_url"] for item in receipts}
     expected = [{**item, "pr_url": urls[item["name"]]} if item["name"] in urls else item for item in candidates]
     verified = check_components(work, {}, expected=expected)
     work = save_verified_components(work, verified)
     save(directory / "work.json", work)
+    save(path, {**evidence, "metadata": {"workspace": work["cwd"], "title": title, "components": verified}})
     return work, verified
 
 

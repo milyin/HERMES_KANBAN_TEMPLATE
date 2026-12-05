@@ -43,6 +43,7 @@ ROLE_ACTIONS = {
         "clear-escalation": "CARD.",
         "dispatch": "[--max N]. Dispatch existing eligible work.",
         "evidence-only": "CARD DRAFT_URL EXACT_HEAD. Queue tests of a linked draft using the saved dependency pins and a read-only checkout.",
+        "repair-publication": "CARD RUN_ID. Restore saved test evidence on the already-published App draft and route it to independent review.",
         "restart-session": "CARD REASON. Queue a fresh Codex session for a settled Developer card. Give the observed failure and why a fresh session will help.",
         "resume-stack": "CARD. Resume an interim accepted stack when its predecessor has merged.",
         "merge": "CARD PR_URL --method merge|squash|rebase.",
@@ -120,6 +121,30 @@ def requeue_session_restart(verification):
             if not evidence or hold != "active_pr":
                 result["dispatch_hold"] = hold
         return result
+
+
+def review_repaired_publication(verification):
+    from hermes_cli import kanban_db as board, kanban_db_connect
+
+    card = verification["card"]
+    with kanban_db_connect.connect_closing(db_path=Path(verification["database"])) as conn:
+        task = board.get_task(conn, card)
+        run = board.latest_run(conn, card)
+        if (task is None or task.assignee != "developer" or task.current_run_id or task.claim_lock
+                or run is None or run.id != verification["run_id"] or run.profile != "developer" or not run.ended_at):
+            raise ValueError("The card changed before the repaired publication could enter Review")
+        if task.status == "blocked":
+            board.unblock_task(conn, card)
+        elif task.status == "triage":
+            board.specify_triage_task(conn, card)
+        ok, reason = board.request_review(conn, card, reviewer="reviewer", summary=verification["summary"],
+                                          metadata=verification["metadata"], with_reason=True)
+        if not ok:
+            raise ValueError(f"Draft evidence repaired. Hermes held the Review handoff: {reason}")
+        current = board.get_task(conn, card)
+        if current.status != "review" or current.assignee != "reviewer":
+            raise ValueError("Hermes did not confirm the repaired Review handoff")
+    return {"status": "review", "card": card, "pull_requests": verification["metadata"]["pull_requests"]}
 
 
 def register(context):
@@ -264,6 +289,11 @@ def register(context):
                     or action == "evidence-only" and result.get("status") == "evidence_pending"):
                 try:
                     result = requeue_session_restart(result)
+                except (ValueError, sqlite3.Error) as error:
+                    result = {"status": "blocked", "reason": str(error)}
+            if action == "repair-publication" and result.get("status") == "repair_review_pending":
+                try:
+                    result = review_repaired_publication(result)
                 except (ValueError, sqlite3.Error) as error:
                     result = {"status": "blocked", "reason": str(error)}
             return json.dumps(result, ensure_ascii=False)

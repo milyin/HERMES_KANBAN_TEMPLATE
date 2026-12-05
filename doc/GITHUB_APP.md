@@ -39,8 +39,8 @@ The check requests a short-lived installation token with Contents and Pull reque
 
 ## Draft pull requests
 
-After testing and committing, Codex calls `github_app_publish` with a summary and an optional title. The tool uses the card’s component plan, checks the approved repositories and bases, and pushes the clean, tested heads to `kanban/CARD_ID`. It returns the verified draft URLs and head SHAs in the same run. The Developer then hands the verified result directly to the Reviewer in Kanban.
+After testing and committing, Codex calls `github_app_publish` with a summary, verification details, and any test receipt paths. The tool checks the card’s repositories and bases, publishes the clean commits to `kanban/CARD_ID`, and writes a managed verification section for the exact head on each draft. It preserves description text outside that section and confirms the head and description on GitHub before returning success. The Developer hands the verified result to the Reviewer in Kanban.
 
 The publication callback also works when Hermes runs the launcher from the Developer’s background terminal. The App signing key and tokens stay in the helper, and board updates use the Developer’s native Kanban handoff.
 
-If a push succeeds but draft creation is interrupted, Codex can call the same tool again. The tool reuses the card’s verified draft and keeps the existing PR during review rework. Review completion makes the accepted heads ready for the human operator.
+If a push succeeds but draft creation or the evidence update is interrupted, Codex can call the same tool again. The tool reuses the verified draft and skips the push when the exact head is already live. For a settled run with a saved test receipt, the Coordinator can use `repair-publication CARD RUN_ID` to refresh only the description evidence and request Review. Review completion makes the accepted heads ready for the human operator.

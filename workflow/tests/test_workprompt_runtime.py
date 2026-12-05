@@ -25,6 +25,24 @@ import workprompts
 
 @unittest.skipUnless(os.environ.get("TEST_HERMES_PROJECT_CLI") == "1", "requires native Hermes")
 class KanbanConflictReopenTest(unittest.TestCase):
+    def test_repaired_publication_reaches_native_review_from_triage(self):
+        from hermes_cli import kanban_db as board, kanban_db_connect
+
+        with tempfile.TemporaryDirectory() as area, patch.dict(os.environ, {"HERMES_HOME": area}):
+            path = Path(area) / "kanban.db"
+            with kanban_db_connect.connect_closing(db_path=path) as connection:
+                card = board.create_task(connection, title="Published draft", assignee="developer")
+                run = board.claim_task(connection, card).current_run_id
+                self.assertTrue(board.block_task(connection, card, kind="capability", expected_run_id=run))
+                connection.execute("UPDATE tasks SET status = 'triage' WHERE id = ?", (card,))
+                pull = {"pr_url": "https://github.com/example/project/pull/42", "head_sha": "a" * 40}
+                verification = {"card": card, "run_id": run, "database": str(path), "summary": "Repaired receipts",
+                                "metadata": {"publication_repair_run": run, "pull_requests": [pull]}}
+                self.assertEqual("review", role_plugin.review_repaired_publication(verification)["status"])
+                task = board.get_task(connection, card)
+                self.assertEqual(("review", "reviewer"), (task.status, task.assignee))
+                self.assertEqual("review_requested", board.latest_run(connection, card).outcome)
+
     def test_evidence_dispatch_cli_uses_the_deployment_default_profile(self):
         with tempfile.TemporaryDirectory() as area:
             env = {**os.environ, "HERMES_HOME": area, "HERMES_KANBAN_HOME": area,
