@@ -12,7 +12,7 @@ import unicodedata
 
 WORKFLOW_FILES = (
     "codex_session.py", "repository.py", "kanban.py", "github_app.py", "roles.py", "role_evidence.py",
-    "publication.py", "references.py", "components.py", "worker_sandbox.py",
+    "publication.py", "references.py", "components.py", "worker_sandbox.py", "evidence_only.py",
 )
 PROJECT_FILES = ("project.py", "project_policy.py", "workprompts.py")
 RETIRED_BUILTINS = {"wiki_reports.py": "workflow/wiki_reports.py"}

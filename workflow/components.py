@@ -132,7 +132,7 @@ def prepare_component(workspace, plan, card_id, *, project, record, stack_base=N
         push_branch = published["headRefName"]
     base = published["baseRefName"] if published else branch
     authorized_base = stack_base["branch"] if stack_base else plan["approved_base"]
-    if authorized_base and base != authorized_base:
+    if plan["mode"] == "pr" and authorized_base and base != authorized_base:
         raise WorkflowError(f"Component {name} must target approved base {authorized_base}")
 
     checkout.parent.mkdir(parents=True, exist_ok=True)
@@ -163,7 +163,12 @@ def prepare_component(workspace, plan, card_id, *, project, record, stack_base=N
             try:
                 revision = git(staged, "rev-parse", "--verify", f"{start}^{{commit}}")
             except WorkflowError:
-                git(staged, "fetch", "--no-tags", "--", plan["source"] or "origin", start)
+                try:
+                    git(staged, "fetch", "--no-tags", "--", "origin", start)
+                except WorkflowError:
+                    if not plan["source"]:
+                        raise
+                    git(staged, "fetch", "--no-tags", "--", plan["source"], start)
                 revision = git(staged, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
             if revision != start:
                 raise WorkflowError(f"Component {name} cannot resolve read-only revision {start}")

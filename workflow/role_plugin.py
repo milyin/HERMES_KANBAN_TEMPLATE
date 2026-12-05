@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import sys
 
 
 NAME = "hermes_kanban_role"
@@ -41,6 +42,7 @@ ROLE_ACTIONS = {
         "escalate": "CARD QUESTION RECOMMENDATION AFTER_REPLY.",
         "clear-escalation": "CARD.",
         "dispatch": "[--max N]. Dispatch existing eligible work.",
+        "evidence-only": "CARD DRAFT_URL EXACT_HEAD. Queue tests of a linked draft using the saved dependency pins and a read-only checkout.",
         "restart-session": "CARD REASON. Queue a fresh Codex session for a settled Developer card. Give the observed failure and why a fresh session will help.",
         "resume-stack": "CARD. Resume an interim accepted stack when its predecessor has merged.",
         "merge": "CARD PR_URL --method merge|squash|rebase.",
@@ -89,6 +91,7 @@ def requeue_session_restart(verification):
     from hermes_cli.kanban_db_dispatch import check_respawn_guard
 
     card = verification["card"]
+    evidence = verification.get("status") == "evidence_pending"
     with kanban_db_connect.connect_closing(db_path=Path(verification["database"])) as conn:
         task = board.get_task(conn, card)
         run = board.latest_run(conn, card)
@@ -105,12 +108,17 @@ def requeue_session_restart(verification):
         if current is None or current.status not in {"ready", "todo"} or current.assignee != "developer":
             raise ValueError("Hermes could not return the card to the Developer’s dispatch queue")
         if moved or verification["first_request"]:
-            board.add_comment(conn, card, "coordinator", f"Recovering the Codex session for run {run.id}. "
-                              f"{verification['reason']}\n\nStart a fresh session using the saved plan, checkout, and evidence.")
-        result = {"status": current.status, "card": card, "codex_session": "restart",
-                  "previous_thread_id": verification["thread_id"]}
+            note = verification["reason"] if evidence else (f"Recovering the Codex session for run {run.id}. "
+                   f"{verification['reason']}\n\nStart a fresh session using the saved plan, checkout, and evidence.")
+            board.add_comment(conn, card, "coordinator", note)
+        result = {"status": current.status, "card": card}
+        if evidence:
+            result["run_mode"] = "evidence-only"
+        else:
+            result.update(codex_session="restart", previous_thread_id=verification["thread_id"])
         if current.status == "ready" and (hold := check_respawn_guard(conn, card, lane="ready")):
-            result["dispatch_hold"] = hold
+            if not evidence or hold != "active_pr":
+                result["dispatch_hold"] = hold
         return result
 
 
@@ -127,7 +135,8 @@ def register(context):
     def run_json(argv, *, data=None, timeout=360):
         source = {"stdin": subprocess.DEVNULL} if data is None else {"input": json.dumps(data, ensure_ascii=False)}
         try:
-            result = subprocess.run(argv, cwd=home, **source, capture_output=True, text=True, timeout=timeout)
+            options = {"env": {**os.environ, "HERMES_KANBAN_NATIVE_PYTHON": sys.executable}} if role == "coordinator" else {}
+            result = subprocess.run(argv, cwd=home, **source, **options, capture_output=True, text=True, timeout=timeout)
             return json.loads(result.stdout)
         except (ValueError, OSError, subprocess.SubprocessError):
             return {"status": "blocked", "reason": "The workflow operation did not return valid JSON"}
@@ -204,6 +213,12 @@ def register(context):
                 return
             except (OSError, ValueError):
                 return {"action": "block", "message": "Could not read the Developer's saved handoff"}
+            if draft := saved.get("metadata", {}).get("evidence_draft"):
+                metadata = arguments.get("metadata") or {}
+                if (metadata.get("evidence_draft") != draft or metadata.get("pull_requests") or metadata.get("pr_url")
+                        or not metadata.get("artifact_attachment_ids")):
+                    return {"action": "block", "message": "Carry the exact evidence_draft and attached test receipts into Review. "
+                            "Leave publication metadata empty for an evidence-only run."}
             writeback = saved.get("references_writeback", {})
             if writeback.get("status") not in {"pending", "failed"}:
                 return
@@ -245,7 +260,8 @@ def register(context):
                     result = reopen_conflicted_card(result)
                 except (ValueError, sqlite3.Error) as error:
                     result = {"status": "blocked", "reason": str(error)}
-            if action == "restart-session" and result.get("status") == "restart_pending":
+            if (action == "restart-session" and result.get("status") == "restart_pending"
+                    or action == "evidence-only" and result.get("status") == "evidence_pending"):
                 try:
                     result = requeue_session_restart(result)
                 except (ValueError, sqlite3.Error) as error:

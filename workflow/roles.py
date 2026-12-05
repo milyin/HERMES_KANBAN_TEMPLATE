@@ -18,7 +18,7 @@ from websockets.exceptions import WebSocketException
 
 from codex_session import WorkflowError
 from kanban import (CARD_PATTERN, SESSION_RESTART, card_dir, emit, hermes_home, load, lock,
-                    pending_session_restart, references_db, save, saved_thread, workprompt_context,
+                    pending_session_restart, read_intake, references_db, save, saved_thread, workprompt_context,
                     workprompt_repository, workprompt_snapshot)
 from references import add_references
 from repository import PR_PATTERN, command, git, github_repo
@@ -39,7 +39,8 @@ ARCHITECT = {"project", "document", "list", "show", "github",
              "comment", "create"}
 COORDINATOR = {"project", "document", "list", "show", "github", "attachments",
                "comment", "assign", "edit", "link", "specify", "promote", "schedule", "unblock", "reopen-review",
-               "escalate", "clear-escalation", "dispatch", "restart-session", "resume-stack", "merge", "rework-conflict", "archive"}
+               "escalate", "clear-escalation", "dispatch", "evidence-only", "restart-session", "resume-stack", "merge",
+               "rework-conflict", "archive"}
 OPERATOR_PUBLICATION_ACTIONS = {"publish", "ready", "draft", "retarget"}
 STACK_REVIEW_ACCEPTED = "Stack accepted for final-base retargeting"
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -153,11 +154,22 @@ def pull_request(url):
 
 
 def dispatcher(args):
+    from evidence_only import REQUEST_FILE
+    from project import environment
+
     with lock(hermes_home() / "kanban-workflow" / "dispatch.lock"):
         if command(["hermes", "-p", "default", "config", "get", "kanban.dispatch_in_gateway", "--json"],
                    env={**os.environ, "HERMES_HOME": str(hermes_home())}) != "false":
             raise WorkflowError("Disable gateway Kanban dispatch and restart the gateway before dispatch")
-        return {"status": "dispatched", "dispatch": json.loads(kanban("dispatch", "--max", str(args.max), "--json"))}
+        native_python = os.environ.get("HERMES_KANBAN_NATIVE_PYTHON")
+        cards = hermes_home() / "kanban-workflow" / "cards"
+        if native_python and any(cards.glob(f"*/*/{REQUEST_FILE}")):
+            script = Path(__file__).with_name("evidence_only.py")
+            output = command([native_python, "-B", str(script), policy()["board"], str(args.max)],
+                             env=environment(workspace()))
+        else:
+            output = kanban("dispatch", "--max", str(args.max), "--json")
+        return {"status": "dispatched", "dispatch": json.loads(output)}
 
 
 def completion_event(card):
@@ -731,6 +743,48 @@ def board_action(args):
     return show(args.card)["task"]
 
 
+def queue_evidence(args):
+    from evidence_only import REQUEST_FILE, load_request, pin_request
+
+    manifest = policy()
+    if manifest.get("mode") == "repository":
+        raise WorkflowError("Evidence-only dispatch requires an approved project component plan")
+    scope = SimpleNamespace(card=args.card, board=manifest["board"])
+    directory = card_dir(scope)
+    with lock(directory / "run.lock", blocking=False) as lease:
+        if lease is None:
+            raise WorkflowError("Wait for the current card launcher to finish")
+        card = show(args.card)
+        task = card["task"]
+        latest = max(card["runs"], key=lambda run: run["id"], default={})
+        if (task["assignee"] != "developer" or task.get("current_run_id") or task.get("claim_lock")
+                or task["status"] not in {"blocked", "triage", "ready", "todo"} or not task.get("workspace_path")
+                or latest.get("profile") != "developer" or not latest.get("ended_at")):
+            raise WorkflowError("Evidence-only dispatch requires a settled Developer card and saved worktree")
+        run = latest["id"]
+        previous = load_request(directory)
+        intake_id = run
+        path = directory / "runs" / str(run) / "intake.json"
+        if previous and "deliverable" not in load(path, {}):
+            intake_id = previous["intake_run"]
+            path = directory / "runs" / str(intake_id) / "intake.json"
+        intake = read_intake(path)
+        if "components" not in intake:
+            from kanban import component_specs
+
+            intake["components"] = component_specs(intake, manifest)
+        request = pin_request(card, args.url, args.head, manifest, intake, load(directory / "work.json", {}))
+        request.update(board=scope.board, card=args.card, after_run=run, workspace=task["workspace_path"], intake_run=intake_id)
+        database = references_db(scope)
+        changed = previous != request
+        if changed:
+            save(directory / REQUEST_FILE, request)
+        match = PR_PATTERN.fullmatch(args.url)
+        return {"status": "evidence_pending", "card": args.card, "run_id": run, "outcome": latest["outcome"],
+                "database": str(database), "first_request": changed,
+                "reason": f"Test-only continuation for {match[1]}#{match[2]} at {args.head}."}
+
+
 def restart_session(args):
     reason = PR_PATTERN.sub(r"\1#\2", " ".join(args.reason.split()))
     if not reason:
@@ -1011,7 +1065,8 @@ def parser():
         p = sub.add_parser(action, allow_abbrev=False)
         if action in {"show", "attachments", "comment", "assign", "edit", "link", "specify", "promote",
                       "schedule", "unblock", "reopen-review", "escalate", "clear-escalation", "publish", "ready",
-                      "draft", "retarget", "merge", "rework-conflict", "archive", "restart-session", "resume-stack", "finish-review"}:
+                      "draft", "retarget", "merge", "rework-conflict", "archive", "restart-session", "resume-stack",
+                      "finish-review", "evidence-only"}:
             p.add_argument("card", type=card_id)
         if action == "list":
             p.add_argument("--archived", action="store_true")
@@ -1046,6 +1101,9 @@ def parser():
             p.add_argument("--max", type=positive, default=1)
         elif action in {"publish", "finish-review"}:
             p.add_argument("run_id", type=positive)
+        elif action == "evidence-only":
+            p.add_argument("url")
+            p.add_argument("head")
         elif action in {"ready", "draft", "retarget", "merge", "rework-conflict"}:
             p.add_argument("url")
             if action == "merge":
@@ -1085,6 +1143,8 @@ def perform(args):
         return escalate(args)
     if action == "dispatch":
         return dispatcher(args)
+    if action == "evidence-only":
+        return queue_evidence(args)
     if action == "publish":
         return publish(args)
     if action == "restart-session":
