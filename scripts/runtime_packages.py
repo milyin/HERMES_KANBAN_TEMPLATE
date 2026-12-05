@@ -11,7 +11,7 @@ import unicodedata
 
 
 WORKFLOW_FILES = (
-    "codex_session.py", "repository.py", "kanban.py", "github_app.py", "roles.py", "role_evidence.py",
+    "codex_runner.py", "codex_session.py", "repository.py", "kanban.py", "github_app.py", "roles.py", "role_evidence.py",
     "publication.py", "references.py", "components.py", "worker_sandbox.py", "worker_github.py", "evidence_only.py",
 )
 PROJECT_FILES = ("project.py", "project_policy.py", "workprompts.py")
@@ -27,7 +27,7 @@ OWNERSHIP_FILE = Path("kanban-workflow/runtime-packages.json")
 BUILTINS = {**{name: f"workflow/{name}" for name in WORKFLOW_FILES},
             **{name: f"scripts/{name}" for name in PROJECT_FILES}, **RETIRED_BUILTINS}
 SKILL_ROOTS = {role: Path(f"profiles/{role}/skills/hermes-kanban-{role}") for role in ROLES}
-RETIRED_SKILLS = {"architect", "coordinator"}  # Keep the old paths in the ownership map so updates can remove them.
+RETIRED_SKILLS = {"architect", "coordinator", "developer"}
 
 
 def ignored(name):

@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-import kanban
+import codex_runner
 import workprompts
 from codex_session import WorkflowError, server_command
 from worker_sandbox import DEFAULT_POLICY, launch_configuration, validate_policy
@@ -55,21 +55,21 @@ class WorkerSandboxTest(unittest.TestCase):
         with TemporaryDirectory() as folder:
             root = Path(folder).resolve()
             home = root / ".hermes-local"
-            with patch.object(kanban, "hermes_home", return_value=home):
-                self.assertIsNone(kanban.worker_sandbox_policy())
+            with patch.object(codex_runner, "hermes_home", return_value=home):
+                self.assertIsNone(codex_runner.worker_sandbox_policy())
                 checkout = workprompts.initialize(root / ".hermes-kanban-project-workflow")
                 workprompts.register(home, checkout)
-                self.assertEqual(DEFAULT_POLICY, kanban.worker_sandbox_policy())
+                self.assertEqual(DEFAULT_POLICY, codex_runner.worker_sandbox_policy())
 
                 path = checkout / "codex-sandbox.yaml"
                 custom = {**DEFAULT_POLICY, "filesystem": "read-only"}
                 path.write_text(json.dumps(custom))
-                self.assertEqual(custom, kanban.worker_sandbox_policy())
+                self.assertEqual(custom, codex_runner.worker_sandbox_policy())
                 path.write_text(json.dumps({**custom, "filesystem": "unsupported"}))
                 with self.assertRaisesRegex(ValueError, "codex-sandbox.yaml"):
-                    kanban.worker_sandbox_policy()
+                    codex_runner.worker_sandbox_policy()
                 path.unlink()
-                self.assertEqual(DEFAULT_POLICY, kanban.worker_sandbox_policy())
+                self.assertEqual(DEFAULT_POLICY, codex_runner.worker_sandbox_policy())
 
     def test_unbound_runtime_with_app_key_uses_explicit_safe_default(self):
         with TemporaryDirectory() as folder:
@@ -77,8 +77,8 @@ class WorkerSandboxTest(unittest.TestCase):
             key = home / "kanban-workflow/credentials/github-app.pem"
             key.parent.mkdir(parents=True)
             key.write_bytes(b"non-secret fixture")
-            with patch.object(kanban, "hermes_home", return_value=home):
-                self.assertEqual(DEFAULT_POLICY, kanban.worker_sandbox_policy())
+            with patch.object(codex_runner, "hermes_home", return_value=home):
+                self.assertEqual(DEFAULT_POLICY, codex_runner.worker_sandbox_policy())
 
     def test_worker_refuses_different_effective_profile_before_starting_a_turn(self):
         with TemporaryDirectory() as folder, patch.dict(os.environ, {"GH_TOKEN": "fixture"}):
@@ -87,10 +87,10 @@ class WorkerSandboxTest(unittest.TestCase):
             expected, overrides = launch_configuration(DEFAULT_POLICY, home, workspace)
             lease = Mock()
             client = Mock(permission_profile="previous-profile")
-            with patch.object(kanban, "hermes_home", return_value=home), \
-                    patch.object(kanban, "app_server", return_value=nullcontext((client, None))) as server:
+            with patch.object(codex_runner, "hermes_home", return_value=home), \
+                    patch.object(codex_runner, "app_server", return_value=nullcontext((client, None))) as server:
                 with self.assertRaisesRegex(WorkflowError, "configured sandbox profile"):
-                    kanban.run_codex(home, 1, {"cwd": str(workspace)}, "instruction", "model", home / "log", lease,
+                    codex_runner.run_codex(home, 1, {"cwd": str(workspace)}, "instruction", "model", home / "log", lease,
                                     sandbox=DEFAULT_POLICY)
                 self.assertEqual(overrides, server.call_args.kwargs["config_overrides"])
                 self.assertNotIn("GH_TOKEN", server.call_args.args[1])
@@ -101,8 +101,8 @@ class WorkerSandboxTest(unittest.TestCase):
         denied = '{"status":"blocked","host":"example.org","reason":"not_allowed","decision":"deny"}'
         with TemporaryDirectory() as folder:
             repo = Path(folder).resolve()
-            with patch.object(kanban, "workprompt_repository", return_value=repo):
-                block = kanban.allowlist_block(repo / "app.log", denied, sandbox=DEFAULT_POLICY)
+            with patch.object(codex_runner, "workprompt_repository", return_value=repo):
+                block = codex_runner.allowlist_block(repo / "app.log", denied, sandbox=DEFAULT_POLICY)
             self.assertEqual(["example.org"], block["allowlist_hosts"])
             self.assertIn(str(repo / "codex-sandbox.yaml"), block["reason"])
             self.assertIn("commit the change", block["reason"])

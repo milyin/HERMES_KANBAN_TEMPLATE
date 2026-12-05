@@ -23,36 +23,23 @@ The developer uses its configured Hermes model to manage Codex. When launching a
 
 In a standalone deployment, the operator creates a free-form card in the Kanban dashboard or CLI and assigns a developer. The developer reads the card and checks that it contains a clear task or issue link and enough context to act. Repository work needs an identifiable repository and branch. For a GitHub issue card, the developer identifies the repository from the issue path and checks its default branch if the card gives no starting branch. If the card asks to update a PR, the developer verifies the PR and its actual head repository and branch, including forks. If anything essential is missing, ambiguous, or conflicting, the developer blocks the card with a specific question before starting Codex. The operator can clarify the card and unblock it.
 
-Use the native Hermes worktree when the card has one. Otherwise, use the Hermes scratch directory and clone the repository there if needed. Hermes owns workspace cleanup. Store Codex session state outside the workspace and preserve deliverables as card attachments or durable links before completion.
+The Developer runs `codex_runner.py run CARD_ID RUN_ID --instruction-file TASK_FILE`, with the task and relevant excerpts in a Markdown file. Describe the expected work and any existing PR, required base, or predecessor in that file. Hermes owns the card's workspace and its cleanup. Codex prepares any additional checkouts inside that workspace and preserves deliverables as card attachments or durable links.
+
+Codex returns its summary, test results, and a list of published PR URLs. A local deliverable has an empty list. The launcher checks each reported link against GitHub and records its published head. For a native worktree, it also compares the PR head with the card's checkout. The effective input and run results stay in the card's local run directory.
 
 ## Manifest-based multi-repository work
 
-The Architect creates unassigned Triage cards from the profile that owns the Hermes project registry. The board and cards are shared. Workers receive the card's resolved workspace. The Coordinator resolves stalled work and handles final merges. The cron proxy applies quota policy to scheduled runs that enable the check. Cards can combine PR-producing repositories and pinned, read-only consumer checkouts in the same test run. Record the tested revisions separately for each repository.
+An approved project can span several repositories. Codex uses the task and project guidance to choose the checkouts and publishes PRs using the project's approved bases. When a GitHub App is configured, the launcher supplies authentication from the App's configured repository list, scoped to the project's PR repositories or the native board repository.
 
-The project workspace checkout contains the governing documents. A card's component checkouts are separate from the operator's working trees. Preserve the sibling directory layout for builds that use relative dependencies, and retain artifacts with the card. A multi-repository card must account for each required PR and every tested read-only revision in its handoff.
-
-For example, one card can change a generator and run a binding compatibility test in a pinned SDK. The Developer supplies the launcher with a component list like the following. Substitute the actual GitHub repository names, approved base, and tested SDK commit.
-
-```json
-{
-  "instruction": "Implement the generator change and run the SDK compatibility suite against it.",
-  "deliverable": "pr",
-  "components": [
-    {"name": "generator", "mode": "pr", "repository": "example/generator", "branch": "main"},
-    {"name": "sdk", "mode": "read_only", "repository": "example/sdk", "revision": "0123456789abcdef0123456789abcdef01234567"}
-  ]
-}
-```
-
-When the SDK also requires a change, declare it as a second PR component. The review handoff must cover both published PR heads. A local investigation can use `"deliverable": "other"` and read-only components.
+The Reviewer uses the checkouts from the handoff or checks out the published PR heads. Include each PR and the relevant test receipts in the handoff.
 
 ## Codex session and operator access
 
-The launcher starts a Codex app server on a private Unix socket for each Developer run and reopens the card’s saved thread when it exists. The Developer selects verbatim excerpts from the task, governing documents, and feedback. A resumed turn receives only new or changed excerpts and any updated checkout instructions. Codex implements, verifies, and publishes the work, then returns the evidence to the Developer for the Kanban handoff.
+The launcher starts a Codex app server on a private Unix socket for each Developer run and reopens the card’s saved thread when it exists. The Developer selects verbatim excerpts from the task, governing documents, and feedback. For ordinary rework and session recovery, the launcher reuses the saved plan when the Developer supplies only a Markdown instruction file. A resumed turn receives only new or changed excerpts and any updated checkout instructions. Codex implements, verifies, and publishes the work, then returns the evidence to the Developer for the Kanban handoff.
 
 The Coordinator diagnoses stalled runs using card and launcher evidence. It corrects verified configuration problems within project authority, retries temporary failures once the cause has cleared, and uses `hermes_restart_codex_session` when a fresh Developer session can resolve the failure. The Developer supplies the relevant task context, keeps the saved plan and checkout, and verifies the exact candidate before publishing to any existing draft. The original thread and run evidence remain available for inspection.
 
-The card shows one **Codex session** command. For a project installation, run `./session.sh CARD_ID` from the installation directory. It uses the bound board by default and accepts `--board BOARD`. It connects to the live server when available and resumes the latest saved thread once the worker releases the card lock. After workspace cleanup, the saved conversation opens read-only.
+To open a card’s Codex session, run `./session.sh CARD_ID` from the installation directory. It uses the bound board by default and accepts `--board BOARD`. It connects to the live server when available and resumes the latest saved thread once the worker releases the card lock. After workspace cleanup, the saved conversation opens read-only.
 
 A live connection lets the operator watch, steer, or continue the conversation in the same thread. The launcher delays the handoff until the operator has disconnected and all active turns have finished. It then closes the server before verifying the result. On cancellation the launcher interrupts the active turn. A supervisor stops the Codex process group when the launcher exits, including after a crash, and holds the card lock through cleanup.
 
@@ -64,7 +51,7 @@ In a project deployment, Codex uses ordinary `git` and `gh` commands to open or 
 
 A coordinator merge requires authorization for the repository and final branch, current human approval for the exact reviewed head, mergeability and passing checks. A verified merge conflict on a Done card can be returned to its Developer with `rework-conflict`. After merge, the Coordinator verifies that each accepted PR landed on its intended final branch before archiving the card. An operator merge follows the same archive reconciliation. Genuinely local deliverables can finish at review with their evidence attached.
 
-If publication succeeds but References writeback fails, retry the native review handoff using the saved result. The operator’s `references` command can also restore the links from that result. Preserve the existing card body, operator edits, session command and run evidence.
+If publication succeeds but References writeback fails, retry the native review handoff using the saved result. The operator’s `references` command can also restore the links from that result. Preserve the existing card body, operator edits, and run evidence.
 
 For standalone deployments, the launcher returns the final evidence and relevant decisions from the operator’s conversation to the developer. The developer summarizes them in `kanban_request_review` with `reviewer="reviewer"`. For a PR, the launcher verifies the open PR and its final head commit and reports CI status for that revision. Pending CI is recorded in the handoff. For other tasks, the handoff identifies the deliverable and how to verify it. If the requested result is missing or intended changes exist only locally, the developer blocks with a concrete reason.
 
@@ -78,11 +65,9 @@ The reviewer checks the final deliverable and evidence. An open PR must be merge
 
 ### Temporary PR bases
 
-A project PR component can name its directly linked predecessor with `stack_parent`. For a new PR, set `branch` to `kanban/PREDECESSOR_CARD_ID`. The predecessor must have completed independent review on the same board. Its PR must still be open in the same repository at the exact head approved on the card. The host rechecks that evidence before publishing. The dependent PR stays draft while it targets the predecessor.
+For a stacked PR, include the predecessor in the task and have Codex use `kanban/PREDECESSOR_CARD_ID` as the base. The launcher verifies that the predecessor is a direct dependency with an independently reviewed PR and checks that the child head contains the verified predecessor commit.
 
-The reviewer may record interim findings on the dependent card. Once it is otherwise acceptable, block it for final retargeting so Hermes keeps the checkout. For an otherwise acceptable stacked draft, the Reviewer blocks with a reason starting with `Stack accepted for final-base retargeting`. After the predecessor merges, the Coordinator uses `resume-stack CARD` to return the blocked card to the Developer. A card whose restored lane or assignee is inconsistent needs operator routing before dispatch.
-
-Keep the same component entries in the next intake. Remove `stack_parent` from the retargeted component, set `pr` to the existing child PR URL, and set `branch` to null or its current head branch. The launcher checks that the predecessor’s recorded merge commit is in the final branch and resumes the saved checkout. Codex integrates and tests the final base, then retargets the same draft with `gh` and pushes its tested head. The Developer requests fresh independent review.
+The Reviewer may record interim findings on the dependent card. Once it is otherwise acceptable, block it for final retargeting so Hermes keeps the checkout. After the predecessor merges, the Coordinator returns the blocked card to the Developer. Ask Codex to integrate the final base, retarget the existing draft, and report its URL. The launcher verifies the predecessor merge before the Developer requests a fresh review.
 
 ## Installation and updates
 

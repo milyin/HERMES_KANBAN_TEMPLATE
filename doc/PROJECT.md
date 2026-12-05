@@ -180,7 +180,7 @@ git -C .hermes-kanban-workflow push origin HEAD
 
 `update` refreshes the installed workflow and distribution-owned role files. It preserves profile memory, local settings, credentials, the project registry, checkouts, and card history. Use `init` to create missing profiles or register added folders.
 
-On Hermes versions with `curator lock`, the installer locks the template skills `hermes-kanban-developer` and `hermes-kanban-reviewer` in their respective profiles. Hermes keeps these skills readable while preventing agent edits and curator archival. The installer can refresh them and leaves already locked skills' usage records intact. On older Hermes versions, installation completes with a message. Upgrade Hermes and rerun the installer to enable the locks.
+On Hermes versions with `curator lock`, the installer locks the template skill `hermes-kanban-reviewer` in the Reviewer profile. Hermes keeps the skill readable while preventing agent edits and curator archival. The installer can refresh it and preserves its usage records. On older Hermes versions, installation completes with a message. Upgrade Hermes and rerun the installer to enable the locks.
 
 To refresh an older standalone deployment, point the new template at its original checkout, for example `./install.sh update ../old-kanban-checkout`. This preserves the existing home, board, and saved session paths and installs missing role definitions. Project-bound planning and orchestration require a workspace manifest and project initialization. A new workspace installed alongside an older deployment starts with its own board and sessions. Keep using the original installation for its in-flight cards until their handoffs are complete.
 

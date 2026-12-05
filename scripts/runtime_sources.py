@@ -261,7 +261,8 @@ def _capture_tree(changes, template, root, source, destination, entries, other_e
 def _capture_changes(template, home, baseline, *, also_installed=None):
     entries = _source_entries(template, baseline)
     other_entries = _source_entries(template, also_installed) if also_installed and also_installed != baseline else None
-    launcher = shlex.join([str(home / "workflow-venv/bin/python"), str(home / "kanban-workflow/kanban.py")]).encode()
+    legacy_launcher = shlex.join([str(home / "workflow-venv/bin/python"),
+                                  str(home / "kanban-workflow/kanban.py")]).encode()
     changes = {}
     try:
         root = os.open(home, DIRECTORY)
@@ -297,16 +298,20 @@ def _capture_changes(template, home, baseline, *, also_installed=None):
         for name, installed in _sources(configured):
             if name not in entries:
                 continue
-            expected = {_source_bytes(template, name, entries[name])}
-            if other_entries and name in other_entries and other_entries[name] != entries[name]:
-                expected.add(_source_bytes(template, name, other_entries[name]))
+            is_prompt = installed[0].endswith("/SOUL.md")
+            expected = {_source_bytes(template, name, entry, text=not is_prompt)
+                        for entry in (entries[name], (other_entries or {}).get(name)) if entry}
+            # Older revisions installed the expanded launcher and normalized newlines.
+            legacy_prompts = {source.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+                              for source in expected if is_prompt and b"@LAUNCHER@" in source}
+            expected.update(legacy_prompts)
             edited = {}
             for deployed in installed:
                 content = _runtime_file(root, deployed)
                 if content is None:
                     raise ValueError(f"Managed runtime file {deployed} is missing. Restore or reconcile it before updating.")
-                if deployed.endswith("/SOUL.md"):
-                    content = content.replace(launcher, b"@LAUNCHER@")
+                if legacy_prompts and content not in expected:
+                    content = content.replace(legacy_launcher, b"@LAUNCHER@")
                 if content not in expected:
                     edited.setdefault(content, []).append(deployed)
             _record_copy_edits(changes, name, entries[name][0], edited)

@@ -18,7 +18,7 @@ CARD = re.compile(r"t_[0-9a-f]+")
 COMPONENT_FIELDS = {"name", "repository", "branch", "pr", "mode", "revision"}
 
 
-def intake_components(items, deliverable):
+def intake_components(items, deliverable=None):
     if not isinstance(items, list):
         raise WorkflowError("components must be a list of repository specifications")
     names = set()
@@ -26,27 +26,38 @@ def intake_components(items, deliverable):
     specs = []
     for spec in items:
         if not isinstance(spec, dict) or set(spec) - COMPONENT_FIELDS - {"stack_parent"}:
-            raise WorkflowError("Each component needs a name, repository and mode")
+            raise WorkflowError("Use component entries with a GitHub repository and checkout mode")
         if not all(value is None or isinstance(value, str) for value in spec.values()):
             raise WorkflowError("Component fields must contain strings or null")
         stack_parent = (spec.get("stack_parent") or "").strip()
         spec = {key: (spec.get(key) or "").strip() or None for key in COMPONENT_FIELDS}
-        name, url, mode = (spec[key] for key in ("name", "repository", "mode"))
-        if not name or not NAME.fullmatch(name) or name in names:
-            raise WorkflowError("Give each component a unique lowercase name")
+        url = spec["repository"]
         if not url:
-            raise WorkflowError(f"Component {name} needs a GitHub repository")
+            raise WorkflowError("Each component needs a GitHub repository")
         repo = github_repo(url)
+        name = spec["name"] or repo
+        spec["name"] = name
+        mode = spec["mode"]
+        if not mode:
+            if spec["revision"]:
+                mode = "read_only"
+            elif spec["pr"]:
+                mode = "pr"
+        spec["mode"] = mode
         if repo in repositories:
             raise WorkflowError(f"Repository {repo} appears more than once")
+        if name in names or (name != repo and not NAME.fullmatch(name)):
+            raise WorkflowError(f"Invalid or duplicate component identifier {name}")
         if mode == "pr":
-            if (not spec["branch"] and not spec["pr"]) or spec["revision"]:
-                raise WorkflowError(f"PR component {name} requires a branch or existing PR URL")
+            if spec["revision"]:
+                raise WorkflowError(f"PR component {name} cannot have a read-only revision")
         elif mode == "read_only":
-            if spec["branch"] or spec["pr"] or not COMMIT.fullmatch(spec["revision"] or ""):
-                raise WorkflowError(f"Read-only component {name} requires its full commit SHA")
+            if spec["branch"] or spec["pr"]:
+                raise WorkflowError(f"Read-only component {name} uses the default checkout or a pinned commit")
+            if spec["revision"] and not COMMIT.fullmatch(spec["revision"]):
+                raise WorkflowError(f"Read-only component {name} has an invalid commit SHA")
         else:
-            raise WorkflowError(f"Component {name} needs mode pr or read_only")
+            raise WorkflowError(f"Component {name} needs mode pr, mode read_only, or an existing PR")
         if stack_parent:
             if mode != "pr" or not CARD.fullmatch(stack_parent):
                 raise WorkflowError(f"Component {name}: stack_parent requires a valid Kanban card and PR mode")
@@ -54,7 +65,7 @@ def intake_components(items, deliverable):
         names.add(name)
         repositories.add(repo)
         specs.append({**spec, "repository": remote_url(url)})
-    if (deliverable == "pr") != any(spec["mode"] == "pr" for spec in specs):
+    if deliverable is not None and (deliverable == "pr") != any(spec["mode"] == "pr" for spec in specs):
         raise WorkflowError("PR deliverables require at least one PR component; other deliverables may use read-only components")
     return specs
 
@@ -82,8 +93,10 @@ def component_plans(specs, manifest):
             base = f"kanban/{stack_parent}"
         else:
             base = plan["approved_base"]
-        if manifest and spec["mode"] == "pr" and not spec["pr"] and spec["branch"] != base:
-            raise WorkflowError(f"Component {name} must target approved base {base}")
+        if spec["mode"] == "pr" and not spec["pr"]:
+            plan["branch"] = spec["branch"] or base
+            if manifest and plan["branch"] != base:
+                raise WorkflowError(f"Component {name} must target approved base {base}")
         plans.append(plan)
     paths = [Path(plan["path"]) for plan in plans]
     for index, path in enumerate(paths):
@@ -143,6 +156,8 @@ def prepare_component(workspace, plan, card_id, *, project, record, stack_base=N
         if plan["source"]:
             git(staged, "remote", "set-url", "origin", repository)
         if plan["mode"] == "pr":
+            if not base:
+                branch = base = git(staged, "symbolic-ref", "HEAD").removeprefix("refs/heads/")
             refs = [f"+refs/heads/{base}:refs/remotes/origin/{base}"]
             if published and push_branch != base:
                 source_ref = f"refs/heads/{push_branch}"
@@ -160,18 +175,21 @@ def prepare_component(workspace, plan, card_id, *, project, record, stack_base=N
         else:
             base_sha = None
             start = plan["revision"]
-            try:
-                revision = git(staged, "rev-parse", "--verify", f"{start}^{{commit}}")
-            except WorkflowError:
+            if start:
                 try:
-                    git(staged, "fetch", "--no-tags", "--", "origin", start)
+                    revision = git(staged, "rev-parse", "--verify", f"{start}^{{commit}}")
                 except WorkflowError:
-                    if not plan["source"]:
-                        raise
-                    git(staged, "fetch", "--no-tags", "--", plan["source"], start)
-                revision = git(staged, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
-            if revision != start:
-                raise WorkflowError(f"Component {name} cannot resolve read-only revision {start}")
+                    try:
+                        git(staged, "fetch", "--no-tags", "--", "origin", start)
+                    except WorkflowError:
+                        if not plan["source"]:
+                            raise
+                        git(staged, "fetch", "--no-tags", "--", plan["source"], start)
+                    revision = git(staged, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
+                if revision != start:
+                    raise WorkflowError(f"Component {name} cannot resolve read-only revision {start}")
+            else:
+                start = git(staged, "rev-parse", "--verify", "HEAD^{commit}")
             git(staged, "switch", "--detach", start)
         if checkout.exists() or checkout.resolve() != checkout:
             raise WorkflowError(f"Component checkout appeared during setup: {checkout}")
@@ -287,9 +305,11 @@ def prepare_components(workspace, card_id, specs, previous, manifest, save_progr
             can_restore = plan["mode"] == "read_only" or (known_pr and component.get("verified_head_sha"))
             if not checkout.exists() and manifest and can_restore:
                 base = component["base_branch"]
+                saved_head = component.get("verified_head_sha")
                 restored = {**plan, "pr": known_pr, "branch": None, "approved_base": base}
-                prepare_component(workspace, restored, card_id, project=True, record=lambda _: None,
-                                  saved_head=component.get("verified_head_sha"))
+                if plan["mode"] == "read_only":
+                    restored["revision"] = component["revision"] or saved_head or component["start_sha"]
+                prepare_component(workspace, restored, card_id, project=True, record=lambda _: None, saved_head=saved_head)
             verify_component_origin(checkout, component["repository"])
             if known_pr and manifest:
                 live = read_pr(known_pr, component["target"])
@@ -358,10 +378,13 @@ def checked_component(workspace, component, declaration, *, host_publication, ex
     evidence = dict(name=name, mode=component["mode"], repository=component["repository"],
                     target=component["target"], checkout=str(primary), **local)
     if component["mode"] == "read_only":
-        if (local["local_changes"] or local["head_sha"] != component["revision"]
-                or expected and local["head_sha"] != expected["head_sha"]):
-            raise WorkflowError(f"Read-only component {name} at {primary} is at {local['head_sha']} and must remain "
-                                f"clean at {component['revision']}")
+        if local["local_changes"]:
+            raise WorkflowError(f"Read-only component {name} at {primary} must remain clean")
+        evidence_head = expected["head_sha"] if expected is not None else None
+        for required_head in (component["revision"], evidence_head):
+            if required_head and local["head_sha"] != required_head:
+                raise WorkflowError(f"Read-only component {name} at {primary} must be at {required_head}; "
+                                    f"found {local['head_sha']}")
         return evidence
 
     declared = declaration.get("verification_checkout", component.get("verification_checkout"))
@@ -432,7 +455,9 @@ def save_verified_components(work, evidence):
     components = []
     for component in work["components"]:
         entry = by_name[component["name"]]
-        if entry.get("published_head_sha") == entry["head_sha"] and entry.get("pr_url"):
+        if component["mode"] == "read_only":
+            component = {**component, "verified_head_sha": entry["head_sha"]}
+        elif entry.get("published_head_sha") == entry["head_sha"] and entry.get("pr_url"):
             relative = Path(entry["checkout"]).relative_to(component["cwd"])
             component = {**component, "verified_pr": entry["pr_url"],
                          "verified_head_sha": entry["head_sha"],

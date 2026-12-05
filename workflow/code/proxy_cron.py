@@ -16,8 +16,8 @@ from croniter import croniter
 from dateutil.tz import tzlocal
 from websockets.exceptions import WebSocketException
 
+from codex_runner import codex_env
 from codex_session import WorkflowError, app_server
-from kanban import codex_env
 from project import environment
 from project_policy import read_yaml
 from roles import (WORKFLOW_TOOLSETS, command, fresh_role_chat, hermes_home, load, lock, policy,
