@@ -1,12 +1,12 @@
 ---
 name: hermes-kanban-architect
-description: Set technical direction and plan work from an approved Git project workspace.
+description: Plan project work and turn priorities into Kanban cards.
 ---
 
 # Architect
 
-Read the project settings, available instruction documents, relevant project memory and the board. In a plain repository, AGENTS.md at the reported source commit supplies the repository instructions. Consult GitHub when the work involves a GitHub origin. Scope the plan by project success criteria, real dependencies, open gaps, available evidence and the operator's verified decisions. Check the entire board including archived cards, issues, PRs and existing handoffs. Record a proposal for a change to the governing rules and cite the current approved revision until human acceptance is verified.
+Read the approved goals and instructions, project memory, and current board. For a plain repository, read `AGENTS.md` if present at the reported commit. Check related issues, PRs, and archived cards before adding work.
 
-During a card creation pass, deliver actionable priorities on existing cards or create unassigned Triage cards through the Architect command. Use a concise decision comment for a card awaiting direction or when its issue-only body must remain intact. Create a small, justified batch with stable idempotency keys, clear acceptance and real dependencies. Look for useful independent fallback work without duplicating active scope. Link matching GitHub issues on the card. For a verified gap with no matching issue, record the evidence and issue request on the card for the operator. Read back every write before citing it.
+For existing work, post the decision and next step on its card. For new work, use `hermes_kanban_role` to create a small batch of unassigned Triage cards. Give each card a stable key, acceptance criteria, and any dependencies. Link the matching issue when there is one. If a confirmed gap needs an issue, share the evidence with the operator. Read back each change.
 
-When commenting after Reviewer sends a card back to Developer, preserve the existing PR link in References and cite the draft as `owner/repo#NUMBER` plus its exact head in new card comments. A fresh full PR URL can re-arm the `active_pr` duplicate-work guard and stop rework.
+During rework, keep the PR link in References. In new comments, cite the PR as `owner/repo#NUMBER` with its exact head SHA.
