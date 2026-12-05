@@ -412,6 +412,7 @@ class ProjectHandoffTest(unittest.TestCase):
             _, prepared = self.invoke("prepare", with_run=False)
             self.assertEqual("resume", prepared["codex_session"])
             self.assertEqual(str(first_intake), prepared["previous_intake_path"])
+            self.assertIn("keep the plan fields unchanged", prepared["intake_instructions"])
             revised = self.run_candidate(write_names=("client",), pins=(), publish=True, terminal=True,
                                          excerpt="Reviewer feedback\n\n  Cover the reported boundary case.\n")
             self.assertEqual("ready", revised["status"])
@@ -493,6 +494,7 @@ class ProjectHandoffTest(unittest.TestCase):
         _, prepared = self.invoke("prepare", with_run=False)
         self.assertEqual("restart", prepared["codex_session"])
         self.assertIn("could not read the transcript", prepared["recovery_reason"])
+        self.assertIn("Copy the saved plan", prepared["intake_instructions"])
         local = self.run_candidate(write_names=())
         self.assertEqual("ready", local["status"])
         self.assertEqual("replacement", local["metadata"]["codex_thread_id"])
@@ -523,7 +525,9 @@ class ProjectHandoffTest(unittest.TestCase):
             self.assertEqual("evidence_pending", roles.perform(args)["status"])
 
         self.next_run()
-        self.assertEqual("evidence-only", self.invoke("prepare", with_run=False)[1]["codex_session"])
+        prepared = self.invoke("prepare", with_run=False)[1]
+        self.assertEqual("evidence-only", prepared["codex_session"])
+        self.assertIn("Write only instruction", prepared["intake_instructions"])
         kanban.save(self.run_dir / "intake.json", {"instruction": "Run the test and save a receipt"})
         client = MagicMock()
         client.tools, client.completed, client.messages = {}, {"turn": {"status": "completed"}}, {}

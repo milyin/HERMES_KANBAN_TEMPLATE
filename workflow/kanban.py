@@ -559,6 +559,40 @@ def operator_session_command(args):
     return shlex.join(["./workflow/session.sh", args.card, *board])
 
 
+def developer_intake_instructions(session, *, plain=False, managed=False):
+    if session == "evidence-only":
+        return (
+            "Write only instruction in the intake JSON, with the test or diagnosis criteria and the source of any saved evidence. "
+            "Keep the existing References and session link. For review, include metadata.evidence_draft, the verified components, "
+            "and artifact_attachment_ids. Leave pr_url and pull_requests empty."
+        )
+
+    if session == "restart":
+        return ("Copy the saved plan from previous_intake_path. Include the task, acceptance criteria, current feedback and "
+                "pointers to saved evidence. Use recovery_intake_path if supplied for relevant excerpts from the failed run.")
+    if session == "resume":
+        context = ("Use previous_intake_path when supplied. For ordinary rework, keep the plan fields unchanged, including the "
+                   "original base and any null pr. Pass only new or changed excerpts. Use an empty instruction if there are none.")
+    else:
+        context = "Include the relevant original task and acceptance criteria."
+
+    if plain:
+        return (f"{context} Write instruction and deliverable (pr or other). Use the reported native worktree and read AGENTS.md "
+                "when present. For a PR, branch can specify the base and pr can specify an existing PR URL.")
+
+    fields = ("Write instruction, deliverable (pr or other), repository, branch and pr, using null for absent values. "
+              "For a new session adopting a PR, branch is its head branch. For multiple repositories, use components "
+              "instead of repository, branch and pr. Each entry has name, repository, mode, branch, pr and revision. "
+              "Use mode pr with a null revision or mode read_only with an exact commit and null branch and pr.")
+    if managed and session == "new":
+        fields += (" For a new stack, use components with stack_parent set to the predecessor card ID and branch set to "
+                   "kanban/PREDECESSOR_CARD_ID.")
+    elif managed and session == "resume":
+        fields += (" For a verified stack retarget after the predecessor merges, remove stack_parent, provide the existing "
+                   "draft URL in pr, and set branch to null or its current head branch.")
+    return f"{context} {fields}"
+
+
 def cmd_prepare(args):
     directory = card_dir(args)
     card, _ = read_card(args)
@@ -580,7 +614,8 @@ def cmd_prepare(args):
         "codex_session": "new",
     }
     if request := evidence_for_run(args, directory, card, run_id):
-        prepared.update(codex_session="evidence-only", operator_command=None, evidence_only={
+        prepared.update(codex_session="evidence-only", operator_command=None,
+                        intake_instructions=developer_intake_instructions("evidence-only"), evidence_only={
             key: request[key] for key in ("url", "head", "base")
         })
         emit(prepared)
@@ -598,9 +633,13 @@ def cmd_prepare(args):
             failed_intake = directory / "runs" / str(restart["run_id"]) / "intake.json"
             if failed_intake.is_file():
                 prepared["recovery_intake_path"] = str(failed_intake)
-    if plain_repository_workspace(args):
+    plain = plain_repository_workspace(args) is not None
+    if plain:
         prepared.update(workspace_mode="single-repository", workspace_path=card["workspace_path"],
                         worktree_branch=card.get("branch_name") or f"wt/{args.card}")
+    prepared["intake_instructions"] = developer_intake_instructions(
+        prepared["codex_session"], plain=plain, managed=project_pin().is_file(),
+    )
     emit(prepared)
 
 

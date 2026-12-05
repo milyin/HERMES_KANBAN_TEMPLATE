@@ -174,6 +174,8 @@ class PlainWorktreeTest(unittest.TestCase):
         self.assertEqual(str(self.workspace), prepared["workspace_path"])
         self.assertEqual(NATIVE_BRANCH, prepared["worktree_branch"])
         self.assertIn(" connect ", prepared["operator_command"])
+        self.assertIn("Write instruction and deliverable", prepared["intake_instructions"])
+        self.assertNotIn("components", prepared["intake_instructions"])
         prompts = self.root / "workprompts"
         workprompts.initialize(prompts, templates={
             "developer": "  Run the extra parser checks.\n\nAsk the Coordinator on the card.\n",

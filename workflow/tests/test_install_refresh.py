@@ -139,7 +139,7 @@ class InstallRefreshTest(unittest.TestCase):
         self.assertFalse((workspace / "missing-component").exists())
         for role in roles:
             installed = home / "profiles" / role / "skills" / f"hermes-kanban-{role}" / "SKILL.md"
-            if role in ("architect", "coordinator"):
+            if role != "reviewer":
                 self.assertFalse(installed.exists())
             else:
                 self.assertEqual((kanban.SOURCE / "skills" / role / "SKILL.md").read_bytes(), installed.read_bytes())
@@ -169,7 +169,7 @@ class InstallRefreshTest(unittest.TestCase):
     def test_existing_unowned_skill_is_rejected_before_profile_staging(self):
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp).resolve()
-            skill = home / "profiles" / "developer" / "skills" / "hermes-kanban-developer"
+            skill = home / "profiles" / "reviewer" / "skills" / "hermes-kanban-reviewer"
             skill.mkdir(parents=True)
             (skill / "SKILL.md").write_text("operator skill\n")
             with patch.object(kanban, "hermes_home", return_value=home), \
@@ -184,7 +184,7 @@ class InstallRefreshTest(unittest.TestCase):
 
 class ManagedSkillLockTest(unittest.TestCase):
     def test_only_unsupported_hermes_allows_an_unlocked_install(self):
-        pending = [("developer", Path("/unused"), "hermes-kanban-developer")]
+        pending = [("reviewer", Path("/unused"), "hermes-kanban-reviewer")]
         stderr = StringIO()
         with patch.object(kanban, "command", side_effect=kanban.WorkflowError(
                 "hermes: invalid choice: 'lock'")), redirect_stderr(stderr):
@@ -198,12 +198,12 @@ class ManagedSkillLockTest(unittest.TestCase):
     def test_native_managed_lock_preserves_custom_skill_and_skips_relocking(self):
         with tempfile.TemporaryDirectory() as temp:
             workspace = Path(temp).resolve()
-            profile_home = workspace / ".hermes-local" / "profiles" / "developer"
+            profile_home = workspace / ".hermes-local" / "profiles" / "reviewer"
             skills = profile_home / "skills"
-            skill = "hermes-kanban-developer"
+            skill = "hermes-kanban-reviewer"
             managed = skills / skill / "SKILL.md"
             managed.parent.mkdir(parents=True)
-            managed.write_bytes((kanban.SOURCE / "skills" / "developer" / "SKILL.md").read_bytes())
+            managed.write_bytes((kanban.SOURCE / "skills" / "reviewer" / "SKILL.md").read_bytes())
             custom_file = skills / "local-decision-process" / "SKILL.md"
             custom_file.parent.mkdir()
             custom = b"---\nname: local-decision-process\ndescription: Local project decisions.\n---\n"
@@ -218,7 +218,7 @@ class ManagedSkillLockTest(unittest.TestCase):
             env = environment(workspace)
             # A native command initializes dependencies for Hermes launchers that skip setup for --help.
             kanban.command(["hermes", "-p", "default", "kanban", "boards", "list", "--json"], env=env)
-            kanban.lock_managed_skills([("developer", profile_home, skill)], env)
+            kanban.lock_managed_skills([("reviewer", profile_home, skill)], env)
             self.assertTrue(kanban.managed_skill_locked(profile_home, skill))
             self.assertEqual(custom_usage, json.loads(sidecar.read_bytes())["local-decision-process"])
             self.assertEqual(custom, custom_file.read_bytes())
@@ -226,7 +226,7 @@ class ManagedSkillLockTest(unittest.TestCase):
             # A managed refresh can replace the skill itself without retouching its usage record.
             kanban.write_file(managed, managed.read_text() + "\n")
             with patch.object(kanban, "command") as command:
-                pending = [] if kanban.managed_skill_locked(profile_home, skill) else [("developer", profile_home, skill)]
+                pending = [] if kanban.managed_skill_locked(profile_home, skill) else [("reviewer", profile_home, skill)]
                 kanban.lock_managed_skills(pending, environment(workspace))
                 command.assert_not_called()
             self.assertEqual(usage, sidecar.read_bytes())
