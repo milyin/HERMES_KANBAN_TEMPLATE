@@ -1076,8 +1076,9 @@ def scheduled_run(role, prompt=None, *, toolsets=ROLE_TOOLSETS):
         for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME"):
             env.pop(name, None)
         with private_role_directory(home, root) as directory:
+            skill = "hermes-kanban-coordinator" if role == "coordinator" else None
             content = fresh_role_chat(role, Path(directory), prompt or instructions[role], env,
-                                      toolsets=toolsets, skill=f"hermes-kanban-{role}")
+                                      toolsets=toolsets, skill=skill)
         return {"status": "reconciled", "summary": content}
 
 

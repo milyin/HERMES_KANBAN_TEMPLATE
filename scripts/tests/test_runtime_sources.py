@@ -250,6 +250,28 @@ class RuntimeSourcesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SKILL.md is missing"):
             self.capture()
 
+    def test_retired_architect_skill_still_captures_edits_and_allows_refresh_retry(self):
+        source = "workflow/skills/architect/SKILL.md"
+        reference = "workflow/skills/architect/reference.md"
+        self.commit_baseline({source: "old skill\n", reference: "old reference\n"})
+        root = SKILL_ROOTS["architect"]
+        installed = write(self.home, root / "SKILL.md", "old skill\n")
+        installed_ref = write(self.home, root / "reference.md", "old reference\n")
+        self.managed_layout((root / "SKILL.md", root / "reference.md"))
+        self.assertEqual(self.baseline, self.capture())
+
+        installed.write_text("local edit\n")
+        captured = self.capture()
+        self.assertEqual("local edit", git(self.template, "show", f"{captured}:{source}"))
+        git(self.template, "rm", "--", source)
+        git(self.template, "commit", "-m", "Retire the Architect skill")
+        retired = git(self.template, "rev-parse", "HEAD")
+        installed.unlink()
+        installed_ref.unlink()
+        self.assertEqual(self.baseline, capture_runtime(self.template, self.home, self.baseline, also_installed=retired))
+        write(self.home, root / "operator.txt", "keep local\n")
+        self.assertEqual(retired, capture_runtime(self.template, self.home, retired))
+
     def test_partial_tree_refresh_ignores_attempted_additions_and_deletions(self):
         self.commit_baseline({"workflow/code/old.py": "previous\n", "workflow/code/other.py": "other\n"})
         old, other = (CODE_ROOT / name for name in ("old.py", "other.py"))

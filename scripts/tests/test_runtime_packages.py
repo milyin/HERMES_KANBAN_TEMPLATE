@@ -109,6 +109,23 @@ class RuntimePackageTest(unittest.TestCase):
         self.assertFalse((self.code.parent / retired_name).is_symlink())
         self.assertNotIn((packages.CODE_ROOT / retired_name).as_posix(), packages.read_ownership(self.home))
 
+    def test_retiring_architect_skill_removes_owned_files_and_preserves_local_files(self):
+        source = self.template / "workflow/skills/architect"
+        self.write(source / "reference.md", b"Packaged reference\n")
+        self.install()
+        skill = self.home / packages.SKILL_ROOTS["architect"]
+        self.assertTrue((skill / "SKILL.md").is_file())
+        local = self.write(skill / "operator.txt", b"Local reference\n")
+
+        (source / "SKILL.md").unlink()
+        self.install()
+        self.assertEqual([local], list(skill.iterdir()))
+        self.assertEqual(b"Local reference\n", local.read_bytes())
+        self.assertFalse(any(name.startswith(packages.SKILL_ROOTS["architect"].as_posix() + "/")
+                             for name in packages.read_ownership(self.home)))
+        self.install()
+        self.assertEqual([local], list(skill.iterdir()))
+
     def test_unowned_destination_collision_leaves_state_untouched(self):
         self.install()
         previous = (self.home / packages.OWNERSHIP_FILE).read_bytes()

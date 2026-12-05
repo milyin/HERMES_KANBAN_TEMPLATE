@@ -174,7 +174,7 @@ def cmd_install(args):
         raise WorkflowError("Run install.sh from the workflow template checkout")
     sys.path.insert(0, str(installer_modules))
     try:
-        from runtime_packages import ROLES, deploy, prepare
+        from runtime_packages import ROLES, SKILL_ROOTS, deploy, prepare
     finally:
         sys.path.pop(0)
     packages = prepare(SOURCE.parent, home)
@@ -215,9 +215,9 @@ def cmd_install(args):
     for profile, (model, provider) in profiles.items():
         profile_home = home / "profiles" / profile
         existed = profile in existing_profiles
-        skill = f"hermes-kanban-{profile}"
-        if not managed_skill_locked(profile_home, skill):
-            needs_lock.append((profile, profile_home, skill))
+        skill = SKILL_ROOTS[profile]
+        if (skill / "SKILL.md").as_posix() in packages.sources and not managed_skill_locked(profile_home, skill.name):
+            needs_lock.append((profile, profile_home, skill.name))
         profile_cli = ["hermes", "-p", profile]
         profile_config = [*profile_cli, "config", "set"]
         if not existed:
