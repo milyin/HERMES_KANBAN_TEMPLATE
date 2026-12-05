@@ -97,6 +97,10 @@ class TemplateUpdateTest(unittest.TestCase):
             "if [[ ${UPDATE_TEST_PARTIAL_COPY:-} ]]; then \n"
             "    printf 'partially refreshed runtime\\n' > \"$2/.hermes-local/managed-source\"\n"
             "fi\n"
+            "if [[ -n ${UPDATE_TEST_MIGRATION:-} ]]; then\n"
+            "    PYTHONPATH=\"${BASH_SOURCE[0]%/*}/scripts\" python3 -B -c "
+            "'import sys, workprompts; workprompts.migrate_layout(sys.argv[1])' \"$UPDATE_TEST_MIGRATION\"\n"
+            "fi\n"
             "exit ${UPDATE_TEST_INSTALL_STATUS:-0}\n"
         )
 
@@ -274,6 +278,15 @@ else:
         self.assertEqual(["list", "create", "list"], [args[1] for args in project])
         for args in project:
             self.assertEqual(["--repo", "github.com/example/project", "--head", branch, "--base", "project-config"], args[-6:])
+
+    def test_create_pr_publishes_the_profile_migration_committed_during_installation(self):
+        source, checkout = self.project_workflow(self.runtime(self.template))
+        _, env = self.fake_github()
+        result = self.run_update("--create-pr", extra_env={**env, "UPDATE_TEST_MIGRATION": str(checkout)})
+        self.assertEqual(0, result.returncode, result.stderr)
+        branch = "hermes-project/template-checkout"
+        self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), self.git(source, "rev-parse", branch))
+        self.assertEqual("Starting project prompt", self.git(source, "show", f"{branch}:developer/prompt.md"))
 
     def test_project_workflow_conflict_stops_the_refresh_and_preserves_local_commits(self):
         source, checkout = self.project_workflow(self.runtime(self.template))

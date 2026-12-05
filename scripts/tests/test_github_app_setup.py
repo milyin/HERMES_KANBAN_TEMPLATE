@@ -44,7 +44,7 @@ class GitHubAppSetupTest(unittest.TestCase):
         staged = self.repository / "staged.txt"
         staged.write_text("Operator work")
         git(self.repository, "add", "--", staged.name)
-        dirty = self.repository / "developer.md"
+        dirty = self.repository / "developer/prompt.md"
         dirty.write_text("Operator draft")
         self.assertEqual(self.source, github_app_setup.validate_private_key(self.source))
         commit = self.setup_app(key_path=self.source)

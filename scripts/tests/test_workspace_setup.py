@@ -20,7 +20,7 @@ URL = f"https://github.com/{REPO}.git"
 BRANCH = "project/definition"
 FEATURE = f"refs/remotes/origin/{BRANCH}"
 SANDBOX = {"version": 1, "filesystem": "workspace", "network": {"enabled": False}}
-DEFAULTS = sorted([f"{role}.md" for role in workprompts.PROFILES] + ["codex-sandbox.yaml"])
+DEFAULTS = sorted([f"{role}/prompt.md" for role in workprompts.PROFILES] + ["codex-sandbox.yaml"])
 
 
 class WorkspaceSetupTest(unittest.TestCase):
@@ -64,7 +64,7 @@ class WorkspaceSetupTest(unittest.TestCase):
         return source
 
     def repo_names(self, branch):
-        return git(self.bare, "ls-tree", "--name-only", f"refs/heads/{branch}").splitlines()
+        return git(self.bare, "ls-tree", "-r", "--name-only", f"refs/heads/{branch}").splitlines()
 
     def publish(self, branch="main"):
         return workspace_setup.publish_workprompts(self.workflow, branch, sandbox_policy=SANDBOX)
@@ -168,9 +168,9 @@ class WorkspaceSetupTest(unittest.TestCase):
         self.assertEqual(self.workflow, self.publish(BRANCH))
         published = git(self.bare, "rev-parse", f"refs/heads/{BRANCH}")
         self.assertEqual(previous, git(self.bare, "rev-parse", f"{published}^"))
-        self.assertEqual([name for name in DEFAULTS if name != "architect.md"],
-                         git(self.bare, "diff", "--name-only", previous, published).splitlines())
-        self.assertEqual("Custom architect prompt", git(self.bare, "show", f"{published}:architect.md"))
+        self.assertEqual(sorted([*DEFAULTS, "architect.md"]),
+                         git(self.bare, "diff", "--no-renames", "--name-only", previous, published).splitlines())
+        self.assertEqual("Custom architect prompt", git(self.bare, "show", f"{published}:architect/prompt.md"))
         self.assertEqual('{"owner_supplied":true}', git(self.bare, "show", f"{published}:github-app.yaml"))
         self.assertEqual(published, git(self.workflow, "rev-parse", "HEAD"))
         self.assertEqual(self.workflow, self.publish(BRANCH))
@@ -234,7 +234,7 @@ class WorkspaceSetupTest(unittest.TestCase):
         self.assertEqual(2, len(pushed))
         self.assertTrue(all("--force" not in invocation for invocation in pushed))
         self.assertEqual(git(source, "rev-parse", "HEAD"), git(self.bare, "rev-parse", "main^"))
-        self.assertEqual("Written by the operator during setup.\n", (self.workflow / "architect.md").read_text())
+        self.assertEqual("Written by the operator during setup.\n", (self.workflow / "architect/prompt.md").read_text())
 
     def test_push_denials_are_explained_without_leaking_diagnostics_or_changing_checkout(self):
         self.push_origin()

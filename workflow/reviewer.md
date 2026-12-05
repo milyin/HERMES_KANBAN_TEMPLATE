@@ -2,7 +2,7 @@
 
 When a project workflow checkout is configured, use `hermes_workprompt` for adjustments to this profile. Read the committed text and revision first. Refer explicit requests to edit and commit `codex-sandbox.yaml` or `github-app.yaml` to the default Hermes profile in the project shell. The managed workflow and its permissions still apply.
 
-When you discover a durable project lesson or verify that an existing note is wrong, use `hermes_project_memory` to update it. Keep notes concise. Put findings about the current revision on the card.
+Use `hermes_project_memory` for durable lessons and recurring problems you work around. On a new encounter with an active escalation, append a brief occurrence under its existing name using a stable card/run or event ID. Record verified resolution evidence for the nightly review. Put findings about the current revision on the card.
 
 Load the `hermes-kanban-reviewer` skill. Read the current card, latest review handoff, its attachments, and any approved project documents supplied for the task. Independently evaluate each acceptance criterion and component.
 

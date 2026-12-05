@@ -2,6 +2,7 @@
 # Copyright (c) 2026
 
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import fcntl
 import os
 from pathlib import Path
@@ -13,6 +14,8 @@ import tempfile
 PROFILES = ("architect", "coordinator", "developer", "reviewer")
 WORKPROMPTS_ROOT_FILE = Path("kanban-workflow/workprompts-root")
 COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+FACT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
+OCCURRENCE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,159}")
 DEFAULT_PROMPTS = {
     profile: f"# {profile.title()} work prompt\n\n"
              "Add project-specific guidance for this role here.\n"
@@ -20,10 +23,10 @@ DEFAULT_PROMPTS = {
 }
 
 
-def filename(profile, *, memory=False):
+def filename(profile):
     if profile not in PROFILES:
         raise ValueError(f"Choose one of these work prompt profiles: {', '.join(PROFILES)}")
-    return f"{profile}.memory.md" if memory else f"{profile}.md"
+    return f"{profile}/prompt.md"
 
 
 def _git_args(path, *args):
@@ -87,19 +90,7 @@ def _entry(path, revision, name):
     return mode, oid
 
 
-def read_prompt(path, profile, *, revision=None, memory=False):
-    name = filename(profile, memory=memory)
-    path = _checkout(path)
-    revision = _head(path) if revision is None else revision
-    if revision is None or not COMMIT.fullmatch(revision):
-        raise ValueError("Provide the complete Git commit ID for the work prompt")
-    if _git_text(path, "rev-parse", "--verify", f"{revision}^{{commit}}", check=False) != revision:
-        raise ValueError("The specified project workflow prompts revision is unavailable")
-    entry = _entry(path, revision, name)
-    if entry is None:
-        if memory:
-            return ""
-        raise ValueError(f"No committed work prompt for {profile} at {revision}")
+def _read_text(path, name, entry):
     try:
         text = _git(path, "cat-file", "blob", entry[1]).stdout.decode("utf-8")
     except UnicodeDecodeError as error:
@@ -107,6 +98,46 @@ def read_prompt(path, profile, *, revision=None, memory=False):
     if "\0" in text:
         raise ValueError(f"The committed file {name} contains a NUL character")
     return text
+
+
+def read_prompt(path, profile, *, revision=None):
+    name = filename(profile)
+    path = _checkout(path)
+    revision = _head(path) if revision is None else revision
+    if not isinstance(revision, str) or not COMMIT.fullmatch(revision):
+        raise ValueError("Provide the complete Git commit ID for the work prompt")
+    if _git_text(path, "rev-parse", "--verify", f"{revision}^{{commit}}", check=False) != revision:
+        raise ValueError("The specified project workflow prompts revision is unavailable")
+    if entry := _entry(path, revision, name):
+        return _read_text(path, name, entry)
+    legacy = f"{profile}.md"
+    if entry := _entry(path, revision, legacy):
+        return _read_text(path, legacy, entry)
+    raise ValueError(f"No committed work prompt for {profile} at {revision}")
+
+
+def read_memory(path, profile, revision, *, include_logs=False):
+    filename(profile)
+    facts, escalations = {}, {}
+    memory_dir, escalation_dir = f"{profile}/memory/", f"{profile}/escalate/"
+    entries = _git(path, "ls-tree", "-r", "-z", revision, "--", memory_dir, escalation_dir).stdout
+    for record in entries.split(b"\0")[:-1]:
+        identity, name = record.split(b"\t", 1)
+        name = os.fsdecode(name)
+        mode, _, oid = identity.decode("ascii").split()
+        folder, _, leaf = name.rpartition("/")
+        slug, _, suffix = leaf.rpartition(".")
+        if not FACT_NAME.fullmatch(slug) or mode not in {"100644", "100755"}:
+            continue
+        if folder + "/" == memory_dir and suffix == "md":
+            facts[slug] = _read_text(path, name, (mode, oid))
+        elif folder + "/" == escalation_dir and (suffix == "md" or suffix == "log" and include_logs):
+            escalations.setdefault(slug, {})["summary" if suffix == "md" else "log"] = _read_text(
+                path, name, (mode, oid))
+    legacy = f"{profile}.memory.md"
+    if "legacy-notes" not in facts and (entry := _entry(path, revision, legacy)):
+        facts["legacy-notes"] = _read_text(path, legacy, entry)
+    return {"facts": facts, "escalations": {slug: entry for slug, entry in escalations.items() if "summary" in entry}}
 
 
 def _content_bytes(content):
@@ -140,6 +171,9 @@ def _check_targets(path, head, names):
                 raise ValueError("An executable Git filter applies to a work prompt")
     for name in names:
         target = path / name
+        for parent in Path(name).parents:
+            if (path / parent).is_symlink():
+                raise ValueError(f"Parent directory of {name} must not be a symbolic link")
         entry = _entry(path, head, name)
         if entry is None and (target.exists() or target.is_symlink()):
             raise ValueError(f"Commit or move the existing {name} before initializing project workflow prompts")
@@ -159,6 +193,9 @@ def _commit_prompts(path, head, changes, message):
         index = Path(directory) / "index"
         _git(path, "read-tree", head or "--empty", index=index)
         for name, content in changes.items():
+            if content is None:
+                _git(path, "update-index", "--force-remove", "--", name, index=index)
+                continue
             entry = _entry(path, head, name)
             mode = entry[0] if entry else "100644"
             blob = _git_text(path, "hash-object", "-w", "--stdin", data=content)
@@ -206,7 +243,35 @@ def default_files(*, templates=None, sandbox_policy=None):
 
 
 def missing_defaults(path, revision, *, sandbox_policy):
-    return [name for name in default_files(sandbox_policy=sandbox_policy) if _entry(Path(path), revision, name) is None]
+    path = Path(path)
+    missing = [name for name in default_files(sandbox_policy=sandbox_policy) if _entry(path, revision, name) is None]
+    return missing or list(_layout_changes(path, revision))
+
+
+def _layout_changes(path, head):
+    changes = {}
+    for profile in PROFILES:
+        for old, new in ((f"{profile}.md", filename(profile)),
+                         (f"{profile}.memory.md", f"{profile}/memory/legacy-notes.md")):
+            if not (entry := _entry(path, head, old)):
+                continue
+            data = _git(path, "cat-file", "blob", entry[1]).stdout
+            if existing := _entry(path, head, new):
+                if existing[1] != entry[1]:
+                    raise ValueError(f"Both {old} and {new} have different committed contents. Reconcile them before updating")
+            else:
+                changes[new] = data
+            changes[old] = None
+    return changes
+
+
+def migrate_layout(path):
+    path = _checkout(path)
+    with edit_lock(path):
+        head = _head(path)
+        if changes := _layout_changes(path, head):
+            _check_targets(path, head, changes)
+            _commit_prompts(path, head, changes, "Organize project workflow files by profile")
 
 
 def initialize(path, *, templates=None, sandbox_policy=None):
@@ -218,15 +283,18 @@ def initialize(path, *, templates=None, sandbox_policy=None):
     path = _checkout(path)
     with edit_lock(path):
         head = _head(path)
-        missing = {name: content for name, content in defaults.items() if _entry(path, head, name) is None}
-        if missing:
-            _check_targets(path, head, missing)
-            _commit_prompts(path, head, missing, "Initialize project workflow prompts")
+        changes = _layout_changes(path, head)
+        for name, content in defaults.items():
+            if name not in changes and _entry(path, head, name) is None:
+                changes[name] = content
+        if changes:
+            _check_targets(path, head, changes)
+            _commit_prompts(path, head, changes, "Initialize project workflow prompts")
     return path
 
 
-def edit_prompt(path, profile, content, *, expected_commit=None, memory=False):
-    name = filename(profile, memory=memory)
+def edit_prompt(path, profile, content, *, expected_commit=None):
+    name = filename(profile)
     desired = _content_bytes(content)
     path = _checkout(path)
     with edit_lock(path):
@@ -236,16 +304,79 @@ def edit_prompt(path, profile, content, *, expected_commit=None, memory=False):
         entry = _entry(path, head, name)
         _check_targets(path, head, (name,))
         current = _git(path, "cat-file", "blob", entry[1]).stdout if entry else b""
-        if current == desired and (entry or memory):
+        if current == desired and entry:
             return head
         if expected_commit is not None and head != expected_commit:
-            same_memory = (memory and COMMIT.fullmatch(expected_commit)
-                           and _git(path, "merge-base", "--is-ancestor", expected_commit, head, check=False).returncode == 0
-                           and _entry(path, expected_commit, name) == entry)
-            if not same_memory:
-                raise ValueError("The project workflow commit changed. Read the current text and retry the edit")
-        label = "project memory" if memory else "work prompt"
-        return _commit_prompts(path, head, {name: desired}, f"Update {profile} {label}")
+            raise ValueError("The project workflow commit changed. Read the current text and retry the edit")
+        return _commit_prompts(path, head, {name: desired}, f"Update {profile} work prompt")
+
+
+def _escalation_changes(path, head, profile, name, edit):
+    summary = f"{profile}/escalate/{name}.md"
+    log = f"{profile}/escalate/{name}.log"
+    if edit is None:
+        return {summary: None, log: None}
+    if not isinstance(edit, dict) or not edit or set(edit) - {"summary", "occurrences"}:
+        raise ValueError("An escalation needs a summary or occurrences. Use null to resolve it")
+    changes = {}
+    summary_entry = _entry(path, head, summary)
+    log_entry = _entry(path, head, log)
+    if "summary" in edit:
+        changes[summary] = _content_bytes(edit["summary"])
+        if not changes[summary].strip():
+            raise ValueError("Write an escalation summary or use null to resolve it")
+    elif summary_entry is None:
+        raise ValueError(f"Create escalation {name} with a summary before logging occurrences")
+    occurrences = edit.get("occurrences", {})
+    if not isinstance(occurrences, dict):
+        raise ValueError("Supply occurrences as an object keyed by stable event ID")
+    history = _read_text(path, log, log_entry) if log_entry else ""
+    seen = {line.split("\t")[1] for line in history.splitlines() if line.count("\t") >= 2}
+    timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    rows = []
+    for event_id, observation in occurrences.items():
+        if (not OCCURRENCE_ID.fullmatch(event_id) or not isinstance(observation, str)
+                or not observation.strip() or "\0" in observation):
+            raise ValueError("Use a stable event ID and a nonempty observation for each occurrence")
+        if event_id not in seen:
+            rows.append(f"{timestamp}\t{event_id}\t{' '.join(observation.split())}\n")
+    if rows or log_entry is None:
+        prefix = history if not history or history.endswith("\n") else history + "\n"
+        changes[log] = _content_bytes(prefix + "".join(rows))
+    return changes
+
+
+def edit_memory(path, profile, *, expected_commit, facts, escalations):
+    filename(profile)
+    if not isinstance(facts, dict) or not isinstance(escalations, dict):
+        raise ValueError("Supply facts and escalations as objects keyed by fact name")
+    if any(not FACT_NAME.fullmatch(name) for name in (*facts, *escalations)):
+        raise ValueError("Use lowercase fact names with letters, digits, hyphens or underscores")
+    if not isinstance(expected_commit, str) or not COMMIT.fullmatch(expected_commit):
+        raise ValueError("Supply the complete Git revision returned by read")
+    path = _checkout(path)
+    with edit_lock(path):
+        head = _head(path)
+        if head is None or _git(path, "merge-base", "--is-ancestor", expected_commit, head, check=False).returncode:
+            raise ValueError("The project workflow revision changed. Read the current memory and retry")
+        updates = {f"{profile}/memory/{name}.md": None if text is None else _content_bytes(text)
+                   for name, text in facts.items()}
+        for name, edit in escalations.items():
+            updates.update(_escalation_changes(path, head, profile, name, edit))
+        changes = {}
+        for name, desired in updates.items():
+            entry = _entry(path, head, name)
+            current = _git(path, "cat-file", "blob", entry[1]).stdout if entry else None
+            if current != desired:
+                changes[name] = desired
+        if changes and head != expected_commit and any(
+            _entry(path, head, name) != _entry(path, expected_commit, name) for name in updates
+        ):
+            raise ValueError("The profile memory or escalation changed. Read the current files and retry")
+        if not changes:
+            return head
+        _check_targets(path, head, changes)
+        return _commit_prompts(path, head, changes, f"Update {profile} project memory and escalations")
 
 
 def commit_github_app(path, settings, *, key_installation):

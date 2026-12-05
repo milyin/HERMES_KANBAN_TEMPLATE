@@ -285,7 +285,11 @@ def run_update(template, workspace, home, *, legacy_entry, create_pr=False):
     if create_pr:
         targets = [(False, (template, upstream, installed, remote, source, branch))]
         if project is not None:
-            targets.append((True, project))
+            project_repo, project_base, project_before_install, *destination = project
+            project_head = revision(project_repo)
+            if not project_head or not ancestor(project_repo, project_before_install, project_head):
+                raise ValueError("The project workflow history changed during installation. Reconcile it before publishing.")
+            targets.append((True, (project_repo, project_base, project_head, *destination)))
         failed = False
         for is_project, target in targets:
             try:

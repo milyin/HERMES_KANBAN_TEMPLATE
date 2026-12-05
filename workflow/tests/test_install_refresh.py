@@ -92,7 +92,21 @@ class InstallRefreshTest(unittest.TestCase):
             self.assertEqual("  - SOUL.md\n", distribution.read_text().split("distribution_owned:\n")[1])
             (home / "profiles" / role / "SOUL.md").write_bytes((source / "SOUL.md").read_bytes())
 
-        def run_workflow(argv, *, cwd, env, check):
+        project_workflow = workspace / "project-workflow"
+        project_workflow.mkdir()
+        run = subprocess.run
+        git = ["git", "-C", str(project_workflow), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+               "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
+        run([*git, "init", "--quiet"], check=True)
+        (project_workflow / "coordinator.md").write_text("Project prompt\n")
+        (project_workflow / "coordinator.memory.md").write_text("Project memory\n")
+        run([*git, "add", "."], check=True)
+        run([*git, "commit", "--quiet", "-m", "Legacy project workflow"], check=True)
+
+        def run_workflow(argv, **kwargs):
+            if argv[0] == "git":
+                return run(argv, **kwargs)
+            cwd, env, check = (kwargs[key] for key in ("cwd", "env", "check"))
             self.assertEqual(workspace, cwd)
             self.assertTrue(check)
             self.assertEqual(str(python), argv[0])
@@ -109,15 +123,17 @@ class InstallRefreshTest(unittest.TestCase):
             context.enter_context(patch.object(install, "check_prerequisites", return_value=env))
             context.enter_context(patch.dict(sys.modules, {"template_update": SimpleNamespace(verify_runtime_capture=preflight)}))
             context.enter_context(patch.object(install, "check_hermes_features"))
-            context.enter_context(patch.object(install, "configure_workprompts"))
+            context.enter_context(patch.object(install, "configure_workprompts", return_value=project_workflow))
             context.enter_context(patch.object(install, "ensure_default_jobs"))
             runner = context.enter_context(patch.object(install.subprocess, "run", side_effect=run_workflow))
             context.enter_context(patch.object(kanban.shutil, "which", return_value="/test/bin/tool"))
             command = context.enter_context(patch.object(kanban, "command", side_effect=hermes_command))
             context.enter_context(redirect_stdout(StringIO()))
             install.install(workspace, project, "update", True, False, "refs/remotes/origin/main")
-        runner.assert_called_once()
+        self.assertEqual(1, sum(call.args[0][0] == str(python) for call in runner.call_args_list))
         self.assertEqual(6, command.call_count)
+        self.assertEqual("Project prompt\n", (project_workflow / "coordinator/prompt.md").read_text())
+        self.assertEqual("Project memory\n", (project_workflow / "coordinator/memory/legacy-notes.md").read_text())
         for relative, content in saved.items():
             with self.subTest(path=relative):
                 self.assertEqual(content, (home / relative).read_bytes())

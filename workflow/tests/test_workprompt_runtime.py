@@ -180,7 +180,7 @@ class WorkpromptRuntimeTest(unittest.TestCase):
         plugin = self.plugin("coordinator")
         handler = plugin.tools[role_plugin.WORKPROMPT]["handler"]
         baseline = workprompts.prompt_commit(self.repo)
-        local = self.repo / "coordinator.md"
+        local = self.repo / "coordinator/prompt.md"
         local.write_text("Uncommitted draft\n")
         read = json.loads(handler({"action": "read"}))
         self.assertEqual(baseline, read["revision"])
@@ -215,21 +215,49 @@ class WorkpromptRuntimeTest(unittest.TestCase):
             with self.subTest(role=role):
                 plugin = self.plugin(role)
                 handler = plugin.tools[role_plugin.MEMORY]["handler"]
-                self.assertEqual("", json.loads(handler({"action": "read"}))["text"])
+                self.assertEqual({}, json.loads(handler({"action": "read"}))["facts"])
                 fact = f"A verified fact for the {role}."
-                updated = {"action": "commit", "content": fact + "\n", "expected_revision": initial}
+                updated = {"action": "commit", "facts": {"verified": fact + "\n"}, "escalations": {},
+                           "expected_revision": initial}
                 self.assertEqual("blocked", json.loads(handler({**updated, "profile": "operator"}))["status"])
                 self.assertEqual("committed", json.loads(handler(updated))["status"])
                 commit = workprompts.prompt_commit(self.repo)
-                self.assertEqual(f"{role}.memory.md", workprompts._git_text(self.repo, "diff", "--name-only", "HEAD^", commit))
+                self.assertEqual(f"{role}/memory/verified.md", workprompts._git_text(self.repo, "diff", "--name-only", "HEAD^", commit))
                 self.assertEqual("", workprompts._git_text(self.repo, "status", "--porcelain"))
-                self.assertEqual("blocked", json.loads(handler({**updated, "content": "Outdated edit"}))["status"])
+                self.assertEqual("blocked", json.loads(handler({**updated, "facts": {"verified": "Outdated edit"}}))["status"])
                 self.assertEqual(commit, workprompts.prompt_commit(self.repo))
                 context = self.plugin(role).hooks["pre_llm_call"]()["context"]
                 self.assertIn(fact, context)
                 self.assertIn(self.initial[role].strip(), context)
                 for other in set(profiles) - {role}:
                     self.assertNotIn(f"A verified fact for the {other}.", context)
+
+    def test_profile_logs_distinct_occurrences_and_resolves_escalation_with_memory(self):
+        plugin = self.plugin("coordinator")
+        handler = plugin.tools[role_plugin.MEMORY]["handler"]
+
+        def commit(revision, facts, escalations):
+            return json.loads(handler({"action": "commit", "expected_revision": revision,
+                                       "facts": facts, "escalations": escalations}))
+
+        initial = workprompts.prompt_commit(self.repo)
+        name = "missing-pr-link"
+        self.assertEqual("blocked", commit(initial, {"../outside": "Invalid"}, {})["status"])
+        first = commit(initial, {name: "Verify the PR link before review."}, {
+            name: {"summary": "PR links are repeatedly missing.", "occurrences": {"t_a:1": "Restored PR link"}},
+        })["revision"]
+        self.assertEqual(3, len(workprompts._git_text(self.repo, "diff", "--name-only", initial, first).splitlines()))
+        second = commit(first, {}, {name: {"occurrences": {"t_b:2": "Restored another link"}}})["revision"]
+        self.assertEqual(second, commit(first, {}, {name: {"occurrences": {"t_b:2": "Repeated call"}}})["revision"])
+        state = json.loads(handler({"action": "read"}))
+        self.assertEqual(2, len(state["escalations"][name]["log"].splitlines()))
+        context = plugin.hooks["pre_llm_call"]()["context"]
+        self.assertIn("PR links are repeatedly missing.", context)
+        self.assertNotIn("Restored another link", context)
+        self.assertEqual("blocked", commit(first, {}, {name: None})["status"])
+        resolved = commit(second, {name: "The new handoff inserts PR links."}, {name: None})["revision"]
+        self.assertEqual({}, json.loads(handler({"action": "read"}))["escalations"])
+        self.assertTrue(workprompts._git_text(self.repo, "show", f"{resolved}^:coordinator/escalate/{name}.log"))
 
     def test_managed_refresh_enables_worker_plugin_without_replacing_worker_toolsets(self):
         safeguards = {}
