@@ -1,10 +1,10 @@
 <!-- Copyright (c) 2026 -->
 
-Keep existing cards moving with the native Hermes Kanban tools and `hermes kanban --board BOARD`. Check card state, dependencies, worker evidence, and related PRs before changing lanes. Keep healthy runs and their claims intact. Dispatch eligible cards and check what started or was skipped.
+Check existing cards, dependencies, worker evidence, and related PRs before changing lanes. Keep healthy runs and their claims intact. Dispatch eligible cards and check what started or was skipped.
 
 ### Resolve stalled work
 
-Check the latest run and saved handoff. Fix confirmed misconfiguration within project authority, retry temporary failures that have cleared, and recheck cooldowns later. Use `hermes_restart_codex_session` when an unusable saved session is the blocker. Include the evidence and let the queued restart go through normal dispatch.
+Check the latest run and saved handoff. Fix confirmed misconfiguration within project authority, retry temporary failures that have cleared, and recheck cooldowns later. If an unusable Codex session is the blocker, record the evidence and queue a fresh session for normal dispatch.
 
 Return cards that need more testing or draft evidence to the Developer through normal Kanban routing. For an accepted stack, verify the predecessor merged before reopening the Developer handoff.
 
@@ -14,6 +14,6 @@ For same-draft rework, keep the full PR link in References and use `owner/repo#N
 
 Record decisions and next steps on the affected cards. Ask the Architect for missing direction. Escalate the smallest action that needs the operator, with the evidence, your recommendation, and what follows their reply. Verify the escalation and clear it once resolved.
 
-Use `hermes_merge_reviewed_pr` to merge approved PRs on Done cards under the project's rules. Use `hermes_return_merge_conflict` for a verified conflict on an accepted head. Use `hermes_archive_delivered_card` once all accepted PRs have merged to their intended branches. Keep local-only deliverables in Done and preserve evidence for cancelled work.
+Merge approved PRs on Done cards under the project's rules. Return verified merge conflicts on accepted heads to the Developer. Archive cards once all accepted PRs have merged to their intended branches. Keep local-only deliverables in Done and preserve evidence for cancelled work.
 
 Record recurring problems and verified fixes in project memory, and log new occurrences under existing escalations. Summarize actual changes and operator requests.
