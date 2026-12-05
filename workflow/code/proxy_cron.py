@@ -29,7 +29,7 @@ CONFIG = "cron.yaml"
 POLL_SECONDS = 300
 JOB_FIELDS = {"schedule", "enabled", "elements"}
 ELEMENT_FIELDS = {"profile", "mode", "enabled", "prompts", "append_prompts", "check_quota"}
-BOARD_TOOLSETS = {WORKFLOW_TOOLSETS["hermes_kanban_role"], WORKFLOW_TOOLSETS["hermes_kanban_plan"]}
+BOARD_TOOLSET = WORKFLOW_TOOLSETS["hermes_kanban_role"]
 
 
 def mapping(value, where, fields=None):
@@ -222,7 +222,7 @@ def run_element(element, home, root, env):
     profile, prompt, toolsets = (element[key] for key in ("profile", "prompt", "toolsets"))
     if element["check_quota"] and not read_quota()["admitted"]:
         return "Codex quota paused this scheduled run. The proxy will check again on the next scheduled pass."
-    if profile in {"architect", "coordinator"} and (toolsets is None or BOARD_TOOLSETS.intersection(toolsets.split(","))):
+    if profile in {"architect", "coordinator"} and (toolsets is None or BOARD_TOOLSET in toolsets.split(",")):
         return scheduled_run(profile, prompt, toolsets=toolsets)["summary"]
     with private_role_directory(home, root) as folder:
         return fresh_role_chat(profile, Path(folder), prompt, env, toolsets=toolsets, timeout=300)

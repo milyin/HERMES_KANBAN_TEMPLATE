@@ -2,8 +2,8 @@
 check_quota: false
 
 modes:
-  plan: [hermes_kanban_plan, hermes_project_memory]
-  cards: [hermes_kanban_role, hermes_workprompt, hermes_project_memory]
+  plan: [hermes_kanban_role, hermes_project_memory, toolset:terminal, toolset:file]
+  cards: [hermes_kanban_role, hermes_workprompt, hermes_project_memory, toolset:terminal, toolset:file]
   coordinate: [hermes_kanban_role, hermes_workprompt, hermes_project_memory]
   memory: [hermes_project_memory]
 

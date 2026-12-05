@@ -174,6 +174,7 @@ def cmd_install(args):
         raise WorkflowError("Run install.sh from the workflow template checkout")
     sys.path.insert(0, str(installer_modules))
     try:
+        from project_policy import read_yaml
         from runtime_packages import ROLES, SKILL_ROOTS, deploy, prepare
     finally:
         sys.path.pop(0)
@@ -238,13 +239,20 @@ def cmd_install(args):
             for key in ("memory.memory_enabled", "memory.user_profile_enabled"):
                 command([*profile_config, key, "false"], env=env)
         if scoped_role:
-            # These profiles expose only a few tools. Present their schemas directly to the model
-            # so the scoped guard can keep rejecting generic tool discovery and execution bridges.
+            # Present these tools directly to the profile.
             command([*profile_config, "tools.tool_search.enabled", "off"], env=env)
-            if bootstrap_plugin or not existed:
-                toolsets = json.dumps(["hermes_kanban_role", "hermes_workprompt", "hermes_kanban_memory"])
+            defaults = ["hermes_kanban_role", "hermes_workprompt", "hermes_kanban_memory"]
+            if profile == "architect":
+                settings = read_yaml(profile_home / "config.yaml") or {}
+                platforms = settings.get("platform_toolsets") or {}
                 for platform in ("cli", "local", "cron"):
-                    command([*profile_config, f"platform_toolsets.{platform}", toolsets], env=env)
+                    current = platforms.get(platform)
+                    enabled = list(dict.fromkeys([*(defaults if current is None else current), "terminal", "file"]))
+                    if enabled != current:
+                        command([*profile_config, f"platform_toolsets.{platform}", json.dumps(enabled)], env=env)
+            elif bootstrap_plugin or not existed:
+                for platform in ("cli", "local", "cron"):
+                    command([*profile_config, f"platform_toolsets.{platform}", json.dumps(defaults)], env=env)
     if configured_workprompts:
         runners["memory-refresh"] = ("refresh-memory",)
     for name, arguments in runners.items():

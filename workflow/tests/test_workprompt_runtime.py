@@ -265,15 +265,14 @@ class WorkpromptRuntimeTest(unittest.TestCase):
                 self.assertIn(self.initial[role].strip(), plugin.hooks["pre_llm_call"]()["context"])
                 self.assertIn("managed workflow instructions and existing permissions",
                               plugin.hooks["pre_llm_call"]()["context"])
-                if role in ("architect", "coordinator"):
+                if role == "coordinator":
                     self.assertIsNone(plugin.hooks["pre_tool_call"](tool_name=role_plugin.WORKPROMPT))
                     self.assertIsNone(plugin.hooks["pre_tool_call"](tool_name=role_plugin.MEMORY))
                     self.assertEqual("block", plugin.hooks["pre_tool_call"](tool_name="memory")["action"])
                     self.assertEqual("block", plugin.hooks["pre_tool_call"](tool_name="terminal")["action"])
-                    if role == "architect":
-                        planning = plugin.tools[role_plugin.PLAN]
-                        self.assertEqual("hermes_kanban_planning", planning["toolset"])
-                        self.assertEqual("blocked", json.loads(planning["handler"]({"action": "create"}))["status"])
+                elif role == "architect":
+                    self.assertNotIn("pre_tool_call", plugin.hooks)
+                    self.assertEqual({role_plugin.NAME, role_plugin.WORKPROMPT, role_plugin.MEMORY}, set(plugin.tools))
                 else:
                     self.assertEqual({role_plugin.WORKPROMPT, role_plugin.MEMORY}, set(plugin.tools))
                     self.assertEqual(role == "developer", "pre_tool_call" in plugin.hooks)

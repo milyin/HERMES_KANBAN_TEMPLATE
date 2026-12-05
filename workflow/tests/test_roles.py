@@ -294,10 +294,12 @@ class RolesTest(unittest.TestCase):
                 self.assertFalse((cwd / "AGENTS.md").exists())
                 self.assertEqual(argv[argv.index("--in") + 1], str(cwd))
                 self.assertNotIn("--no-restore-cwd", argv)
-                self.assertEqual(argv[argv.index("--toolsets") + 1], roles.ROLE_TOOLSETS)
                 if argv[2] == "architect":
                     self.assertNotIn("--skills", argv)
+                    self.assertEqual(argv[argv.index("--toolsets") + 1], f"{roles.ROLE_TOOLSETS},terminal,file")
+                    self.assertTrue(argv[argv.index("-q") + 1].startswith(f"Project checkout: {workspace}\n\n"))
                 else:
+                    self.assertEqual(argv[argv.index("--toolsets") + 1], roles.ROLE_TOOLSETS)
                     self.assertEqual(argv[argv.index("--skills") + 1], "hermes-kanban-coordinator")
                 self.assertNotIn(cwd, launches)
                 self.assertTrue({"--resume", "--continue", "--create-if-missing"}.isdisjoint(argv))

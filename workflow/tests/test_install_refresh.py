@@ -53,6 +53,8 @@ class InstallRefreshTest(unittest.TestCase):
                 "operator-custom": {"pinned": True, "uses": 7},
                 f"hermes-kanban-{role}": {"locked": True, "uses": 3},
             }, indent=4).encode() + b"\n"
+        saved["profiles/architect/config.yaml"] += (b"platform_toolsets:\n  cli: [hermes_kanban_role, web]\n"
+                                                    b"  local: [terminal, file]\n")
         for relative, content in saved.items():
             path = home / relative
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -77,11 +79,17 @@ class InstallRefreshTest(unittest.TestCase):
         python.parent.mkdir(parents=True)
         python.touch()
 
+        toolsets = {}
+
         def hermes_command(argv, *, env):
             self.assertEqual(str(home), env["HERMES_HOME"])
             if argv[1] == "-p":
                 self.assertIn(argv[2], ("architect", "coordinator"))
-                self.assertEqual(["config", "set", "tools.tool_search.enabled", "off"], argv[3:])
+                if argv[5].startswith("platform_toolsets."):
+                    self.assertEqual(["architect", "config", "set"], argv[2:5])
+                    toolsets[argv[5]] = json.loads(argv[6])
+                else:
+                    self.assertEqual(["config", "set", "tools.tool_search.enabled", "off"], argv[3:])
                 return
             self.assertEqual(["hermes", "profile", "install"], argv[:3])
             self.assertEqual(["--force", "--yes"], argv[4:])
@@ -117,7 +125,11 @@ class InstallRefreshTest(unittest.TestCase):
             context.enter_context(redirect_stdout(StringIO()))
             install.install(workspace, project, "update", True, False, "refs/remotes/origin/main")
         runner.assert_called_once()
-        self.assertEqual(6, command.call_count)
+        self.assertEqual(8, command.call_count)
+        self.assertEqual({
+            "platform_toolsets.cli": ["hermes_kanban_role", "web", "terminal", "file"],
+            "platform_toolsets.cron": ["hermes_kanban_role", "hermes_workprompt", "hermes_kanban_memory", "terminal", "file"],
+        }, toolsets)
         for relative, content in saved.items():
             with self.subTest(path=relative):
                 self.assertEqual(content, (home / relative).read_bytes())

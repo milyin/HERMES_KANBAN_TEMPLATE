@@ -12,7 +12,6 @@ import sys
 
 
 NAME = "hermes_kanban_role"
-PLAN = "hermes_kanban_plan"
 MEMORY_TOOLSET = "hermes_kanban_memory"
 WORKPROMPT = "hermes_workprompt"
 MEMORY = "hermes_project_memory"
@@ -307,13 +306,10 @@ def register(context):
         context.register_tool(name=name, toolset=toolset, schema=schema, handler=handle)
 
     def guard(tool_name="", **_):
-        if tool_name not in (NAME, PLAN, WORKPROMPT, MEMORY):
+        if tool_name not in (NAME, WORKPROMPT, MEMORY):
             return {"action": "block", "message": "Use the scoped Hermes project tool in this role profile."}
         return None
 
     register_operations(NAME, NAME, actions)
-    if role == "architect":
-        register_operations(PLAN, "hermes_kanban_planning", {
-            name: usage for name, usage in actions.items() if name not in {"create", "comment"}
-        })
-    context.register_hook("pre_tool_call", guard)
+    if role == "coordinator":
+        context.register_hook("pre_tool_call", guard)
