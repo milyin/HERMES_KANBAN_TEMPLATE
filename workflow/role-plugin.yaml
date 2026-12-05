@@ -1,6 +1,6 @@
 name: hermes-kanban-role
 version: 1.1.0
-description: Scoped Hermes board and release operations, project prompts, and project memory.
+description: Codex recovery, verified PR closeout, project prompts, and project memory.
 provides_hooks:
   - pre_tool_call
   - pre_llm_call

@@ -50,7 +50,7 @@ When the SDK also requires a change, declare it as a second PR component. The re
 
 The launcher starts a Codex app server on a private Unix socket for each Developer run and reopens the card’s saved thread when it exists. The Developer selects verbatim excerpts from the task, governing documents, and feedback. A resumed turn receives only new or changed excerpts and any updated checkout instructions. Codex implements, verifies, and publishes the work, then returns the evidence to the Developer for the Kanban handoff.
 
-The Coordinator diagnoses stalled runs using card and launcher evidence. It corrects verified configuration problems within project authority, retries temporary failures once the cause has cleared, and uses `restart-session CARD REASON` when a fresh Developer session can resolve the failure. The Developer supplies the relevant task context, keeps the saved plan and checkout, and verifies the exact candidate before publishing to any existing draft. The original thread and run evidence remain available for inspection.
+The Coordinator diagnoses stalled runs using card and launcher evidence. It corrects verified configuration problems within project authority, retries temporary failures once the cause has cleared, and uses `hermes_restart_codex_session` when a fresh Developer session can resolve the failure. The Developer supplies the relevant task context, keeps the saved plan and checkout, and verifies the exact candidate before publishing to any existing draft. The original thread and run evidence remain available for inspection.
 
 The card shows one **Codex session** command. For a project installation, run `./session.sh CARD_ID` from the installation directory. It uses the bound board by default and accepts `--board BOARD`. It connects to the live server when available and resumes the latest saved thread once the worker releases the card lock. After workspace cleanup, the saved conversation opens read-only.
 
@@ -58,7 +58,7 @@ A live connection lets the operator watch, steer, or continue the conversation i
 
 ## Handoff and review
 
-The Coordinator can use `evidence-only CARD DRAFT_URL EXACT_HEAD` on a settled managed project card with a saved component plan. The request keeps the card's original worktree and dependency pins. The tests run in a separate workspace with detached, read-only checkouts and offline commands. Build output goes in a separate writable directory when project permissions allow it. The worker hands the receipts to independent review, and inspection checks that the draft still points at the tested head.
+When a card needs more testing or draft evidence, return it to the Developer through Kanban. For an evidence-only handoff already in flight, review its test receipts against the exact draft head and pinned dependencies.
 
 In a project deployment, Codex uses ordinary `git` and `gh` commands to open or update draft PRs under the GitHub App identity. The launcher supplies authentication and returns the verified links. The Developer’s native `kanban_request_review` records them in References before handing the card to the Reviewer. The Reviewer checks every published head and uses native `kanban_request_changes` to return a revision directly to the Developer. Reviewer completion marks the accepted drafts ready for the human operator.
 

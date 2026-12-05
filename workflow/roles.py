@@ -27,12 +27,17 @@ from role_evidence import archive_done, preserve_artifacts, referenced_attachmen
 
 MEMORY_TOOLSET = "hermes_kanban_memory"
 WORKFLOW_TOOLSETS = {
-    "hermes_kanban_role": "hermes_kanban_role",
-    "hermes_kanban_plan": "hermes_kanban_role",  # Existing project cron overrides use this name.
+    # Existing schedule overrides can resolve to the native board tools.
+    "hermes_kanban_role": "kanban",
+    "hermes_kanban_plan": "kanban",
+    "hermes_restart_codex_session": "hermes_kanban_delivery",
+    "hermes_merge_reviewed_pr": "hermes_kanban_delivery",
+    "hermes_return_merge_conflict": "hermes_kanban_delivery",
+    "hermes_archive_delivered_card": "hermes_kanban_delivery",
     "hermes_project_memory": MEMORY_TOOLSET,
     "hermes_workprompt": "hermes_workprompt",
 }
-ROLE_TOOLSETS = f"hermes_kanban_role,hermes_workprompt,{MEMORY_TOOLSET}"
+ROLE_TOOLSETS = f"kanban,terminal,file,hermes_workprompt,{MEMORY_TOOLSET}"
 PROJECT_DOCUMENT_ACTIONS = {"workprompt-read", "workprompt-commit", "memory-read", "memory-commit"}
 ROLE_PROFILES = {"architect", "coordinator", "developer", "reviewer"}
 ARCHITECT = {"project", "document", "list", "show", "github",
@@ -987,12 +992,10 @@ def private_role_directory(home, root):
     return tempfile.TemporaryDirectory(prefix="hermes-role-context-", dir=temporary_root)
 
 
-def fresh_role_chat(role, context, instructions, env, *, toolsets, skill=None, timeout=900):
+def fresh_role_chat(role, context, instructions, env, *, toolsets, timeout=900):
     argv = ["hermes", "-p", role, "chat", "--in", str(context)]
     if toolsets is not None:
         argv.extend(["--toolsets", toolsets])
-    if skill:
-        argv.extend(["--skills", skill])
     argv.extend(["--oneshot", "--format", "stream-json", "-q", instructions])
     try:
         output = command(argv, cwd=context, env={**env, "TERMINAL_CWD": str(context)}, timeout=timeout)
@@ -1016,6 +1019,13 @@ def fresh_role_chat(role, context, instructions, env, *, toolsets, skill=None, t
     return final["text"].strip() + "\n"
 
 
+def default_cron_prompt(filename):
+    prompts = Path(__file__).resolve().with_name("cron-prompts")
+    if not prompts.is_dir():
+        prompts = prompts.parent / "code" / "cron-prompts"
+    return (prompts / filename).read_text(encoding="utf-8")
+
+
 def refresh_memory():
     from project import environment
 
@@ -1026,10 +1036,7 @@ def refresh_memory():
     env = {**environment(root, home=home), "HERMES_ENABLE_PROJECT_PLUGINS": "0"}
     for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME"):
         env.pop(name, None)
-    code = Path(__file__).resolve().parent
-    if (code / "code").is_dir():
-        code = code / "code"
-    instructions = (code / "cron-prompts" / "memory.md").read_text(encoding="utf-8")
+    instructions = default_cron_prompt("memory.md")
     results = {}
     with lock(home / "kanban-workflow" / "memory-refresh.lock", blocking=False) as lease:
         if lease is None:
@@ -1053,7 +1060,7 @@ def scheduled_run(role, prompt=None, *, toolsets=ROLE_TOOLSETS):
     with lock(home / "kanban-workflow" / f"{role}.lock", blocking=False) as lease:
         if lease is None:
             raise WorkflowError(f"A {role} run is already active")
-        manifest = policy()
+        manifest, revision = policy_and_revision()
         if manifest.get("mode") != "repository":
             if github_repo(git(root, "remote", "get-url", "origin")) != github_repo(
                 manifest["workspace"].get("source_url", manifest["workspace"]["url"])
@@ -1064,27 +1071,24 @@ def scheduled_run(role, prompt=None, *, toolsets=ROLE_TOOLSETS):
             with lock(home / "kanban-workflow" / "project-fetch.lock"):
                 git(root, "fetch", "--no-tags", "--no-recurse-submodules", "origin",
                     f"refs/heads/{branch}:{ref}")
-                policy()
-        instructions = {
-            "architect": ("Read the approved project documents and the live board. "
-                          "Record actionable direction on verified cards and summarize the next priorities. "
-                          "During rework, keep the PR link in References and cite the draft in comments as "
-                          "owner/repo#NUMBER with its exact head SHA."),
-            "coordinator": ("Reconcile the current board and review every parked card. "
-                            "Dispatch eligible work and resolve or escalate blockers. Check Done cards for authorized final merges "
-                            "or merge conflicts that require Developer rework. Summarize actual changes and operator requests."),
-        }
+                manifest, revision = policy_and_revision()
         env = {**environment(root, home=home), "HERMES_ENABLE_PROJECT_PLUGINS": "0"}
         for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME"):
             env.pop(name, None)
-        task = prompt or instructions[role]
         if role == "architect":
-            task = f"Project checkout: {root}\n\n{task}"
+            instructions = prompt or (
+                "Read the approved project documents and the live board. "
+                "Record actionable direction on verified cards and summarize the next priorities. "
+                "During rework, keep the PR link in References and cite the draft in comments as "
+                "owner/repo#NUMBER with its exact head SHA."
+            )
+        else:
+            instructions = prompt or default_cron_prompt("flow.md")
             if prompt is None and toolsets == ROLE_TOOLSETS:
-                toolsets += ",terminal,file"
+                toolsets += ",hermes_kanban_delivery"
+        task = f"Kanban board: {manifest['board']}\nProject checkout: {root}\nProject revision: {revision}\n\n{instructions}"
         with private_role_directory(home, root) as directory:
-            skill = "hermes-kanban-coordinator" if role == "coordinator" else None
-            content = fresh_role_chat(role, Path(directory), task, env, toolsets=toolsets, skill=skill)
+            content = fresh_role_chat(role, Path(directory), task, env, toolsets=toolsets)
         return {"status": "reconciled", "summary": content}
 
 

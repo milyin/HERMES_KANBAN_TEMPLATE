@@ -241,18 +241,21 @@ def cmd_install(args):
         if scoped_role:
             # Present these tools directly to the profile.
             command([*profile_config, "tools.tool_search.enabled", "off"], env=env)
-            defaults = ["hermes_kanban_role", "hermes_workprompt", "hermes_kanban_memory"]
-            if profile == "architect":
-                settings = read_yaml(profile_home / "config.yaml") or {}
-                platforms = settings.get("platform_toolsets") or {}
-                for platform in ("cli", "local", "cron"):
-                    current = platforms.get(platform)
-                    enabled = list(dict.fromkeys([*(defaults if current is None else current), "terminal", "file"]))
-                    if enabled != current:
-                        command([*profile_config, f"platform_toolsets.{platform}", json.dumps(enabled)], env=env)
-            elif bootstrap_plugin or not existed:
-                for platform in ("cli", "local", "cron"):
-                    command([*profile_config, f"platform_toolsets.{platform}", json.dumps(defaults)], env=env)
+            settings = read_yaml(profile_home / "config.yaml") or {}
+            platforms = settings.get("platform_toolsets") or {}
+            defaults = ["hermes_workprompt", "hermes_kanban_memory"]
+            native = ["kanban", "terminal", "file"]
+            if profile == "coordinator":
+                native.append("hermes_kanban_delivery")
+            for platform in ("cli", "local", "cron"):
+                current = platforms.get(platform)
+                existing = defaults if current is None else current
+                enabled = list(dict.fromkeys([
+                    *(name for name in existing if name not in {"hermes_kanban_role", "hermes_kanban_planning"}),
+                    *native,
+                ]))
+                if enabled != current:
+                    command([*profile_config, f"platform_toolsets.{platform}", json.dumps(enabled)], env=env)
     if configured_workprompts:
         runners["memory-refresh"] = ("refresh-memory",)
     for name, arguments in runners.items():
