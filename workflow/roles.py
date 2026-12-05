@@ -232,14 +232,11 @@ def all_reviewed_prs(card, *, allow_stacked=False, require_done=True):
         item.get("stack_parent") and not item.get("stack_retargeted") for item in stack_evidence
     ):
         raise WorkflowError("The dependent PR requires a new developer handoff and review against its final branch")
-    expected = {url.rstrip("/").lower(): item.get("head_sha")
-                for item in metadata.get("pull_requests", []) if (url := handoff_pr_url(item))}
+    expected = {url.rstrip("/").lower() for item in metadata.get("pull_requests", []) if (url := handoff_pr_url(item))}
     if metadata.get("pr_url"):
-        expected[metadata["pr_url"].rstrip("/").lower()] = metadata.get("head_sha")
-    if set(expected) != set(inputs):
+        expected.add(metadata["pr_url"].rstrip("/").lower())
+    if expected != set(inputs):
         raise WorkflowError("The reviewer did not record every pull request in the developer handoff")
-    if any(head and head != inputs[url][1] for url, head in expected.items()):
-        raise WorkflowError("The reviewed head differs from the verified developer handoff")
     return inputs
 
 
@@ -248,13 +245,10 @@ def automation_approval(review):
     return bool(lines and AUTOMATION_SIGNATURE.fullmatch(lines[-1].strip().strip("*_`").strip()))
 
 
-def require_reviewed_base(card, url, pr):
-    metadata = developer_handoff(card).get("metadata") or {}
-    candidates = metadata.get("pull_requests") or [metadata]
-    tested = next((item.get("base_branch") for item in candidates
-                   if (handoff_pr_url(item) or "").rstrip("/").lower() == url.rstrip("/").lower()), None)
-    if tested and tested != pr["baseRefName"]:
-        raise WorkflowError("The live pull request base differs from the verified developer handoff")
+def require_approved_base(manifest, repository, pr):
+    entry = repo_policy(manifest, repository)
+    if pr["baseRefName"] not in {entry.get("base_branch"), entry.get("final_branch")}:
+        raise WorkflowError("The live pull request targets an unapproved project base")
 
 
 def exact_approval(reviews, operator, head):
@@ -333,8 +327,7 @@ def release(args):
         targets = all_reviewed_prs(card)
         if args.action == "archive":
             for url, head in targets.values():
-                _, _, pr = inspect_release(manifest, url, head, merged=True)
-                require_reviewed_base(card, url, pr)
+                inspect_release(manifest, url, head, merged=True)
             latest = show(args.card)
             if all_reviewed_prs(latest) != targets or completion_event(latest) != completion_event(card):
                 raise WorkflowError("The latest review changed while checking the archive")
@@ -365,8 +358,7 @@ def release(args):
         if args.action == "ready":
             for accepted_url, accepted_head in targets.values():
                 accepted_repo, _, accepted_pr = pull_request(accepted_url)
-                repo_policy(manifest, accepted_repo)
-                require_reviewed_base(card, accepted_url, accepted_pr)
+                require_approved_base(manifest, accepted_repo, accepted_pr)
                 if accepted_pr["headRefOid"] != accepted_head or accepted_pr["state"] not in {"OPEN", "MERGED"}:
                     raise WorkflowError("A pull request no longer matches the complete accepted handoff")
             repository, number, pr = pull_request(url)
@@ -384,8 +376,7 @@ def release(args):
             if pr["isDraft"] or pr["headRefOid"] != head or pr["state"] != "OPEN":
                 raise WorkflowError("The intended revision is not confirmed ready on GitHub")
             return {"status": "ready", "url": url, "head": head, "changed": changed}
-        repository, number, pr = inspect_release(manifest, url, head, merged=False)
-        require_reviewed_base(card, url, pr)
+        repository, number, _ = inspect_release(manifest, url, head, merged=False)
         if all_reviewed_prs(show(args.card)) != targets:
             raise WorkflowError("The latest review changed during merge verification")
         app_gh(repository, "pr", "merge", number, f"--{args.method}", "--match-head-commit", head)
@@ -402,8 +393,7 @@ def conflict_handoff(args):
         raise WorkflowError("The conflicted PR must be part of the current Done review")
     url, head = target
     repository, number, pr = pull_request(url)
-    repo_policy(manifest, repository)
-    require_reviewed_base(card, url, pr)
+    require_approved_base(manifest, repository, pr)
     if pr["state"] != "OPEN" or pr["headRefOid"] != head or pr["mergeable"] != "CONFLICTING":
         raise WorkflowError("GitHub must confirm conflicts on the exact accepted, open PR")
     return {
@@ -478,10 +468,8 @@ def retarget_draft(args, *, developer_run=None):
         component = next((item for item in components if (item.get("pr_url") or "").rstrip("/").lower() == url), {})
         parent = component.get("stack_parent")
         original = component.get("stack_base") or {}
-        head = component.get("head_sha") or ""
-        if (not parent or component.get("stack_retargeted") or not SHA.fullmatch(head)
-                or component.get("published_head_sha") != head):
-            raise WorkflowError("The current handoff has no exact published stacked revision for this pull request")
+        if not parent or component.get("stack_retargeted"):
+            raise WorkflowError("The current handoff has no stacked draft for this pull request")
         match = PR_PATTERN.fullmatch(url)
         if not match:
             raise WorkflowError("Provide the full stacked pull request URL")
@@ -503,20 +491,20 @@ def retarget_draft(args, *, developer_run=None):
         endpoint = f"/repos/{repository}/pulls/{number}"
         branch = f"kanban/{args.card}"
 
-        def verified_base():
+        def live_draft():
             pr = github_app.api(endpoint, token)
             source, target, author = (pr.get(key) or {} for key in ("head", "base", "user"))
             if (pr.get("state") != "open" or pr.get("draft") is not True
                     or (pr.get("html_url") or "").rstrip("/").lower() != url
-                    or source.get("sha") != head or source.get("ref") != branch
+                    or not SHA.fullmatch(source.get("sha") or "") or source.get("ref") != branch
                     or str(author.get("login") or "").lower() != f"{config['slug']}[bot]"
                     or str(author.get("type") or "").lower() != "bot"
                     or any(str((ref.get("repo") or {}).get("full_name") or "").lower() != repository
                            for ref in (source, target))):
-                raise WorkflowError("The live open draft does not match the App and exact saved child branch and head")
-            return target.get("ref")
+                raise WorkflowError("The live open draft does not match the App and child branch")
+            return target.get("ref"), source["sha"]
 
-        base = verified_base()
+        base, head = live_draft()
         if base not in {original["branch"], final}:
             raise WorkflowError("The child draft already targets a different branch")
         changed = base != final
@@ -525,8 +513,10 @@ def retarget_draft(args, *, developer_run=None):
             if ((latest["task"]["status"], latest["task"].get("current_run_id"))
                     != (task["status"], task.get("current_run_id")) or developer_handoff(latest) != handoff):
                 raise WorkflowError("The card or saved handoff changed during retarget verification")
+            if live_draft() != (base, head):
+                raise WorkflowError("The child draft changed during retarget verification")
             github_app.api(endpoint, token, {"base": final}, method="PATCH")
-        if verified_base() != final:
+        if live_draft() != (final, head):
             raise WorkflowError("GitHub did not confirm the same child draft at its intended final base")
         return {"status": "retargeted", "url": url, "head": head, "base": final, "changed": changed,
                 "card": show(args.card)["task"]}
@@ -778,13 +768,13 @@ def queue_evidence(args):
         if "reported_prs" in work:
             from components import intake_components
 
-            pulls = work["reported_prs"]
+            pulls = [pull_request(item["pr_url"]) for item in work["reported_prs"]]
             intake["components"] = intake_components([
-                {"repository": item["target"], "pr": item["pr_url"]} for item in pulls
+                {"repository": repository, "pr": pr["url"]} for repository, _, pr in pulls
             ])
             work = {"components": [
-                {"name": item["target"], "verified_pr": item["pr_url"], "verified_head_sha": item["head_sha"]}
-                for item in pulls
+                {"name": repository, "verified_pr": pr["url"], "verified_head_sha": pr["headRefOid"]}
+                for repository, _, pr in pulls
             ]}
         elif "components" not in intake:
             from kanban import component_specs

@@ -119,9 +119,9 @@ class RolesTest(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowError, "independent reviewer"):
             roles.latest_review(card)
 
-    def test_conflict_handoff_requires_exact_open_pr_at_the_reviewed_base(self):
+    def test_conflict_handoff_requires_reviewed_head_and_approved_live_base(self):
         card = reviewed_card()
-        card["runs"][1]["metadata"]["pull_requests"][0].update(head_sha=HEAD, base_branch="develop")
+        card["runs"][1]["metadata"]["pull_requests"][0].update(head_sha=OLD_HEAD, base_branch="main")
         args = SimpleNamespace(card="t_a", url=URL)
         candidate = {"headRefOid": HEAD, "baseRefName": "develop", "state": "OPEN", "mergeable": "CONFLICTING"}
         with patch.object(roles, "policy", return_value=MANIFEST), patch.object(roles, "show", return_value=card), \
@@ -155,7 +155,7 @@ class RolesTest(unittest.TestCase):
     def test_reviewer_completion_readies_a_draft_from_a_url_handoff(self):
         card = reviewed_card()
         card["runs"][1]["metadata"]["pull_requests"] = [
-            {"url": URL, "head_sha": HEAD, "base_branch": "develop"},
+            {"url": URL, "head_sha": OLD_HEAD, "base_branch": "main"},
         ]
         pull = {"isDraft": True, "headRefOid": HEAD, "baseRefName": "main", "state": "OPEN"}
         args = roles.parser().parse_args(["--role", "reviewer", "finish-review", "t_a", "2"])
@@ -168,7 +168,7 @@ class RolesTest(unittest.TestCase):
                 patch.object(roles, "lock", return_value=nullcontext()), \
                 patch.object(roles, "pull_request", return_value=("example/project", "42", pull)), \
                 patch.object(roles, "app_gh", side_effect=mark_ready) as app:
-            with self.assertRaisesRegex(WorkflowError, "base differs"):
+            with self.assertRaisesRegex(WorkflowError, "unapproved project base"):
                 roles.perform(args)
             pull.update(baseRefName="develop", headRefOid=OLD_HEAD)
             with self.assertRaisesRegex(WorkflowError, "no longer matches"):
@@ -377,8 +377,7 @@ class RolesTest(unittest.TestCase):
 
     def test_retarget_changes_only_app_draft_base_after_verified_merge(self):
         parent = {"card": "t_b", "pr_url": URL.replace("42", "41"), "head_sha": OLD_HEAD, "branch": "kanban/t_b"}
-        component = {"pr_url": URL, "head_sha": HEAD, "published_head_sha": HEAD,
-                     "stack_parent": "t_b", "stack_base": parent}
+        component = {"pr_url": URL, "stack_parent": "t_b", "stack_base": parent}
         card = {"task": {"status": "blocked"},
                 "runs": [{"id": 4, "profile": "developer", "outcome": "review_requested",
                           "metadata": {"pull_requests": [component]}}]}

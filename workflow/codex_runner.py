@@ -22,7 +22,7 @@ from kanban import (CODEX_MODEL_FILE, PUBLICATION_EVIDENCE, SESSION_RESTART, SOU
                     cli as kanban_cli, collect_verified_prs, component_specs, emit, hermes_home, load, lock,
                     native_worktree_evidence, pending_session_restart, plain_repository_marker,
                     plain_repository_workspace, project_manifest, project_pin, project_workspace, read_card,
-                    read_card_data, read_intake, references_db, reported_pr_evidence, save, saved_thread, verified_reference_urls,
+                    read_card_data, read_intake, references_db, reported_pr_links, save, saved_thread, verified_reference_urls,
                     validate_intake, verified_stack_base, verify_run, workprompt_repository, writeback_references)
 from repository import git_evidence, github_repo, prepare_native_workspace, prepare_workspace, verify_pr_checkout
 from worker_github import developer_environment
@@ -296,13 +296,12 @@ def finish(directory, work, thread_id, initial, report, operator_attached, conve
     artifacts = safe_artifacts(workspace, report["artifacts"]) if report else []
     if report_args is not None:
         try:
-            if work.get("workspace_mode") == "single-repository":
+            pulls = reported_pr_links(report_args, work, (report or {}).get("pull_requests", []))
+            if not pulls and work.get("workspace_mode") == "single-repository":
                 native_worktree_evidence(work, evidence)
                 if evidence["local_changes"]:
                     raise WorkflowError("Uncommitted files remain in the Hermes worktree")
                 work = {**work, "verified_head_sha": evidence["head_sha"]}
-            pulls = reported_pr_evidence(report_args, work, (report or {}).get("pull_requests", []),
-                                         native_head=evidence.get("head_sha"))
         except (WorkflowError, OSError, ValueError, RuntimeError) as exc:
             return {"status": "blocked", "reason": str(exc), "metadata": evidence, "artifacts": artifacts}
         evidence["pull_requests"] = pulls
@@ -584,7 +583,7 @@ def prepare_reported_workspace(args, workspace, card, source, manifest, previous
     reports = previous.get("reported_prs")
     if reports is None:
         reports = [
-            {"pr_url": item["verified_pr"], "head_sha": item.get("verified_head_sha"), "base_branch": item["base_branch"],
+            {"pr_url": item["verified_pr"],
              **{key: item[key] for key in ("stack_parent", "stack_base", "stack_retargeted") if key in item}}
             for item in previous.get("components", [previous]) if item.get("verified_pr")
         ]

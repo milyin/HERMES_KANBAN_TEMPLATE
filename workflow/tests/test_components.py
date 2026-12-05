@@ -362,12 +362,13 @@ class ProjectHandoffTest(unittest.TestCase):
             code, result = self.invoke("run", request_args=["--instruction-file", str(task_file)])
         self.assertEqual((0, "ready"), (code, result["status"]))
         tokens.assert_called_once_with(config, ["example/client", "example/server"])
-        self.assertEqual(urls, [item["pr_url"] for item in result["metadata"]["pull_requests"]])
+        links = [{"pr_url": url} for url in urls]
+        self.assertEqual(links, result["metadata"]["pull_requests"])
         self.assertFalse((self.workspace / "repos").exists())
-        self.assertEqual(urls, [item["pr_url"] for item in self.invoke("inspect", with_run=False)[1]["pull_requests"]])
 
         self.published["example/server"]["headRefOid"] = "b" * 40
-        self.assertIn("changed after handoff", self.invoke("inspect", with_run=False)[1]["pr_problem"])
+        self.published["example/server"]["baseRefName"] = "release"
+        self.assertEqual(links, self.invoke("inspect", with_run=False)[1]["pull_requests"])
 
     def test_reported_stack_verifies_predecessor_and_merged_base(self):
         repo = "example/client"
@@ -382,7 +383,7 @@ class ProjectHandoffTest(unittest.TestCase):
         with patch.object(kanban, "read_pr", return_value=pr), \
                 patch.object(kanban, "verified_stack_base", return_value=predecessor) as stack, \
                 patch.object(kanban, "command", return_value="ahead") as compare:
-            (staged,) = kanban.reported_pr_evidence(args, work, [url])
+            (staged,) = kanban.reported_pr_links(args, work, [url])
             self.assertEqual(predecessor, staged["stack_base"])
             self.assertIn(f"{predecessor['head_sha']}...{sha}", compare.call_args.args[0][2])
             stack.assert_called_once_with(args, PARENT, repo)
@@ -391,7 +392,7 @@ class ProjectHandoffTest(unittest.TestCase):
             merged = {**predecessor, "merge_sha": "b" * 40}
             stack.return_value = merged
             work["reported_prs"] = [staged]
-            (retargeted,) = kanban.reported_pr_evidence(args, work, [url])
+            (retargeted,) = kanban.reported_pr_links(args, work, [url])
             self.assertTrue(retargeted["stack_retargeted"])
             self.assertEqual(merged, retargeted["stack_base"])
             stack.assert_called_with(args, PARENT, repo, merged=True)
@@ -399,7 +400,7 @@ class ProjectHandoffTest(unittest.TestCase):
 
             compare.return_value = "diverged"
             with self.assertRaisesRegex(kanban.WorkflowError, "does not include the verified predecessor"):
-                kanban.reported_pr_evidence(args, work, [url])
+                kanban.reported_pr_links(args, work, [url])
 
     def test_single_candidate_in_an_unrelated_workspace_keeps_legacy_metadata(self):
         candidate = self.run_candidate(write_names=("client",), pins=(), legacy=True)

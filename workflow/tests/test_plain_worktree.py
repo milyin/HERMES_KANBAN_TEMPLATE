@@ -18,7 +18,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import codex_runner
 import kanban
 import project
-import repository
 import workprompts
 
 
@@ -152,15 +151,6 @@ class PlainWorktreeTest(unittest.TestCase):
         self.worker_environment = server.call_args.args[1] if server.called else {}
         return result
 
-    def github_pr(self, url, target):
-        self.assertEqual(PR_URL, url)
-        self.assertEqual("example/repo", target)
-        return {
-            "url": url, "state": "OPEN", "headRefName": self.branch, "baseRefName": "main",
-            "headRefOid": self.git(self.workspace, "rev-parse", "HEAD"),
-            "headRepository": {"nameWithOwner": "example/repo"}, "mergeable": "MERGEABLE",
-        }
-
     def test_session_offers_the_managed_root_session_command(self):
         kanban.save(self.run_dir / "result.json", {"status": "ready"})
         kanban.save(self.directory / "thread.json", {"thread_id": "thread", "started": True})
@@ -207,23 +197,20 @@ class PlainWorktreeTest(unittest.TestCase):
         self.git(self.workspace, "commit", "--allow-empty", "-m", "Post-handoff change")
         self.assertIn("changed after", self.invoke("inspect")["workspace_problem"])
 
-    def test_verified_pr_uses_native_branch_and_records_exact_base_and_references(self):
+    def test_pr_handoff_passes_the_link_without_tracking_the_worktree_head(self):
         self.setup_pr_origin()
         self.git(self.workspace, "switch", "-c", "card/custom-branch")
         self.branch = "card/custom-branch"
-        with patch.object(kanban, "read_pr", side_effect=self.github_pr):
+        with patch.object(kanban, "read_pr") as live:
             result = self.run_developer(pr_url=PR_URL, excerpt="Implement the task and open a PR.")
+            self.git(self.workspace, "commit", "--allow-empty", "-m", "Post-handoff change")
             reviewer = self.invoke("inspect")
+        live.assert_not_called()
         self.assertEqual("ready", result["status"])
         self.assertEqual("verified", result["references_writeback"]["status"])
         self.assertIn(PR_URL, self.card_body())
-        self.assertNotIn("components", result["metadata"])
         for evidence in (result["metadata"], reviewer):
-            self.assertEqual("card/custom-branch", evidence["worktree_branch"])
-            (pull,) = evidence["pull_requests"]
-            self.assertEqual("main", pull["base_branch"])
-            self.assertEqual(evidence["head_sha"], pull["published_head_sha"])
-            self.assertEqual(str(self.workspace), pull["verification_checkout"])
+            self.assertEqual([{"pr_url": PR_URL}], evidence["pull_requests"])
 
     def test_native_app_worktree_passes_auth_to_codex(self):
         import github_app
@@ -233,23 +220,20 @@ class PlainWorktreeTest(unittest.TestCase):
 
         with patch.object(github_app, "read_project_config", return_value=config), \
                 patch.object(github_app, "load_config", return_value=config), \
-                patch.object(github_app, "developer_tokens", return_value={"example/repo": "fixture-token"}) as tokens, \
-                patch.object(kanban, "read_pr", side_effect=self.github_pr):
+                patch.object(github_app, "developer_tokens", return_value={"example/repo": "fixture-token"}) as tokens:
             result = self.run_developer(pr_url=PR_URL, excerpt=f"Update {PR_URL}.")
         self.assertEqual("ready", result["status"])
         self.assertEqual(PR_URL, kanban.load(self.directory / "work.json")["reported_prs"][0]["pr_url"])
         self.assertEqual("fixture-token", self.worker_environment["GH_TOKEN"])
         tokens.assert_called_once_with(config, ["example/repo"])
 
-    def test_single_repository_cards_reject_a_pr_head_different_from_the_worktree(self):
+    def test_single_repository_cards_reject_a_pr_for_a_different_repository(self):
         self.setup_pr_origin()
-        def stale_pr(url, target):
-            return {**self.github_pr(url, target), "headRefOid": "a" * 40}
-
-        with patch.object(kanban, "read_pr", side_effect=stale_pr):
-            result = self.run_developer(pr_url=PR_URL)
+        other_pr = PR_URL.replace("example/repo", "example/other")
+        result = self.run_developer(pr_url=other_pr)
         self.assertEqual("blocked", result["status"])
-        self.assertIn("differs from the Hermes worktree", result["reason"])
+        self.assertIn("different repository from the Hermes card worktree", result["reason"])
+        self.assertNotIn(other_pr, self.card_body())
         self.assertNotIn(PR_URL, self.card_body())
         self.assertEqual([str(self.workspace / "test-results.log")], result["artifacts"])
 

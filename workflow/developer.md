@@ -23,6 +23,6 @@ Follow it with `process_manage` and read `result.json` from the run directory wh
 
 ## Hand off the result
 
-For a ready result, attach the evidence and use `kanban_request_review` with the Reviewer. Include the verified PR metadata and the returned attachment IDs. For evidence-only work, pass `evidence_draft`, components, and the test receipt attachment IDs. If the operator joined the session, confirm the final outcome before handing off.
+For a ready result, use `kanban_request_review` with the Reviewer. Include the reported PR links and any stack details. For local work, attach the deliverables. For evidence-only work, pass `evidence_draft`, components, and the test receipt attachment IDs. If the operator joined the session, confirm the final outcome before handing off.
 
 For blockers, record the exact problem and preserve the checkout, draft, and session. Use `needs_input` with the launcher's verbatim allowlist reason. Use `capability` for an unusable session and flag it for the Coordinator. Mention any model fallback. Keep task decisions on the card and durable lessons in project memory.
