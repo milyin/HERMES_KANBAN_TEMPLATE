@@ -143,7 +143,9 @@ class InstallRefreshTest(unittest.TestCase):
                 self.assertFalse(installed.exists())
             else:
                 self.assertEqual((kanban.SOURCE / "skills" / role / "SKILL.md").read_bytes(), installed.read_bytes())
-        self.assertEqual((kanban.SOURCE / "architect.md").read_bytes(), (home / "profiles" / "architect" / "SOUL.md").read_bytes())
+            prompt = (kanban.SOURCE / f"{role}.md").read_bytes()
+            self.assertEqual(prompt, (home / "profiles" / role / "SOUL.md").read_bytes())
+            self.assertEqual(prompt, (home / "kanban-workflow" / "profiles" / role / "SOUL.md").read_bytes())
         runtime = home / "kanban-workflow"
         for source, filenames in ((kanban.SOURCE, WORKFLOW_FILES), (install.TEMPLATE / "scripts", PROJECT_FILES)):
             for filename in filenames:

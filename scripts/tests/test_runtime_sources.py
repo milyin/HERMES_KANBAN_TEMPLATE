@@ -151,6 +151,19 @@ class RuntimeSourcesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "copies of workflow/role_plugin.py differ"):
             self.capture()
 
+    def test_plain_prompt_is_backported_verbatim(self):
+        name = "workflow/developer.md"
+        self.commit_baseline({name: 'Run `"$HERMES_KANBAN_HOME/bin/launcher" prepare`.\n'})
+        prompt = (self.template / name).read_bytes()
+        (self.home / self.live_soul).write_bytes(prompt)
+        self.assertEqual(self.baseline, self.capture())
+
+        edited = prompt + f"An example: `{self.launcher} prepare`.\r\n".encode()
+        (self.home / self.live_soul).write_bytes(edited)
+        captured = self.capture()
+        result = subprocess.check_output(["git", "-C", str(self.template), "show", f"{captured}:{name}"])
+        self.assertEqual(edited, result)
+
     def test_pre_refresh_check_does_not_recapture_staged_soul_after_a_live_edit(self):
         write(self.home, self.live_soul, f"Local guidance. Run `{self.launcher} prepare`.\n")
         captured = self.capture()
@@ -183,12 +196,14 @@ class RuntimeSourcesTest(unittest.TestCase):
 
     def test_partial_refresh_recognizes_both_template_revisions_and_retains_operator_edits(self):
         write(self.template, "workflow/roles.py", "updated roles\n")
-        write(self.template, "workflow/developer.md", "Updated `@LAUNCHER@ prepare`.\n")
+        prompt = 'Updated `"$HERMES_KANBAN_HOME/bin/launcher" prepare`.\n'
+        write(self.template, "workflow/developer.md", prompt)
         git(self.template, "add", "workflow")
         git(self.template, "commit", "-m", "Attempted refresh")
         attempted = git(self.template, "rev-parse", "HEAD")
         write(self.home, self.runtime_roles, "updated roles\n")
-        write(self.home, self.live_soul, f"Updated `{self.launcher} prepare`.\n")
+        self.assertEqual(self.baseline, capture_runtime(self.template, self.home, self.baseline, also_installed=attempted))
+        write(self.home, self.live_soul, prompt)
         self.assertEqual(self.baseline, capture_runtime(self.template, self.home, self.baseline, also_installed=attempted))
         write(self.home, self.live_soul, f"Local `{self.launcher} prepare`.\n")
         revision = capture_runtime(self.template, self.home, self.baseline, also_installed=attempted)

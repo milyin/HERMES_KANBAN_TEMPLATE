@@ -175,12 +175,11 @@ def cmd_install(args):
     sys.path.insert(0, str(installer_modules))
     try:
         from project_policy import read_yaml
-        from runtime_packages import ROLES, SKILL_ROOTS, deploy, prepare
+        from runtime_packages import ROLES, SKILL_ROOTS, deploy, prepare, write_atomic
     finally:
         sys.path.pop(0)
     packages = prepare(SOURCE.parent, home)
     destination = home / "kanban-workflow"
-    launcher = shlex.join([sys.executable, str(destination / "kanban.py")])
     env = {**os.environ, "HERMES_HOME": str(home)}
     codex_config = home / "codex" / "config.toml"
     if not args.refresh:
@@ -203,8 +202,7 @@ def cmd_install(args):
             f"name: {profile}\nversion: 1.0.0\ndescription: {description}\n"
             "distribution_owned:\n  - SOUL.md\n"
         ))
-        text = (SOURCE / f"{profile}.md").read_text().replace("@LAUNCHER@", launcher)
-        write_file(directory / "SOUL.md", text)
+        write_atomic(directory / "SOUL.md", (SOURCE / f"{profile}.md").read_bytes(), 0o600)
         if (home / "profiles" / profile / "config.yaml").is_file():
             existing_profiles.add(profile)
         command(["hermes", "profile", "install", str(directory), "--force", "--yes"], env=env)
