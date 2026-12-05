@@ -43,6 +43,8 @@ class DraftRemote:
         self.pr = None
         self.writes = []
         self.timeout_after_create = False
+        self.ignore_evidence_update = False
+        self.head_after_evidence = None
 
     def request(self, path, token, body=None, *, method=None):
         prefix = f"/repos/{self.repo}"
@@ -57,10 +59,18 @@ class DraftRemote:
         if path.startswith(f"{prefix}/pulls?"):
             return [{"number": 7}] if self.pr is not None else []
         if path == f"{prefix}/pulls/7":
+            if method == "PATCH":
+                if set(body) != {"body"}:
+                    raise AssertionError(body)
+                self.writes.append(("evidence", body["body"]))
+                if not self.ignore_evidence_update:
+                    self.pr["body"] = body["body"]
+                if self.head_after_evidence:
+                    self.head = self.pr["head"]["sha"] = self.head_after_evidence
             return self.pr
         if path == f"{prefix}/pulls" and body:
             self.writes.append(("draft", body))
-            self.create_draft()
+            self.create_draft(body["body"])
             if self.timeout_after_create:
                 raise github_app.GitHubError(path)
             return self.pr
@@ -74,10 +84,11 @@ class DraftRemote:
         if self.pr:
             self.pr["head"]["sha"] = sha
 
-    def create_draft(self):
+    def create_draft(self, body=""):
         self.pr = {
             "number": 7, "html_url": f"https://github.com/{self.repo}/pull/7",
             "state": "open", "draft": True, "user": {"login": "example-app[bot]", "type": "Bot"},
+            "body": body,
             "base": {"ref": self.base_branch, "sha": self.base, "repo": {"full_name": self.repo}},
             "head": {"ref": self.branch, "sha": self.head, "repo": {"full_name": self.repo}},
         }
@@ -139,7 +150,56 @@ class PublishCandidateTest(unittest.TestCase):
         self.remote.create_draft()
         result = self.publish({"head_sha": updated, "pr_url": self.remote.pr["html_url"]})
         self.assertEqual(updated, result["published_head_sha"])
-        self.assertEqual([("push", updated)], self.remote.writes)
+        self.assertEqual(("push", updated), self.remote.writes[0])
+        self.assertEqual("evidence", self.remote.writes[1][0])
+
+    def test_existing_draft_refreshes_managed_evidence_and_keeps_other_text(self):
+        first = publication.publish_candidates(POLICY, [self.evidence], CARD, "Card title", verification="Old tests. See #67.")[0]
+        human = "\n\nOperator note with https://github.com/example/component/issues/18.\n"
+        self.remote.pr["body"] += human
+        git(self.checkout, "commit", "--allow-empty", "-m", "Revision")
+        updated = git(self.checkout, "rev-parse", "HEAD")
+        component = {**self.evidence, "head_sha": updated, "pr_url": first["pr_url"]}
+        result = publication.publish_candidates(POLICY, [component], CARD, "New title", verification="Current tests passed.")[0]
+        self.assertEqual(first["pr_url"], result["pr_url"])
+        self.assertIn(f"Verified commit: `{updated}`.", self.remote.pr["body"])
+        self.assertIn("Current tests passed.", self.remote.pr["body"])
+        self.assertIn("#67", self.remote.pr["body"])
+        self.assertTrue(self.remote.pr["body"].endswith(human))
+        self.assertNotIn("Old tests.", self.remote.pr["body"])
+        self.assertEqual(["push", "draft", "push", "evidence"], [kind for kind, _ in self.remote.writes])
+        self.assertEqual(result, publication.publish_candidates(POLICY, [component], CARD, "New title",
+                                                                 verification="Current tests passed.")[0])
+        self.assertEqual(4, len(self.remote.writes))
+
+    def test_repair_updates_only_evidence_on_the_already_published_head(self):
+        old = f"Candidate for Hermes Kanban card `{CARD}`.\n\nAddresses #67.\n\nDeveloper-verified head: `{self.base}`.\n\nOld receipts."
+        self.remote.head = self.head
+        self.remote.create_draft(old)
+        component = {**self.evidence, "pr_url": self.remote.pr["html_url"]}
+        result = publication.publish_candidates(POLICY, [component], CARD, "Title", verification="Exact-head tests passed.",
+                                                update_only=True)[0]
+        self.assertEqual(self.head, result["head_sha"])
+        self.assertEqual(["evidence"], [kind for kind, _ in self.remote.writes])
+        self.assertIn(f"Earlier verification for commit: `{self.base}`.", self.remote.pr["body"])
+        self.assertIn("Addresses #67.", self.remote.pr["body"])
+        self.assertIn("Old receipts.", self.remote.pr["body"])
+        self.assertIn("Exact-head tests passed.", self.remote.pr["body"])
+        self.push_candidate.assert_not_called()
+
+    def test_repair_fails_if_head_moves_or_github_does_not_confirm_evidence(self):
+        for condition, expected in (("ignore_evidence_update", "requested test evidence"),
+                                    ("head_after_evidence", "exact launcher-verified commit")):
+            with self.subTest(condition=condition):
+                self.remote.head = self.head
+                self.remote.create_draft("Operator text")
+                setattr(self.remote, condition, True if condition == "ignore_evidence_update" else "b" * 40)
+                component = {**self.evidence, "pr_url": self.remote.pr["html_url"]}
+                with self.assertRaisesRegex(WorkflowError, expected):
+                    publication.publish_candidates(POLICY, [component], CARD, "Title", verification="Tests passed.",
+                                                   update_only=True)
+                setattr(self.remote, condition, None)
+        self.push_candidate.assert_not_called()
 
     def test_ready_or_foreign_draft_blocks_even_at_exact_head(self):
         self.remote.head = self.head
@@ -209,7 +269,7 @@ class PublishCandidateTest(unittest.TestCase):
                      "stack_retargeted": True, "pr_url": self.remote.pr["html_url"]}
         verify = Mock()
         publication.publish_candidate(signed_policy, candidate, CARD, "Card title", stack_verifier=verify)
-        self.assertEqual([], self.remote.writes)
+        self.assertEqual(["evidence"], [kind for kind, _ in self.remote.writes])
         self.remote.predecessor["merge_commit_sha"] = "b" * 40
         with self.assertRaisesRegex(WorkflowError, "predecessor merge"):
             publication.publish_candidate(signed_policy, candidate, CARD, "Card title", stack_verifier=verify)

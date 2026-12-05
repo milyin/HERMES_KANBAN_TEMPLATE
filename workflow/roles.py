@@ -40,7 +40,7 @@ ARCHITECT = {"project", "document", "list", "show", "github",
 COORDINATOR = {"project", "document", "list", "show", "github", "attachments",
                "comment", "assign", "edit", "link", "specify", "promote", "schedule", "unblock", "reopen-review",
                "escalate", "clear-escalation", "dispatch", "evidence-only", "restart-session", "resume-stack", "merge",
-               "rework-conflict", "archive"}
+               "rework-conflict", "archive", "repair-publication"}
 OPERATOR_PUBLICATION_ACTIONS = {"publish", "ready", "draft", "retarget"}
 STACK_REVIEW_ACCEPTED = "Stack accepted for final-base retargeting"
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -880,7 +880,8 @@ def publish_locked(args):
                     raise WorkflowError("The live predecessor does not match the saved stack evidence")
 
             options["stack_verifier"] = stack_verifier
-        published = publish_candidates(manifest, pending, args.card, metadata["title"], **options) if pending else []
+        published = publish_candidates(manifest, pending, args.card, metadata["title"], body=result.get("summary"),
+                                       verification=result.get("verification"), **options) if pending else []
     else:
         published = metadata["pull_requests"]
     verified = json.loads(command(installed_command("handoff", args.card, args.run_id, "--board", manifest["board"])))
@@ -910,6 +911,71 @@ def publish_locked(args):
 def publish(args):
     with lock(hermes_home() / "kanban-workflow" / "dispatch.lock"):
         return publish_locked(args)
+
+
+def repair_publication(args):
+    from components import check_component_stack, check_components, save_verified_components
+    from github_app import app_callback
+    from kanban import (PUBLICATION_EVIDENCE, collect_verified_prs, publication_work, verified_stack_base,
+                        writeback_references)
+    from publication import publish_candidates
+
+    manifest = policy()
+    scope = SimpleNamespace(card=args.card, board=manifest["board"], run_id=args.run_id)
+    directory = card_dir(scope)
+    with lock(hermes_home() / "kanban-workflow" / "dispatch.lock"), lock(directory / "run.lock", blocking=False) as lease:
+        if lease is None:
+            raise WorkflowError("Wait for the current card launcher to finish")
+        card = show(args.card)
+        task = card["task"]
+        latest = max(card["runs"], key=lambda run: run["id"], default={})
+        if (task["status"] == "review" and task["assignee"] == "reviewer"
+                and (developer_handoff(card).get("metadata") or {}).get("publication_repair_run") == args.run_id):
+            return {"status": "review", "card": task, "changed": False}
+        if (task["status"] not in {"triage", "blocked", "todo", "ready"} or task["assignee"] != "developer"
+                or task.get("current_run_id") or task.get("claim_lock") or latest.get("profile") != "developer"
+                or latest.get("id") != args.run_id or not latest.get("ended_at")):
+            raise WorkflowError("Repair requires the latest settled Developer run on this card")
+
+        run_dir = directory / "runs" / str(args.run_id)
+        result_path = run_dir / "result.json"
+        final = load(result_path, {})
+        receipt = load(run_dir / PUBLICATION_EVIDENCE)
+        if receipt is None and final.get("status") in {"ready", "awaiting_publication"}:
+            receipt = final
+        if not receipt or not (receipt.get("verification") or "").strip():
+            raise WorkflowError("No saved exact-head test receipt. Have the Developer rerun github_app_publish with its evidence")
+        work = publication_work(scope, directory, receipt)
+        if not task.get("workspace_path") or Path(task["workspace_path"]).resolve() != Path(work["cwd"]):
+            raise WorkflowError("The saved candidate no longer matches the card workspace")
+        checked = check_components(work, {}, expected=receipt["metadata"]["components"])
+        pending = [component for component in checked if component["mode"] == "pr" and not component.get("already_merged")]
+        if not pending or any(not component.get("pr_url") for component in pending):
+            raise WorkflowError("Repair requires the exact tested heads to already be published to their saved drafts")
+
+        def verify_stack(component):
+            check_component_stack(component, lambda *pos, **kw: verified_stack_base(scope, *pos, **kw))
+
+        with app_callback():
+            publish_candidates(manifest, pending, args.card, receipt["metadata"]["title"],
+                               body=receipt.get("summary"), verification=receipt["verification"],
+                               stack_verifier=verify_stack, update_only=True)
+        checked = check_components(work, {}, expected=checked)
+        metadata = {**receipt["metadata"], "components": checked, "publication_repair_run": args.run_id}
+        collect_verified_prs(metadata)
+        paths = list(dict.fromkeys([*receipt.get("artifacts", []), *final.get("artifacts", [])]))
+        metadata["artifact_receipts"] = preserve_artifacts(
+            kanban, hermes_home(), args.card, Path(work["cwd"]), paths, evidence_directory(manifest, args.card))
+        recovered = {**final, **receipt, "status": "ready", "metadata": metadata, "artifacts": paths}
+        recovered.pop("reason", None)
+        recovered = writeback_references(scope, recovered, initial=False)
+        save(result_path, recovered)
+        if recovered.get("references_writeback", {}).get("status") != "verified":
+            raise WorkflowError("Draft evidence verified but Kanban References still require reconciliation")
+        save(directory / "work.json", save_verified_components(work, checked))
+        return {"status": "repair_review_pending", "card": args.card, "run_id": args.run_id,
+                "database": str(references_db(scope)), "metadata": metadata,
+                "summary": receipt.get("summary") or "Recovered the exact-head publication evidence."}
 
 
 def private_role_directory(home, root):
@@ -1066,7 +1132,7 @@ def parser():
         if action in {"show", "attachments", "comment", "assign", "edit", "link", "specify", "promote",
                       "schedule", "unblock", "reopen-review", "escalate", "clear-escalation", "publish", "ready",
                       "draft", "retarget", "merge", "rework-conflict", "archive", "restart-session", "resume-stack",
-                      "finish-review", "evidence-only"}:
+                      "finish-review", "evidence-only", "repair-publication"}:
             p.add_argument("card", type=card_id)
         if action == "list":
             p.add_argument("--archived", action="store_true")
@@ -1099,7 +1165,7 @@ def parser():
             p.add_argument("after_reply")
         elif action == "dispatch":
             p.add_argument("--max", type=positive, default=1)
-        elif action in {"publish", "finish-review"}:
+        elif action in {"publish", "finish-review", "repair-publication"}:
             p.add_argument("run_id", type=positive)
         elif action == "evidence-only":
             p.add_argument("url")
@@ -1147,6 +1213,8 @@ def perform(args):
         return queue_evidence(args)
     if action == "publish":
         return publish(args)
+    if action == "repair-publication":
+        return repair_publication(args)
     if action == "restart-session":
         return restart_session(args)
     if action == "resume-stack":

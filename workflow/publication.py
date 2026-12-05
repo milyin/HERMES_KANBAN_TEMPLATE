@@ -14,6 +14,10 @@ from project import github_repo
 
 PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/pull/([1-9][0-9]*)/?")
 CARD_ID = re.compile(r"t_[0-9a-f]+")
+EVIDENCE_MARKER = "<!-- hermes-kanban:evidence:"
+ISSUE_REFERENCE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/issues/[1-9][0-9]*|"
+                             r"(?<![\w/])(?:[\w.-]+/[\w.-]+)?#[1-9][0-9]*\b")
+LEGACY_HEAD = re.compile(r"^(?:Verified commit|Developer-verified head): (`[0-9a-f]{40}`\.)$", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -28,6 +32,7 @@ class Predecessor:
 class Candidate:
     name: str
     repository: str
+    card: str
     checkout: Path
     sha: str
     base_sha: str
@@ -36,6 +41,7 @@ class Candidate:
     number: str
     title: str
     body: str
+    verification: str
     permissions: tuple
     predecessor: Optional[Predecessor]
 
@@ -68,7 +74,7 @@ def require_ancestor(checkout, before, after, message):
         raise WorkflowError(message) from error
 
 
-def parse_candidate(policy, component, card_id, title, *, body=None, stack_verifier=None):
+def parse_candidate(policy, component, card_id, title, *, body=None, verification=None, stack_verifier=None):
     if not CARD_ID.fullmatch(card_id) or component.get("mode") != "pr":
         raise WorkflowError("Publication requires a PR component and a valid Kanban card")
     github_app.host_only()
@@ -124,11 +130,15 @@ def parse_candidate(policy, component, card_id, title, *, body=None, stack_verif
             or any(ord(char) < 32 or ord(char) == 127 for char in title)):
         raise WorkflowError("Supply the validated card title as a single line of up to 256 characters")
     checkout = Path(component["checkout"])
-    description = f"Candidate for Hermes Kanban card `{card_id}`.\n\nVerified commit: `{sha}`."
-    if body and body.strip():
-        description = body.strip() + "\n\n" + description
-    candidate = Candidate(component["name"], repository, checkout, sha, base_sha, base, branch, number,
-                          title.strip(), description, ("contents", "pull_requests"), predecessor)
+    summary = (body or "").strip()
+    tests = (verification or body or "").strip()
+    if EVIDENCE_MARKER in summary or EVIDENCE_MARKER in tests:
+        raise WorkflowError("Supply the summary and test evidence without managed PR markers")
+    description = f"Candidate for Hermes Kanban card `{card_id}`."
+    if verification and summary:
+        description += "\n\n" + summary
+    candidate = Candidate(component["name"], repository, card_id, checkout, sha, base_sha, base, branch, number,
+                          title.strip(), description, tests, ("contents", "pull_requests"), predecessor)
     clean_checkout(candidate)
     if predecessor:
         stack_verifier(component)
@@ -213,7 +223,7 @@ def verify_predecessor(publication):
         raise WorkflowError("The predecessor PR no longer remains open at the verified commit")
 
 
-def remote_state(publication):
+def remote_state(publication, *, require_exact_head=False):
     candidate, token = publication.candidate, publication.token
     target_base = branch_sha(candidate.repository, candidate.base, token)
     if target_base != candidate.base_sha:
@@ -221,6 +231,8 @@ def remote_state(publication):
     verify_predecessor(publication)
     remote = branch_sha(candidate.repository, candidate.branch, token, missing=True)
     pr = pull_request(publication)
+    if require_exact_head and (not pr or remote != candidate.sha):
+        raise WorkflowError("GitHub did not confirm the same draft at the exact launcher-verified commit")
     if pr:
         if pr["base"].get("sha") != target_base or pr["head"].get("sha") != remote or not remote:
             raise WorkflowError("GitHub branch and pull request commits disagree with the handoff")
@@ -233,12 +245,59 @@ def remote_state(publication):
     return remote, pr
 
 
-def publish_prepared(publication, component, stack_verifier):
+def evidence_body(candidate, existing):
+    start = f"{EVIDENCE_MARKER}start {candidate.card} -->"
+    end = f"{EVIDENCE_MARKER}end {candidate.card} -->"
+    before, _, previous = existing.partition(start)
+    prior, _, after = previous.partition(end)
+    markers = existing.count(EVIDENCE_MARKER)
+    if markers and (markers != 2 or existing.count(start) != 1 or existing.count(end) != 1 or end not in previous):
+        raise WorkflowError("The draft has ambiguous or conflicting managed evidence markers")
+    if not markers:
+        banner = f"Candidate for Hermes Kanban card `{candidate.card}`."
+        if banner in before.splitlines() and len(LEGACY_HEAD.findall(before)) == 1:
+            before = LEGACY_HEAD.sub(r"Earlier verification for commit: \1", before)
+        if before and not before.endswith("\n\n"):
+            before += "\n" if before.endswith("\n") else "\n\n"
+    evidence = f"## Hermes verification\n\nVerified commit: `{candidate.sha}`."
+    if candidate.verification:
+        evidence += "\n\n" + candidate.verification
+    current_links = set(ISSUE_REFERENCE.findall(before + after + evidence))
+    retained = [ref for ref in dict.fromkeys(ISSUE_REFERENCE.findall(prior)) if ref not in current_links]
+    if retained:
+        evidence += "\n\nReferences from earlier revisions: " + ", ".join(retained)
+    return before + f"{start}\n{evidence}\n{end}" + after
+
+
+def verified_draft(publication):
+    _, pr = remote_state(publication, require_exact_head=True)
+    return pr
+
+
+def refresh_evidence(publication, pr):
+    candidate = publication.candidate
+    existing = pr.get("body") or ""
+    expected = evidence_body(candidate, existing)
+    if expected == existing:
+        return
+    endpoint = f"/repos/{candidate.repository}/pulls/{candidate.number}"
+    try:
+        github_app.api(endpoint, publication.token, {"body": expected}, method="PATCH")
+    except github_app.GitHubError as error:
+        if error.status is not None:
+            raise
+    if verified_draft(publication).get("body") != expected:
+        raise WorkflowError("GitHub did not confirm the requested test evidence on the verified draft")
+
+
+def publish_prepared(publication, component, stack_verifier, *, update_only=False):
     candidate, token = publication.candidate, publication.token
     clean_checkout(candidate)
     if candidate.predecessor:
         stack_verifier(component)
-    remote, pr = remote_state(publication)
+    if update_only and not candidate.number:
+        raise WorkflowError("Evidence repair requires a previously verified draft URL")
+    remote, pr = remote_state(publication, require_exact_head=update_only)
     if remote != candidate.sha:
         # The explicit SHA refspec leaves the checkout branch and its tracking refs alone.
         github_app.push_candidate(candidate.checkout, candidate.repository, candidate.sha, candidate.branch, token)
@@ -254,7 +313,7 @@ def publish_prepared(publication, component, stack_verifier):
             try:
                 github_app.api(path, token, {
                     "title": candidate.title, "head": candidate.branch, "base": candidate.base, "draft": True,
-                    "body": candidate.body,
+                    "body": evidence_body(candidate, candidate.body),
                 })
             except github_app.GitHubError as error:
                 if error.status not in {None, 409, 422}:
@@ -262,19 +321,21 @@ def publish_prepared(publication, component, stack_verifier):
                 if not pull_request(publication):
                     raise
 
-    remote, pr = remote_state(publication)
-    if not pr or remote != candidate.sha:
-        raise WorkflowError("GitHub did not confirm the draft at the exact launcher-verified commit")
+    pr = verified_draft(publication)
+    publication = replace(publication, candidate=replace(candidate, number=str(pr["number"])))
+    refresh_evidence(publication, pr)
     return {
         "name": candidate.name, "repository": candidate.repository, "pr_url": pr["html_url"],
-        "head_sha": candidate.sha, "published_head_sha": remote, "base_branch": candidate.base,
+        "head_sha": candidate.sha, "published_head_sha": candidate.sha, "base_branch": candidate.base,
         "base_sha": candidate.base_sha, "push_branch": candidate.branch,
     }
 
 
-def publish_candidates(policy, components, card_id, title=None, *, body=None, stack_verifier=None):
+def publish_candidates(policy, components, card_id, title=None, *, body=None, verification=None, stack_verifier=None,
+                       update_only=False):
     components = tuple(components)
-    candidates = [parse_candidate(policy, component, card_id, title, body=body, stack_verifier=stack_verifier)
+    candidates = [parse_candidate(policy, component, card_id, title, body=body, verification=verification,
+                                  stack_verifier=stack_verifier)
                   for component in components]
     if len(candidates) != len({candidate.repository for candidate in candidates}):
         raise WorkflowError("Publish at most one candidate per repository for each card")
@@ -283,9 +344,15 @@ def publish_candidates(policy, components, card_id, title=None, *, body=None, st
     for candidate in candidates:
         token = github_app.installation_token(config, candidate.repository, required_permissions=candidate.permissions)
         publication = Publication(candidate, token, f"{config['slug']}[bot]")
-        remote_state(publication)
+        if update_only:
+            if not candidate.number:
+                raise WorkflowError("Evidence repair requires a previously verified draft URL")
+            pr = verified_draft(publication)
+        else:
+            _, pr = remote_state(publication)
+        evidence_body(candidate, (pr.get("body") or "") if pr else candidate.body)
         publications.append(publication)
-    return [publish_prepared(publication, component, stack_verifier)
+    return [publish_prepared(publication, component, stack_verifier, update_only=update_only)
             for publication, component in zip(publications, components)]
 
 

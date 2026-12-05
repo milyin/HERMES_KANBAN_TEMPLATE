@@ -364,8 +364,8 @@ class ProjectHandoffTest(unittest.TestCase):
     def test_codex_creates_and_updates_the_same_draft_during_its_run(self):
         remote = DraftRemote(self.revisions["client"], "example/client", branch=f"kanban/{CARD}")
 
-        def github_request(path, token, body=None):
-            value = remote.request(path, token, body)
+        def github_request(path, token, body=None, *, method=None):
+            value = remote.request(path, token, body, method=method)
             if remote.pr:
                 self.published["example/client"] = dict(
                     url=remote.pr["html_url"], state="OPEN", headRefName=remote.branch, baseRefName="main",
@@ -419,7 +419,7 @@ class ProjectHandoffTest(unittest.TestCase):
             blocked = self.run_candidate(write_names=("client",), pins=(), publish=True, terminal=True)
             self.assertEqual({"kind": "missing_publisher", "thread_id": old_thread}, blocked["session_recovery"])
             self.assertIsNone(self.last_instruction)
-            self.assertEqual(["push", "draft", "push"], [action for action, _ in remote.writes])
+            self.assertEqual(["push", "draft", "push", "evidence"], [action for action, _ in remote.writes])
             previous_run = int(self.run_id)
             task = {**self.card(), "status": "blocked", "current_run_id": None}
             run = {"id": previous_run, "profile": "developer", "outcome": "blocked", "ended_at": 1}
@@ -450,10 +450,28 @@ class ProjectHandoffTest(unittest.TestCase):
                 _, linked = self.invoke("references")
             self.assertEqual("verified", linked["references_writeback"]["status"])
 
-        self.assertEqual(["push", "draft", "push", "push"], [action for action, _ in remote.writes])
+            self.next_run()
+            remote.ignore_evidence_update = True
+            failed = self.run_candidate(write_names=("client",), pins=(), publish=True, terminal=True)
+            self.assertEqual("blocked", failed["status"])
+            self.assertIn("did not confirm the requested test evidence", failed["reason"])
+            scope = {"task": {**self.card(), "status": "triage", "current_run_id": None}, "runs": [
+                {"id": int(self.run_id), "profile": "developer", "outcome": "blocked", "ended_at": 1},
+            ]}
+            args = roles.parser().parse_args(["--role", "coordinator", "repair-publication", CARD, self.run_id])
+            remote.ignore_evidence_update = False
+            with patch.object(roles, "policy", return_value=self.manifest), patch.object(roles, "show", return_value=scope):
+                repaired = roles.perform(args)
+            self.assertEqual("repair_review_pending", repaired["status"])
+            self.assertEqual(remote.head, repaired["metadata"]["pull_requests"][0]["head_sha"])
+            self.assertEqual(initial["pr_url"], repaired["metadata"]["pull_requests"][0]["pr_url"])
+            self.assertEqual("ready", kanban.load(self.run_dir / "result.json")["status"])
+
+        self.assertEqual(["push", "draft", "push", "evidence", "push", "evidence", "push", "evidence", "evidence"],
+                         [action for action, _ in remote.writes])
         self.assertEqual(("push", initial["head_sha"]), remote.writes[0])
         self.assertEqual(("push", updated["head_sha"]), remote.writes[2])
-        self.assertEqual(("push", published["head_sha"]), remote.writes[3])
+        self.assertEqual(("push", published["head_sha"]), remote.writes[4])
         self.assertEqual("running", self.card()["status"])
 
     def test_coordinator_recovers_an_unreadable_session_without_a_publication_requirement(self):
