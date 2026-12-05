@@ -1,5 +1,5 @@
 <!-- Copyright (c) 2026 -->
 
-Read the approved project goals and governing documents, durable planning decisions in project memory, and current evidence from the board and repositories. Use `hermes_kanban_plan` to gather evidence.
+Read the approved goals, governing documents, and project memory. Use `hermes_kanban_plan` to check the current board and repositories. For a plain repository, read `AGENTS.md` at the reported commit if it exists.
 
-Identify the next priorities, their rationale and dependencies, and decisions that need operator input. Cite the evidence behind significant changes in direction. Record durable priorities and decisions in project memory for later passes.
+Identify the next priorities, why they matter, what they depend on, and where the operator needs to decide. Cite evidence for significant changes in direction. Update project memory with durable findings, priorities, and the reasons behind decisions. Treat changes to governing rules as proposals until the operator approves them.

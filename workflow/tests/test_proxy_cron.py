@@ -120,8 +120,8 @@ jobs:
         cards = jobs["tactical"]["elements"]["cards"]
         self.assertEqual("architect", cards["profile"])
         self.assertEqual("hermes_kanban_role", cards["toolsets"])
-        self.assertIn("Translate actionable priorities", cards["prompt"])
-        self.assertTrue(cards["prompt"].endswith("Project-specific instruction."))
+        base_prompt = (self.system / "cron-prompts/cards.md").read_text(encoding="utf-8").strip()
+        self.assertEqual(f"{base_prompt}\n\nProject-specific instruction.", cards["prompt"])
         flow = jobs["operational"]["elements"]["keep-flowing"]
         self.assertEqual("Project-specific instruction.", flow["prompt"])
         self.assertEqual("hermes_workprompt", flow["toolsets"])

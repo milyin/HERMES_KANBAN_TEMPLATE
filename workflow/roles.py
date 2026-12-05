@@ -1067,7 +1067,9 @@ def scheduled_run(role, prompt=None, *, toolsets=ROLE_TOOLSETS):
                 policy()
         instructions = {
             "architect": ("Read the approved project documents and the live board. "
-                          "Record actionable direction on verified cards and summarize the next priorities."),
+                          "Record actionable direction on verified cards and summarize the next priorities. "
+                          "During rework, keep the PR link in References and cite the draft in comments as "
+                          "owner/repo#NUMBER with its exact head SHA."),
             "coordinator": ("Reconcile the current board and review every parked card. "
                             "Dispatch eligible work and resolve or escalate blockers. Check Done cards for authorized final merges "
                             "or merge conflicts that require Developer rework. Summarize actual changes and operator requests."),
