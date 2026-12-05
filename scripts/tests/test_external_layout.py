@@ -213,7 +213,7 @@ with connect_closing(board="default") as db:
         )
         self.assertEqual([str(self.home), str(self.workspace), str(self.home / "codex"), self.policy["board"]],
                          shell.stdout.splitlines())
-        runtime = self.home / "kanban-workflow" / "kanban.py"
+        runtime = self.home / "kanban-workflow" / "codex_runner.py"
         runtime.touch()
         python = self.home / "workflow-venv" / "bin" / "python"
         python.parent.mkdir(parents=True)
@@ -235,7 +235,7 @@ with connect_closing(board="default") as db:
         self.initialize_external()
         self.copy_shell_launch_files()
         script = self.template / "workflow" / "session.sh"
-        runtime = self.home / "kanban-workflow" / "kanban.py"
+        runtime = self.home / "kanban-workflow" / "codex_runner.py"
         runtime.touch()
         (self.home / "bin").mkdir()
         other = self.parent / "stale deployment" / ".hermes-local"

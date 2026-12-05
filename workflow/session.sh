@@ -82,7 +82,7 @@ if [[ -z "$board_option" && -z ${HERMES_KANBAN_BOARD-} ]] &&
     export HERMES_KANBAN_BOARD
 fi
 python="${HERMES_WORKFLOW_PYTHON:-$workflow_home/workflow-venv/bin/python}"
-runtime="$workflow_home/kanban-workflow/kanban.py"
+runtime="$workflow_home/kanban-workflow/codex_runner.py"
 if [[ ! -x "$python" || ! -r "$runtime" ]]; then
     printf 'Install or update the Hermes Kanban workflow using INSTALLATION.md.\n' >&2
     exit 1

@@ -11,7 +11,7 @@ import unicodedata
 
 
 WORKFLOW_FILES = (
-    "codex_session.py", "repository.py", "kanban.py", "github_app.py", "roles.py", "role_evidence.py",
+    "codex_runner.py", "codex_session.py", "repository.py", "kanban.py", "github_app.py", "roles.py", "role_evidence.py",
     "publication.py", "references.py", "components.py", "worker_sandbox.py", "worker_github.py", "evidence_only.py",
 )
 PROJECT_FILES = ("project.py", "project_policy.py", "workprompts.py")

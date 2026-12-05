@@ -163,9 +163,13 @@ class InstallRefreshTest(unittest.TestCase):
         result = session / "runs" / "1" / "result.json"
         result.parent.mkdir(parents=True)
         result.write_text("{}\n")
-        invocation = subprocess.run([sys.executable, str(runtime / "kanban.py"), "session", "t_a", "1",
-                                     "--board", "fixture"], check=True, capture_output=True, text=True, env=env)
-        self.assertEqual({"status": "finished", "operator_command": None}, json.loads(invocation.stdout))
+        for name in ("codex_runner.py", "kanban.py"):
+            with self.subTest(entrypoint=name):
+                invocation = subprocess.run(
+                    [sys.executable, str(runtime / name), "session", "t_a", "1", "--board", "fixture"],
+                    check=True, capture_output=True, text=True, env=env,
+                )
+                self.assertEqual({"status": "finished", "operator_command": None}, json.loads(invocation.stdout))
         self.assertFalse((workspace / "wrong-home").exists())
 
     def test_existing_unowned_skill_is_rejected_before_profile_staging(self):

@@ -240,14 +240,14 @@ class RolesTest(unittest.TestCase):
                                  roles.scheduled_run("architect"))
 
     def test_app_only_project_settings_keep_the_default_worker_sandbox(self):
-        import kanban
+        import codex_runner
         import worker_sandbox
 
         with TemporaryDirectory() as temporary:
             home = Path(temporary).resolve() / ".hermes-local"
             bound_app_settings(home)
-            with patch.object(kanban, "hermes_home", return_value=home):
-                self.assertEqual(worker_sandbox.DEFAULT_POLICY, kanban.worker_sandbox_policy())
+            with patch.object(codex_runner, "hermes_home", return_value=home):
+                self.assertEqual(worker_sandbox.DEFAULT_POLICY, codex_runner.worker_sandbox_policy())
 
     def test_app_gh_cli_reads_bound_settings_again_on_each_command(self):
         with TemporaryDirectory() as temporary:

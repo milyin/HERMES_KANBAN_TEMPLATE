@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import codex_runner
 import kanban
 import project
 import repository
@@ -95,11 +96,12 @@ class PlainWorktreeTest(unittest.TestCase):
 
     def invoke(self, subcommand):
         output = StringIO()
-        args = ["kanban.py", subcommand, CARD]
+        launcher = codex_runner if subcommand in ("prepare", "run") else kanban
+        args = [launcher.__file__, subcommand, CARD]
         if subcommand == "run":
             args.append(str(WORKER_RUN))
         with patch.object(sys, "argv", args), redirect_stdout(output):
-            code = kanban.main()
+            code = launcher.main()
         self.assertEqual(0, code, output.getvalue())
         return json.loads(output.getvalue())
 
@@ -141,8 +143,8 @@ class PlainWorktreeTest(unittest.TestCase):
 
         client.start_turn.side_effect = finish_test
         client.open_thread.side_effect = open_thread
-        with patch.object(kanban, "app_server", return_value=nullcontext((client, None))) as server, \
-                patch.object(kanban, "wait_for_handoff", return_value=False):
+        with patch.object(codex_runner, "app_server", return_value=nullcontext((client, None))) as server, \
+                patch.object(codex_runner, "wait_for_handoff", return_value=False):
             result = self.invoke("run")
         self.worker_environment = server.call_args.args[1] if server.called else {}
         return result

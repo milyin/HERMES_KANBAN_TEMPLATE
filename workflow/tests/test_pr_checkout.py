@@ -12,6 +12,7 @@ from typing import Any
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import codex_runner
 import kanban
 import repository
 
@@ -54,7 +55,7 @@ class PublishedCheckoutTest(unittest.TestCase):
 
     def finish(self):
         with patch.object(repository, 'read_pr', return_value=self.pr):
-            return kanban.finish(self.root, self.work, 'thread', {'status': 'completed'}, self.report, False, None)
+            return codex_runner.finish(self.root, self.work, 'thread', {'status': 'completed'}, self.report, False, None)
 
     def test_declared_published_checkout_hands_off_without_touching_primary(self):
         result = self.finish()

@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import github_app
+import codex_runner
 import kanban
 import repository
 import roles
@@ -142,9 +143,10 @@ class ProjectHandoffTest(unittest.TestCase):
 
     def invoke(self, subcommand, with_run=True):
         output = io.StringIO()
-        args = ["kanban.py", subcommand, CARD, *([self.run_id] if with_run else []), "--board", BOARD]
+        launcher = codex_runner if subcommand in ("prepare", "run") else kanban
+        args = [launcher.__file__, subcommand, CARD, *([self.run_id] if with_run else []), "--board", BOARD]
         with patch.object(sys, "argv", args), contextlib.redirect_stdout(output):
-            code = kanban.main()
+            code = launcher.main()
         return code, json.loads(output.getvalue())
 
     def run_candidate(self, *, write_names=("client", "server"), pins=("shared",), dirty_pin=False,
@@ -216,8 +218,8 @@ class ProjectHandoffTest(unittest.TestCase):
         with patch.dict(os.environ, worker), \
                 patch.object(github_app, "load_config", return_value={"slug": "example-app"}), \
                 patch.object(github_app, "developer_tokens", side_effect=lambda config, repos: dict.fromkeys(repos, "fixture")), \
-                patch.object(kanban, "app_server", return_value=contextlib.nullcontext((client, None))), \
-                patch.object(kanban, "wait_for_handoff", return_value=False):
+                patch.object(codex_runner, "app_server", return_value=contextlib.nullcontext((client, None))), \
+                patch.object(codex_runner, "wait_for_handoff", return_value=False):
             code, result = self.invoke("run")
         self.assertEqual(code, 0)
         if client.start_turn.called:
@@ -474,7 +476,7 @@ class ProjectHandoffTest(unittest.TestCase):
         first = self.run_candidate(write_names=())
         self.assertEqual("ready", first["status"])
         self.next_run()
-        error = kanban.RpcError("thread/resume", {"message": "Could not open the saved conversation history"})
+        error = codex_runner.RpcError("thread/resume", {"message": "Could not open the saved conversation history"})
         failed = self.run_candidate(write_names=(), resume_error=error, excerpt="")
         self.assertIsNone(self.last_instruction)
         self.assertEqual("resume_failed", failed["session_recovery"]["kind"])
@@ -555,7 +557,7 @@ class ProjectHandoffTest(unittest.TestCase):
             return "turn"
 
         client.start_turn.side_effect = test_turn
-        with patch.object(kanban, "app_server", side_effect=app), patch.object(kanban, "wait_for_handoff", return_value=False):
+        with patch.object(codex_runner, "app_server", side_effect=app), patch.object(codex_runner, "wait_for_handoff", return_value=False):
             client.request.return_value = {"data": [{"tools": {"external_write": {}}}]}
             _, denied = self.invoke("run")
             self.assertIn("exposed external MCP tools", denied["reason"])

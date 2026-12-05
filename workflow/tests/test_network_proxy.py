@@ -5,7 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from codex_session import server_command
-from kanban import take_network_proxy_override
+from codex_runner import take_network_proxy_override
 
 
 class NetworkProxyTest(unittest.TestCase):

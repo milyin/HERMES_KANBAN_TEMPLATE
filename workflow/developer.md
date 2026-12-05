@@ -10,7 +10,7 @@ Prepare the Codex run, replacing `CARD_ID` with the assigned card ID.
 
 ```sh
 "$HERMES_KANBAN_HOME/workflow-venv/bin/python" \
-  "$HERMES_KANBAN_HOME/kanban-workflow/kanban.py" prepare CARD_ID
+  "$HERMES_KANBAN_HOME/kanban-workflow/codex_runner.py" prepare CARD_ID
 ```
 
 Follow the returned `intake_instructions` and write the JSON to `intake_path`. Build `instruction` from relevant verbatim excerpts of the card, feedback, and project guidance. Label their sources and keep their qualifications. On resume, send only new or changed excerpts.
@@ -21,7 +21,7 @@ Start the run with `terminal(background=true, notify=true)`, using `run_id` and 
 
 ```sh
 "$HERMES_KANBAN_HOME/workflow-venv/bin/python" \
-  "$HERMES_KANBAN_HOME/kanban-workflow/kanban.py" run CARD_ID RUN_ID --board BOARD
+  "$HERMES_KANBAN_HOME/kanban-workflow/codex_runner.py" run CARD_ID RUN_ID --board BOARD
 ```
 
 Follow the process with `process_manage` and read `result_path` when it finishes.

@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import kanban
+import codex_runner
 from codex_session import WorkflowError
 
 
@@ -25,8 +25,8 @@ class CompletedHandoffTest(unittest.TestCase):
                 ("read_report", MagicMock(return_value={"status": "ready"})),
                 ("finish", finish),
             ):
-                stack.enter_context(patch.object(kanban, name, replacement))
-            result = kanban.run_codex(
+                stack.enter_context(patch.object(codex_runner, name, replacement))
+            result = codex_runner.run_codex(
                 log_path.parent, 1, {"cwd": str(log_path.parent)},
                 "instruction", "model", log_path, lease,
             )
