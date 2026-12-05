@@ -12,14 +12,26 @@ if [[ -z "$hermes_workspace" ]]; then
     hermes_workspace=$(python3 "$hermes_template/scripts/project.py" --default-workspace "$hermes_template") || return 1
 fi
 hermes_home=$(python3 "$hermes_template/scripts/project.py" --home "$hermes_workspace") || return 1
+hermes_python="$hermes_home/workflow-venv/bin/python"
+if [[ ! -f "$hermes_python" || ! -x "$hermes_python" ]]; then
+    if [[ -f "$hermes_home/kanban-workflow/project-ref" ||
+          -f "$hermes_home/kanban-workflow/plain-repository.json" ||
+          -f "$hermes_home/kanban-workflow/codex_runner.py" ]]; then
+        printf 'Workflow Python is missing or not executable at %s. Run ./install.sh init from the workflow checkout.\n' \
+            "$hermes_python" >&2
+        unset hermes_template hermes_workspace hermes_home hermes_python
+        return 1
+    fi
+    hermes_python=python3
+fi
 hermes_dashboard_exports=
 if [[ ${HERMES_DASHBOARD_PORT+x} && -f "$hermes_home/dashboard.env" ]]; then
-    hermes_dashboard_exports=$(python3 "$hermes_template/scripts/hermes_dashboard.py" \
+    hermes_dashboard_exports=$("$hermes_python" "$hermes_template/scripts/hermes_dashboard.py" \
         --export-settings "$hermes_home/dashboard.env" 2>/dev/null) || hermes_dashboard_exports=
 fi
 
-if ! hermes_project_board=$(python3 "$hermes_template/scripts/project.py" --board "$hermes_workspace"); then
-    unset hermes_template hermes_workspace hermes_dashboard_exports hermes_home hermes_project_board
+if ! hermes_project_board=$("$hermes_python" "$hermes_template/scripts/project.py" --board "$hermes_workspace"); then
+    unset hermes_template hermes_workspace hermes_dashboard_exports hermes_home hermes_python hermes_project_board
     return 1
 fi
 
@@ -61,6 +73,6 @@ fi
 eval "$hermes_dashboard_exports"
 if [[ ${HERMES_DASHBOARD_PORT+x} &&
       ( ${HERMES_DASHBOARD_AUTOSTART:-1} != 0 || $- == *i* || ${DIRENV_IN_ENVRC:-0} == 1 ) ]]; then
-    python3 "$hermes_template/scripts/hermes_dashboard.py" --workspace "$hermes_workspace" || true
+    "$hermes_python" "$hermes_template/scripts/hermes_dashboard.py" --workspace "$hermes_workspace" || true
 fi
-unset hermes_template hermes_workspace hermes_dashboard_exports hermes_home
+unset hermes_template hermes_workspace hermes_dashboard_exports hermes_home hermes_python
