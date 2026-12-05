@@ -56,7 +56,7 @@ class PlainWorktreeTest(unittest.TestCase):
         with closing(sqlite3.connect(self.database)) as db, db:
             db.executescript("""
                 CREATE TABLE tasks (id TEXT PRIMARY KEY, body TEXT, status TEXT, assignee TEXT, current_run_id INTEGER);
-                CREATE TABLE task_events (task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER);
+                CREATE TABLE task_events (task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER, run_id INTEGER);
                 CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, status TEXT, profile TEXT);
                 INSERT INTO tasks VALUES ('t_a192', 'Implement issue', 'running', 'builder', 1);
                 INSERT INTO task_runs VALUES (1, 't_a192', 'running', 'builder');
