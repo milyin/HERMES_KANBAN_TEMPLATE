@@ -987,12 +987,10 @@ def private_role_directory(home, root):
     return tempfile.TemporaryDirectory(prefix="hermes-role-context-", dir=temporary_root)
 
 
-def fresh_role_chat(role, context, instructions, env, *, toolsets, skill=None, timeout=900):
+def fresh_role_chat(role, context, instructions, env, *, toolsets, timeout=900):
     argv = ["hermes", "-p", role, "chat", "--in", str(context)]
     if toolsets is not None:
         argv.extend(["--toolsets", toolsets])
-    if skill:
-        argv.extend(["--skills", skill])
     argv.extend(["--oneshot", "--format", "stream-json", "-q", instructions])
     try:
         output = command(argv, cwd=context, env={**env, "TERMINAL_CWD": str(context)}, timeout=timeout)
@@ -1083,8 +1081,7 @@ def scheduled_run(role, prompt=None, *, toolsets=ROLE_TOOLSETS):
             if prompt is None and toolsets == ROLE_TOOLSETS:
                 toolsets += ",terminal,file"
         with private_role_directory(home, root) as directory:
-            skill = "hermes-kanban-coordinator" if role == "coordinator" else None
-            content = fresh_role_chat(role, Path(directory), task, env, toolsets=toolsets, skill=skill)
+            content = fresh_role_chat(role, Path(directory), task, env, toolsets=toolsets)
         return {"status": "reconciled", "summary": content}
 
 
