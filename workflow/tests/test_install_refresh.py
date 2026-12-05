@@ -86,8 +86,8 @@ class InstallRefreshTest(unittest.TestCase):
             if argv[1] == "-p":
                 self.assertIn(argv[2], ("architect", "coordinator"))
                 if argv[5].startswith("platform_toolsets."):
-                    self.assertEqual(["architect", "config", "set"], argv[2:5])
-                    toolsets[argv[5]] = json.loads(argv[6])
+                    self.assertEqual(["config", "set"], argv[3:5])
+                    toolsets[argv[2], argv[5]] = json.loads(argv[6])
                 else:
                     self.assertEqual(["config", "set", "tools.tool_search.enabled", "off"], argv[3:])
                 return
@@ -125,11 +125,14 @@ class InstallRefreshTest(unittest.TestCase):
             context.enter_context(redirect_stdout(StringIO()))
             install.install(workspace, project, "update", True, False, "refs/remotes/origin/main")
         runner.assert_called_once()
-        self.assertEqual(8, command.call_count)
-        self.assertEqual({
-            "platform_toolsets.cli": ["hermes_kanban_role", "web", "terminal", "file"],
-            "platform_toolsets.cron": ["hermes_kanban_role", "hermes_workprompt", "hermes_kanban_memory", "terminal", "file"],
-        }, toolsets)
+        self.assertEqual(12, command.call_count)
+        native = ["kanban", "terminal", "file"]
+        defaults = ["hermes_workprompt", "hermes_kanban_memory", *native]
+        self.assertEqual(["web", *native], toolsets["architect", "platform_toolsets.cli"])
+        self.assertEqual(["terminal", "file", "kanban"], toolsets["architect", "platform_toolsets.local"])
+        self.assertEqual(defaults, toolsets["architect", "platform_toolsets.cron"])
+        for platform in ("cli", "local", "cron"):
+            self.assertEqual([*defaults, "hermes_kanban_delivery"], toolsets["coordinator", f"platform_toolsets.{platform}"])
         for relative, content in saved.items():
             with self.subTest(path=relative):
                 self.assertEqual(content, (home / relative).read_bytes())

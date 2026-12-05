@@ -1,4 +1,4 @@
-"""Expose only the installed role's allowlisted project operations to Hermes."""
+"""Expose project memory and dedicated workflow tools to Hermes."""
 # Copyright (c) 2026
 
 import json
@@ -11,45 +11,11 @@ import subprocess
 import sys
 
 
-NAME = "hermes_kanban_role"
+DELIVERY_TOOLSET = "hermes_kanban_delivery"
 MEMORY_TOOLSET = "hermes_kanban_memory"
 WORKPROMPT = "hermes_workprompt"
 MEMORY = "hermes_project_memory"
 PROFILES = {"architect", "coordinator", "developer", "reviewer"}
-COMMON = {
-    "project": "Read the board, repository settings, available instruction files and source commit.",
-    "document": "PATH from authoritative_docs.",
-    "list": "[--archived] [--status LANE].",
-    "show": "CARD.",
-    "github": "OWNER/REPO repository|issue|pull|revision|tree|file [NUMBER] [--page N] [--ref REF] [--path PATH]. Use revision first and its returned SHA for tree and file.",
-    "comment": "CARD TEXT.",
-}
-ROLE_ACTIONS = {
-    "architect": {
-        "create": "TITLE --body TEXT --key KEY [--priority N] [--parent CARD] (parent repeatable).",
-    },
-    "coordinator": {
-        "attachments": "CARD.",
-        "assign": "CARD developer|reviewer|none.",
-        "edit": "CARD [--title TEXT] [--body TEXT] [--priority N].",
-        "link": "CARD PARENT.",
-        "specify": "CARD. Resolve an existing Triage card through native specification.",
-        "promote": "CARD REASON.",
-        "schedule": "CARD REASON.",
-        "unblock": "CARD REASON.",
-        "reopen-review": "CARD REASON. Return a settled Review card to the existing developer.",
-        "escalate": "CARD QUESTION RECOMMENDATION AFTER_REPLY.",
-        "clear-escalation": "CARD.",
-        "dispatch": "[--max N]. Dispatch existing eligible work.",
-        "evidence-only": "CARD DRAFT_URL EXACT_HEAD. Queue tests of a linked draft using the saved dependency pins and a read-only checkout.",
-        "repair-publication": "CARD RUN_ID. Restore saved test evidence on the already-published App draft and route it to independent review.",
-        "restart-session": "CARD REASON. Queue a fresh Codex session for a settled Developer card. Give the observed failure and why a fresh session will help.",
-        "resume-stack": "CARD. Resume an interim accepted stack when its predecessor has merged.",
-        "merge": "CARD PR_URL --method merge|squash|rebase.",
-        "rework-conflict": "CARD PR_URL. Reopen a Done card for its Developer when its exact reviewed PR has a merge conflict.",
-        "archive": "CARD. Verify all accepted PRs were merged before archiving.",
-    },
-}
 
 
 def reopen_conflicted_card(verification):
@@ -154,13 +120,11 @@ def register(context):
     home = profile_home.parents[1]
     command = [str(home / "workflow-venv" / "bin" / "python"),
                str(home / "kanban-workflow" / "roles.py"), "--role", role]
-    actions = COMMON | ROLE_ACTIONS[role] if role in ROLE_ACTIONS else {}
 
     def run_json(argv, *, data=None, timeout=360):
         source = {"stdin": subprocess.DEVNULL} if data is None else {"input": json.dumps(data, ensure_ascii=False)}
         try:
-            options = {"env": {**os.environ, "HERMES_KANBAN_NATIVE_PYTHON": sys.executable}} if role == "coordinator" else {}
-            result = subprocess.run(argv, cwd=home, **source, **options, capture_output=True, text=True, timeout=timeout)
+            result = subprocess.run(argv, cwd=home, **source, capture_output=True, text=True, timeout=timeout)
             return json.loads(result.stdout)
         except (ValueError, OSError, subprocess.SubprocessError):
             return {"status": "blocked", "reason": "The workflow operation did not return valid JSON"}
@@ -267,49 +231,55 @@ def register(context):
 
         context.register_hook("kanban_task_completed", finish_review)
 
-    if not actions:
+    if role != "coordinator":
         return
 
-    def register_operations(name, toolset, allowed):
+    def register_card_tool(name, description, fields, handler):
+        properties = {"task_id": {"type": "string", "pattern": "^t_[0-9a-f]+$"}, **fields}
+
         def handle(args, **_):
-            action = args.get("action")
-            arguments = args.get("arguments", [])
-            if (not isinstance(action, str) or action not in allowed or not isinstance(arguments, list)
-                    or len(arguments) > 40 or any(not isinstance(value, str) for value in arguments)
-                    or sum(len(value) for value in arguments) > 120_000):
-                return json.dumps({"status": "blocked", "reason": "Invalid action or arguments for this profile"})
-            result = invoke(action, arguments)
-            if action == "rework-conflict" and result.get("status") == "merge_conflict":
-                try:
-                    result = reopen_conflicted_card(result)
-                except (ValueError, sqlite3.Error) as error:
-                    result = {"status": "blocked", "reason": str(error)}
-            if (action == "restart-session" and result.get("status") == "restart_pending"
-                    or action == "evidence-only" and result.get("status") == "evidence_pending"):
-                try:
-                    result = requeue_session_restart(result)
-                except (ValueError, sqlite3.Error) as error:
-                    result = {"status": "blocked", "reason": str(error)}
-            if action == "repair-publication" and result.get("status") == "repair_review_pending":
-                try:
-                    result = review_repaired_publication(result)
-                except (ValueError, sqlite3.Error) as error:
-                    result = {"status": "blocked", "reason": str(error)}
+            if not isinstance(args, dict) or set(args) != properties.keys() or any(
+                not isinstance(value, str) for value in args.values()
+            ):
+                return json.dumps({"status": "blocked", "reason": "Supply the required string fields for this tool"})
+            try:
+                result = handler(args)
+            except (KeyError, ValueError, sqlite3.Error) as error:
+                result = {"status": "blocked", "reason": str(error)}
             return json.dumps(result, ensure_ascii=False)
 
-        description = "Run a scoped project operation. Supply each argument as its own string. " + " ".join(
-            f"{action}: {usage}" for action, usage in allowed.items())
         schema = {"name": name, "description": description, "parameters": {
-            "type": "object", "additionalProperties": False, "required": ["action"],
-            "properties": {"action": {"type": "string", "enum": list(allowed)},
-                           "arguments": {"type": "array", "items": {"type": "string"}}}}}
-        context.register_tool(name=name, toolset=toolset, schema=schema, handler=handle)
+            "type": "object", "additionalProperties": False, "required": list(properties),
+            "properties": properties,
+        }}
+        context.register_tool(name=name, toolset=DELIVERY_TOOLSET, schema=schema, handler=handle)
 
-    def guard(tool_name="", **_):
-        if tool_name not in (NAME, WORKPROMPT, MEMORY):
-            return {"action": "block", "message": "Use the scoped Hermes project tool in this role profile."}
-        return None
+    def restart_codex(args):
+        result = invoke("restart-session", ("--", args["task_id"], args["reason"]))
+        return requeue_session_restart(result) if result.get("status") == "restart_pending" else result
 
-    register_operations(NAME, NAME, actions)
-    if role == "coordinator":
-        context.register_hook("pre_tool_call", guard)
+    def merge_reviewed_pr(args):
+        return invoke("merge", ("--method", args["method"], "--", args["task_id"], args["pr_url"]))
+
+    def return_merge_conflict(args):
+        result = invoke("rework-conflict", ("--", args["task_id"], args["pr_url"]))
+        return reopen_conflicted_card(result) if result.get("status") == "merge_conflict" else result
+
+    def archive_delivered_card(args):
+        return invoke("archive", ("--", args["task_id"]))
+
+    url = {"type": "string", "description": "Full GitHub pull request URL from the card's review."}
+    register_card_tool("hermes_restart_codex_session",
+                       "Queue a fresh Codex conversation for a settled Developer card, keeping its checkout and draft.",
+                       {"reason": {"type": "string", "description": "Observed failure and why a fresh session will help."}},
+                       restart_codex)
+    register_card_tool("hermes_merge_reviewed_pr",
+                       "Merge a PR on a Done card after verifying its reviewed head, approval, final branch, and checks.",
+                       {"pr_url": url, "method": {"type": "string", "enum": ["merge", "squash", "rebase"]}},
+                       merge_reviewed_pr)
+    register_card_tool("hermes_return_merge_conflict",
+                       "Return a Done card to its Developer when GitHub confirms a conflict on the exact accepted PR.",
+                       {"pr_url": url}, return_merge_conflict)
+    register_card_tool("hermes_archive_delivered_card",
+                       "Archive a Done card after verifying that all its accepted PRs landed and preserving its evidence.",
+                       {}, archive_delivered_card)

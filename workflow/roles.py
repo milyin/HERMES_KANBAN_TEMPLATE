@@ -27,12 +27,17 @@ from role_evidence import archive_done, preserve_artifacts, referenced_attachmen
 
 MEMORY_TOOLSET = "hermes_kanban_memory"
 WORKFLOW_TOOLSETS = {
-    "hermes_kanban_role": "hermes_kanban_role",
-    "hermes_kanban_plan": "hermes_kanban_role",  # Existing project cron overrides use this name.
+    # Existing schedule overrides can resolve to the native board tools.
+    "hermes_kanban_role": "kanban",
+    "hermes_kanban_plan": "kanban",
+    "hermes_restart_codex_session": "hermes_kanban_delivery",
+    "hermes_merge_reviewed_pr": "hermes_kanban_delivery",
+    "hermes_return_merge_conflict": "hermes_kanban_delivery",
+    "hermes_archive_delivered_card": "hermes_kanban_delivery",
     "hermes_project_memory": MEMORY_TOOLSET,
     "hermes_workprompt": "hermes_workprompt",
 }
-ROLE_TOOLSETS = f"hermes_kanban_role,hermes_workprompt,{MEMORY_TOOLSET}"
+ROLE_TOOLSETS = f"kanban,terminal,file,hermes_workprompt,{MEMORY_TOOLSET}"
 PROJECT_DOCUMENT_ACTIONS = {"workprompt-read", "workprompt-commit", "memory-read", "memory-commit"}
 ROLE_PROFILES = {"architect", "coordinator", "developer", "reviewer"}
 ARCHITECT = {"project", "document", "list", "show", "github",
@@ -1055,7 +1060,7 @@ def scheduled_run(role, prompt=None, *, toolsets=ROLE_TOOLSETS):
     with lock(home / "kanban-workflow" / f"{role}.lock", blocking=False) as lease:
         if lease is None:
             raise WorkflowError(f"A {role} run is already active")
-        manifest = policy()
+        manifest, revision = policy_and_revision()
         if manifest.get("mode") != "repository":
             if github_repo(git(root, "remote", "get-url", "origin")) != github_repo(
                 manifest["workspace"].get("source_url", manifest["workspace"]["url"])
@@ -1066,7 +1071,7 @@ def scheduled_run(role, prompt=None, *, toolsets=ROLE_TOOLSETS):
             with lock(home / "kanban-workflow" / "project-fetch.lock"):
                 git(root, "fetch", "--no-tags", "--no-recurse-submodules", "origin",
                     f"refs/heads/{branch}:{ref}")
-                policy()
+                manifest, revision = policy_and_revision()
         env = {**environment(root, home=home), "HERMES_ENABLE_PROJECT_PLUGINS": "0"}
         for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME"):
             env.pop(name, None)
@@ -1077,11 +1082,11 @@ def scheduled_run(role, prompt=None, *, toolsets=ROLE_TOOLSETS):
                 "During rework, keep the PR link in References and cite the draft in comments as "
                 "owner/repo#NUMBER with its exact head SHA."
             )
-            task = f"Project checkout: {root}\n\n{instructions}"
-            if prompt is None and toolsets == ROLE_TOOLSETS:
-                toolsets += ",terminal,file"
         else:
-            task = prompt or default_cron_prompt("flow.md")
+            instructions = prompt or default_cron_prompt("flow.md")
+            if prompt is None and toolsets == ROLE_TOOLSETS:
+                toolsets += ",hermes_kanban_delivery"
+        task = f"Kanban board: {manifest['board']}\nProject checkout: {root}\nProject revision: {revision}\n\n{instructions}"
         with private_role_directory(home, root) as directory:
             content = fresh_role_chat(role, Path(directory), task, env, toolsets=toolsets)
         return {"status": "reconciled", "summary": content}

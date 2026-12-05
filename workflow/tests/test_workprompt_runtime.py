@@ -266,13 +266,12 @@ class WorkpromptRuntimeTest(unittest.TestCase):
                 self.assertIn("managed workflow instructions and existing permissions",
                               plugin.hooks["pre_llm_call"]()["context"])
                 if role == "coordinator":
-                    self.assertIsNone(plugin.hooks["pre_tool_call"](tool_name=role_plugin.WORKPROMPT))
-                    self.assertIsNone(plugin.hooks["pre_tool_call"](tool_name=role_plugin.MEMORY))
-                    self.assertEqual("block", plugin.hooks["pre_tool_call"](tool_name="memory")["action"])
-                    self.assertEqual("block", plugin.hooks["pre_tool_call"](tool_name="terminal")["action"])
-                elif role == "architect":
                     self.assertNotIn("pre_tool_call", plugin.hooks)
-                    self.assertEqual({role_plugin.NAME, role_plugin.WORKPROMPT, role_plugin.MEMORY}, set(plugin.tools))
+                    self.assertEqual({"hermes_restart_codex_session", "hermes_merge_reviewed_pr",
+                                      "hermes_return_merge_conflict", "hermes_archive_delivered_card"},
+                                     {name for name, tool in plugin.tools.items()
+                                      if tool["toolset"] == role_plugin.DELIVERY_TOOLSET})
+                    self.assertNotIn("hermes_kanban_role", plugin.tools)
                 else:
                     self.assertEqual({role_plugin.WORKPROMPT, role_plugin.MEMORY}, set(plugin.tools))
                     self.assertEqual(role == "developer", "pre_tool_call" in plugin.hooks)
@@ -394,11 +393,25 @@ class WorkpromptRuntimeTest(unittest.TestCase):
         self.assertEqual(["exec", sys.executable, str(self.runtime / "kanban-workflow" / "roles.py"), "refresh-memory"],
                          shlex.split(runner.read_text().splitlines()[-1]))
 
-    def test_existing_role_actions_keep_list_results(self):
-        with patch.object(role_plugin.subprocess, "run", return_value=SimpleNamespace(stdout='[{"id":"t_a"}]')):
-            plugin = self.plugin("coordinator")
-            handler = plugin.tools[role_plugin.NAME]["handler"]
-            self.assertEqual([{"id": "t_a"}], json.loads(handler({"action": "list"})))
+    def test_dedicated_tools_use_fixed_commands_and_typed_arguments(self):
+        plugin = self.plugin("coordinator")
+        url = "https://github.com/example/project/pull/42"
+        cases = [
+            ("hermes_restart_codex_session", {"reason": "Saved thread is broken"},
+             ["restart-session", "--", "t_a", "Saved thread is broken"]),
+            ("hermes_merge_reviewed_pr", {"pr_url": url, "method": "squash"},
+             ["merge", "--method", "squash", "--", "t_a", url]),
+            ("hermes_return_merge_conflict", {"pr_url": url}, ["rework-conflict", "--", "t_a", url]),
+            ("hermes_archive_delivered_card", {}, ["archive", "--", "t_a"]),
+        ]
+        for name, arguments, command in cases:
+            with self.subTest(tool=name), patch.object(role_plugin.subprocess, "run",
+                                                      return_value=SimpleNamespace(stdout='{"status":"blocked"}')) as run:
+                tool = plugin.tools[name]
+                args = {"task_id": "t_a", **arguments}
+                self.assertEqual(set(args), set(tool["schema"]["parameters"]["required"]))
+                self.assertEqual("blocked", json.loads(tool["handler"](args))["status"])
+                self.assertEqual(["--role", "coordinator", *command], run.call_args.args[0][2:])
 
 
 if __name__ == "__main__":

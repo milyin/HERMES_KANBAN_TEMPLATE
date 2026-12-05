@@ -296,11 +296,10 @@ class RolesTest(unittest.TestCase):
                 self.assertEqual(argv[argv.index("--in") + 1], str(cwd))
                 self.assertNotIn("--no-restore-cwd", argv)
                 self.assertNotIn("--skills", argv)
-                if argv[2] == "architect":
-                    self.assertEqual(argv[argv.index("--toolsets") + 1], f"{roles.ROLE_TOOLSETS},terminal,file")
-                    self.assertTrue(argv[argv.index("-q") + 1].startswith(f"Project checkout: {workspace}\n\n"))
-                else:
-                    self.assertEqual(argv[argv.index("--toolsets") + 1], roles.ROLE_TOOLSETS)
+                expected = roles.ROLE_TOOLSETS
+                if argv[2] == "coordinator" and not launches:
+                    expected += ",hermes_kanban_delivery"
+                self.assertEqual(argv[argv.index("--toolsets") + 1], expected)
                 self.assertNotIn(cwd, launches)
                 self.assertTrue({"--resume", "--continue", "--create-if-missing"}.isdisjoint(argv))
                 launches.append(cwd)
@@ -322,7 +321,9 @@ class RolesTest(unittest.TestCase):
                 self.assertEqual(roles.scheduled_run("architect")["status"], "reconciled")
             self.assertEqual(3, len(launches))
             flow = Path(roles.__file__).parent / "code/cron-prompts/flow.md"
-            self.assertEqual([flow.read_text(encoding="utf-8"), "Project coordination prompt."], prompts[:2])
+            self.assertEqual(f"Kanban board: {manifest['board']}\nProject checkout: {workspace}\n"
+                             f"Project revision: {HEAD}\n\n" + flow.read_text(encoding="utf-8"), prompts[0])
+            self.assertTrue(prompts[1].endswith("\n\nProject coordination prompt."))
             self.assertTrue(all(not path.exists() for path in launches))
             self.assertEqual("old-gateway-session", roles.load(state)["session_id"])
             self.assertFalse((home / "kanban-workflow" / "coordinator-scheduled-revision.json").exists())

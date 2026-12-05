@@ -29,7 +29,7 @@ CONFIG = "cron.yaml"
 POLL_SECONDS = 300
 JOB_FIELDS = {"schedule", "enabled", "elements"}
 ELEMENT_FIELDS = {"profile", "mode", "enabled", "prompts", "append_prompts", "check_quota"}
-BOARD_TOOLSET = WORKFLOW_TOOLSETS["hermes_kanban_role"]
+BOARD_TOOLSET = "kanban"
 
 
 def mapping(value, where, fields=None):
