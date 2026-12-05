@@ -95,8 +95,6 @@ def component_plans(specs, manifest):
             base = plan["approved_base"]
         if spec["mode"] == "pr" and not spec["pr"]:
             plan["branch"] = spec["branch"] or base
-            if not plan["branch"]:
-                raise WorkflowError(f"PR component {name} needs a starting branch")
             if manifest and plan["branch"] != base:
                 raise WorkflowError(f"Component {name} must target approved base {base}")
         plans.append(plan)
@@ -158,6 +156,8 @@ def prepare_component(workspace, plan, card_id, *, project, record, stack_base=N
         if plan["source"]:
             git(staged, "remote", "set-url", "origin", repository)
         if plan["mode"] == "pr":
+            if not base:
+                branch = base = git(staged, "symbolic-ref", "HEAD").removeprefix("refs/heads/")
             refs = [f"+refs/heads/{base}:refs/remotes/origin/{base}"]
             if published and push_branch != base:
                 source_ref = f"refs/heads/{push_branch}"

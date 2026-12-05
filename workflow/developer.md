@@ -17,16 +17,9 @@ Run the launcher with `terminal(background=true, notify=true)`. For a single rep
   "$HERMES_KANBAN_HOME/kanban-workflow/codex_runner.py" run CARD_ID RUN_ID --instruction-file "TASK_FILE"
 ```
 
-For new or changed multi-repository work, also pass `--components-file "COMPONENTS_FILE"`. For example, save this list as `components.json` to open a generator PR and use the SDK for testing.
+For multiple repositories, add `--pr-target` once for each PR the card needs. For example, append `--pr-target example/generator --pr-target example/sdk`. Give the existing PR URL as the target when updating a draft. New PRs use the approved base or the repository default. Codex uses the task to find any other repositories needed for testing or investigation.
 
-```json
-[
-  {"repository": "example/generator", "mode": "pr"},
-  {"repository": "example/sdk", "mode": "read_only"}
-]
-```
-
-Use the full `owner/repo` for each repository. A new component PR uses the approved base. Use `pr` with an existing PR URL to update it. Read-only repositories use their default checkouts. For a stack, give `stack_parent` with the predecessor card ID. After it merges, send the component plan with the existing draft URL and omit `stack_parent` and `branch` for the retargeted component. For ordinary rework with a saved component plan, use the Markdown file alone.
+For a stacked PR, add `--stack-parent OWNER/REPO=CARD_ID`. After the predecessor merges, pass the child draft URL as the target and omit its stack option.
 
 Follow it with `process_manage` and read `result.json` from the run directory when it finishes. Keep the card focused on the task, decisions, blockers, and relevant issue or PR links. Keep launcher commands, session details, raw output, and temporary files in the local run directory.
 

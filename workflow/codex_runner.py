@@ -15,7 +15,7 @@ import time
 from websockets.exceptions import WebSocketException
 
 from codex_session import Cancelled, RpcError, WorkflowError, app_server, read_report
-from components import (check_component_stack, check_components, component_plans, intake_components,
+from components import (COMPONENT_FIELDS, check_component_stack, check_components, component_plans, intake_components,
                         prepare_components, save_verified_components)
 from evidence_only import applies, approved_base, check_draft, load_request
 from kanban import (CODEX_MODEL_FILE, PUBLICATION_EVIDENCE, SESSION_RESTART, SOURCE, card_dir,
@@ -24,7 +24,7 @@ from kanban import (CODEX_MODEL_FILE, PUBLICATION_EVIDENCE, SESSION_RESTART, SOU
                     plain_repository_workspace, project_manifest, project_pin, project_workspace, read_card,
                     read_card_data, read_intake, references_db, save, saved_thread, verified_reference_urls,
                     validate_intake, verified_stack_base, verify_run, workprompt_repository, writeback_references)
-from repository import git_evidence, github_repo, prepare_native_workspace, prepare_workspace, verify_pr_checkout
+from repository import PR_PATTERN, git_evidence, github_repo, prepare_native_workspace, prepare_workspace, verify_pr_checkout
 from worker_github import developer_environment
 from worker_sandbox import DEFAULT_POLICY, POLICY_PATH, launch_configuration, validate_policy
 
@@ -183,6 +183,8 @@ def codex_workspace_context(work):
             instruction += (f"- {component['name']}: {path}, PR {destination}, base {component['base_branch']}, "
                             f"base commit {component['base_sha']}, head branch {component['push_branch']}.\n")
         has_pr = any(component["mode"] == "pr" for component in work["components"])
+        if has_pr or not work["components"]:
+            instruction += "Find any other repositories needed for testing or investigation from the task.\n"
         if has_pr and work["host_publication"]:
             instruction += ("Include the specified base commit in each tested PR head and preserve existing published "
                             "commits when integrating a new base. Commit and push the tested changes, leave each checkout clean, "
@@ -502,34 +504,61 @@ def run_evidence(args, run_dir, request, card, instruction, model, log_path, lea
     return result
 
 
+def requested_pr_targets(args):
+    targets = {}
+    for value in args.pr_target:
+        pull = PR_PATTERN.fullmatch(value)
+        repository = pull[1] if pull else value
+        repo = github_repo(repository)
+        if repo in targets:
+            raise WorkflowError(f"PR target {repo} appears more than once")
+        target = {"repository": repository, "mode": "pr"}
+        if pull:
+            target["pr"] = value
+        targets[repo] = target
+
+    for field, flag, values in (("branch", "--target-branch", args.target_branch),
+                                ("stack_parent", "--stack-parent", args.stack_parent)):
+        for value in values:
+            repository, separator, setting = value.partition("=")
+            if not separator or not setting:
+                raise WorkflowError(f"Use {flag} OWNER/REPO=VALUE")
+            repo = github_repo(repository)
+            if repo not in targets or field in targets[repo]:
+                raise WorkflowError(f"Use {flag} once per listed PR target")
+            targets[repo][field] = setting
+    return list(targets.values())
+
+
 def developer_request(args, intake_path):
     checkout = {"repository": args.repository, "branch": args.branch, "pr": args.pr}
     options = {name: value for name, value in checkout.items() if value is not None}
     if args.new_pr:
         options["deliverable"] = "pr"
-    if args.components_file is not None:
+    if targets := requested_pr_targets(args):
         if options:
-            raise WorkflowError("Put checkout options in the component plan when using --components-file")
-        options["components"] = load(args.components_file)
+            raise WorkflowError("Use --pr-target for each PR in a multi-repository run")
+        options["components"] = targets
     if args.instruction_file is not None:
         instruction = args.instruction_file.read_bytes().decode("utf-8")
         return {"instruction": instruction, **options}
     if options:
-        raise WorkflowError("Use --instruction-file with checkout flags or a component plan")
+        raise WorkflowError("Use --instruction-file with checkout flags or PR targets")
     return load(intake_path)
 
 
 def preserve_saved_components(intake, previous):
     if not previous or "components" not in intake:
         return
-    saved = {github_repo(plan["repository"]): plan for plan in previous.get("component_plans", [])}
-    for spec in intake["components"]:
-        repo = github_repo(spec["repository"])
-        if plan := saved.get(repo):
-            if spec["name"] == repo:
-                spec["name"] = plan["name"]
-            if spec["mode"] == plan["mode"] == "read_only" and not spec["revision"]:
-                spec["revision"] = plan["revision"]
+    targets = {github_repo(spec["repository"]): spec for spec in intake["components"]}
+    preserved = []
+    for plan in previous.get("component_plans", []):
+        repo = github_repo(plan["repository"])
+        if spec := targets.pop(repo, None):
+            preserved.append({**spec, "name": plan["name"]})
+        elif plan["mode"] == "read_only":
+            preserved.append({field: plan.get(field) for field in COMPONENT_FIELDS})
+    intake["components"] = [*preserved, *targets.values()]
 
 
 def cmd_run(args):
@@ -584,7 +613,7 @@ def cmd_run(args):
                 if set(supplied) == {"instruction"}:
                     supplied = {**saved_plan, **supplied}
             intake = validate_intake(supplied)
-            if args.components_file is not None:
+            if args.pr_target:
                 preserve_saved_components(intake, previous)
             if (not thread or restart) and not intake["instruction"].strip():
                 raise WorkflowError("Supply the relevant source excerpts to start a new Codex task")
@@ -755,7 +784,12 @@ def main():
             sub.add_argument("run_id", type=int)
         if name == "run":
             sub.add_argument("--instruction-file", type=Path, help="UTF-8 Markdown file with the task instructions")
-            sub.add_argument("--components-file", type=Path, help="JSON array of repositories and their checkout modes")
+            sub.add_argument("--pr-target", action="append", default=[], metavar="REPO_OR_PR_URL",
+                             help="repository for a new PR or existing PR URL (repeat for multiple repositories)")
+            sub.add_argument("--target-branch", action="append", default=[], metavar="OWNER/REPO=BRANCH",
+                             help="base branch override for a listed PR target")
+            sub.add_argument("--stack-parent", action="append", default=[], metavar="OWNER/REPO=CARD_ID",
+                             help="predecessor card for a listed PR target")
             publication = sub.add_mutually_exclusive_group()
             publication.add_argument("--new-pr", action="store_true", help="ask Codex to open a new pull request")
             publication.add_argument("--pr", metavar="URL", help="ask Codex to update an existing pull request")

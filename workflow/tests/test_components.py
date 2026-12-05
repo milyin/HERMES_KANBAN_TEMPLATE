@@ -149,21 +149,29 @@ class ProjectHandoffTest(unittest.TestCase):
             code = launcher.main()
         return code, json.loads(output.getvalue())
 
-    def run_candidate(self, *, write_names=("client", "server"), pins=("shared",), dirty_pin=False,
+    def run_candidate(self, *, write_names=("client", "server"), pins=(), dirty_pin=False,
                       overrides=None, merge_final=False, merge_current_base=False, reported_urls=None,
                       merged_components=(), publish=False, legacy=False, excerpt="Exercise every component",
                       terminal=False, resume_error=None, reuse_plan=False):
-        specs = [{"repository": f"example/{name}", "mode": "pr", **(overrides or {}).get(name, {})}
-                 for name in write_names]
-        specs += [{"repository": f"example/{name}", "mode": "read_only"} for name in pins]
         task_file = self.run_dir / "task.md"
         task_file.parent.mkdir(parents=True, exist_ok=True)
         task_file.write_text(excerpt, encoding="utf-8")
         request_args = ["--instruction-file", str(task_file)]
-        if not reuse_plan:
-            components_file = self.run_dir / "components.json"
-            kanban.save(components_file, specs)
-            request_args.extend(["--components-file", str(components_file)])
+        if pins and not reuse_plan:
+            self.assertFalse(write_names)
+            kanban.save(self.run_dir / "intake.json", {"instruction": excerpt, "components": [
+                {"repository": f"example/{name}", "mode": "read_only"} for name in pins
+            ]})
+            request_args = []
+        elif not reuse_plan:
+            for name in write_names:
+                repo = f"example/{name}"
+                overrides_for_target = (overrides or {}).get(name, {})
+                request_args.extend(["--pr-target", overrides_for_target.get("pr") or repo])
+                if branch := overrides_for_target.get("branch"):
+                    request_args.extend(["--target-branch", f"{repo}={branch}"])
+                if parent := overrides_for_target.get("stack_parent"):
+                    request_args.extend(["--stack-parent", f"{repo}={parent}"])
         client = MagicMock()
         client.completed = {"turn": {"status": "completed"}}
         client.messages = {}
@@ -308,7 +316,8 @@ class ProjectHandoffTest(unittest.TestCase):
         by_name = {item["name"]: item for item in candidate["metadata"]["components"]}
         self.assertEqual(by_name["example/client"]["base_sha"], self.revisions["client"])
         self.assertNotEqual(by_name["example/client"]["base_sha"], self.revisions["upstream"])
-        self.assertEqual(by_name["example/shared"]["head_sha"], self.revisions["shared"])
+        self.assertEqual({"example/client", "example/server"}, set(by_name))
+        self.assertFalse((self.workspace / "repos/shared").exists())
         self.assertEqual(candidate["artifacts"], [str(self.workspace / "tests.log")])
         self.assertNotIn("References", self.card()["body"])
         self.publish(candidate, "client", 11)
@@ -605,7 +614,7 @@ class ProjectHandoffTest(unittest.TestCase):
         self.assertEqual(merged_head, merged["head_sha"])
 
     def test_read_only_dependency_uses_and_restores_its_default_checkout(self):
-        ready = self.run_candidate(write_names=())
+        ready = self.run_candidate(write_names=(), pins=("shared",))
         self.assertEqual(ready["status"], "ready")
         self.assertEqual(ready["metadata"]["pull_requests"], [])
         component, = ready["metadata"]["components"]
@@ -620,14 +629,14 @@ class ProjectHandoffTest(unittest.TestCase):
         self.assertEqual(reviewer_head, review["components"][0]["head_sha"])
         shutil.rmtree(checkout)
         self.next_run()
-        blocked = self.run_candidate(write_names=(), dirty_pin=True, reuse_plan=True, excerpt="")
+        blocked = self.run_candidate(write_names=(), pins=("shared",), dirty_pin=True, reuse_plan=True, excerpt="")
         self.assertEqual(blocked["status"], "blocked")
         self.assertIn("Read-only component example/shared", blocked["reason"])
         self.assertEqual(self.revisions["shared"], self.git(checkout, "rev-parse", "HEAD"))
         self.assertNotIn("References", self.card()["body"])
 
     def test_resume_with_no_new_information_does_not_repeat_the_task_or_checkout(self):
-        first = self.run_candidate(write_names=())
+        first = self.run_candidate(write_names=(), pins=("shared",))
         self.assertEqual("ready", first["status"])
         self.next_run()
 
