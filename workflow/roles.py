@@ -852,14 +852,10 @@ def refresh_memory():
     env = {**environment(root, home=home), "HERMES_ENABLE_PROJECT_PLUGINS": "0"}
     for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME"):
         env.pop(name, None)
-    instructions = (
-        "Review your project's saved memory using hermes_project_memory. Read the current notes and revision. "
-        "Remove temporary entries and facts clearly superseded by the current project instructions. "
-        "Consolidate duplicates, preserve useful facts that still apply, and retain uncertain facts when there is no evidence to revise them. "
-        "If the text needs changes, commit the revised notes with the revision from read. After a concurrent edit, read the new text "
-        "and reconsider your changes. Leave empty or already current notes as they are. "
-        "Briefly report what changed, whether the notes were already current, or what blocked the review."
-    )
+    code = Path(__file__).resolve().parent
+    if (code / "code").is_dir():
+        code = code / "code"
+    instructions = (code / "cron-prompts" / "memory.md").read_text(encoding="utf-8")
     results = {}
     with lock(home / "kanban-workflow" / "memory-refresh.lock", blocking=False) as lease:
         if lease is None:
@@ -923,26 +919,32 @@ def role_document(args):
         raise WorkflowError("Use the profile's own project document tool")
     memory = args.action.startswith("memory-")
     if args.action.endswith("-read"):
-        snapshot = workprompt_snapshot(args.role)
+        snapshot = workprompt_snapshot(args.role, include_logs=memory)
         if snapshot["status"] == "ready":
             if memory:
-                snapshot["text"] = snapshot["memory"]
+                snapshot.pop("text")
+                snapshot.update(snapshot["memory"])
             else:
                 snapshot["context"] = workprompt_context(snapshot)
             del snapshot["memory"]
         return snapshot
     data = json.load(sys.stdin)
-    if not isinstance(data, dict) or set(data) != {"content", "expected_revision"}:
-        raise WorkflowError("Supply the replacement text and the revision returned by read")
-    content, revision = data["content"], data["expected_revision"]
-    if not isinstance(content, str) or not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", revision):
-        raise WorkflowError("Supply the replacement text and the full revision returned by read")
+    fields = {"facts", "escalations"} if memory else {"content"}
+    if not isinstance(data, dict) or set(data) != fields | {"expected_revision"}:
+        raise WorkflowError("Supply the document changes and the revision returned by read")
+    revision = data["expected_revision"]
+    if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", revision):
+        raise WorkflowError("Supply the full revision returned by read")
     repository = workprompt_repository()
     if repository is None:
         raise WorkflowError("No project workflow prompts repository is registered")
-    from workprompts import edit_prompt
+    from workprompts import edit_memory, edit_prompt
 
-    commit = edit_prompt(repository, args.role, content, expected_commit=revision, memory=memory)
+    if memory:
+        commit = edit_memory(repository, args.role, expected_commit=revision,
+                             facts=data["facts"], escalations=data["escalations"])
+    else:
+        commit = edit_prompt(repository, args.role, data["content"], expected_commit=revision)
     return {"status": "committed", "profile": args.role, "revision": commit}
 
 

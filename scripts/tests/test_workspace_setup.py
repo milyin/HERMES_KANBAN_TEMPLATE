@@ -20,7 +20,7 @@ URL = f"https://github.com/{REPO}.git"
 BRANCH = "project/definition"
 FEATURE = f"refs/remotes/origin/{BRANCH}"
 SANDBOX = {"version": 1, "filesystem": "workspace", "network": {"enabled": False}}
-DEFAULTS = sorted([f"{role}.md" for role in workprompts.PROFILES] + ["codex-sandbox.yaml"])
+DEFAULTS = sorted([f"{role}/prompt.md" for role in workprompts.PROFILES] + ["codex-sandbox.yaml"])
 
 
 class WorkspaceSetupTest(unittest.TestCase):
@@ -64,7 +64,7 @@ class WorkspaceSetupTest(unittest.TestCase):
         return source
 
     def repo_names(self, branch):
-        return git(self.bare, "ls-tree", "--name-only", f"refs/heads/{branch}").splitlines()
+        return git(self.bare, "ls-tree", "-r", "--name-only", f"refs/heads/{branch}").splitlines()
 
     def publish(self, branch="main"):
         return workspace_setup.publish_workprompts(self.workflow, branch, sandbox_policy=SANDBOX)
@@ -158,9 +158,10 @@ class WorkspaceSetupTest(unittest.TestCase):
 
     def test_workflow_publish_only_adds_missing_files_and_retry_does_not_duplicate_commit(self):
         source = self.push_origin(feature=True)
-        (source / "architect.md").write_text("Custom architect prompt\n")
+        (source / "architect").mkdir()
+        (source / "architect/prompt.md").write_text("Custom architect prompt\n")
         (source / "github-app.yaml").write_text('{"owner_supplied":true}\n')
-        git(source, "add", "architect.md", "github-app.yaml")
+        git(source, "add", "architect/prompt.md", "github-app.yaml")
         git(source, "commit", "-m", "Existing custom prompt and data")
         git(source, "push", str(self.bare), BRANCH)
         previous = git(source, "rev-parse", "HEAD")
@@ -168,9 +169,9 @@ class WorkspaceSetupTest(unittest.TestCase):
         self.assertEqual(self.workflow, self.publish(BRANCH))
         published = git(self.bare, "rev-parse", f"refs/heads/{BRANCH}")
         self.assertEqual(previous, git(self.bare, "rev-parse", f"{published}^"))
-        self.assertEqual([name for name in DEFAULTS if name != "architect.md"],
+        self.assertEqual([name for name in DEFAULTS if name != "architect/prompt.md"],
                          git(self.bare, "diff", "--name-only", previous, published).splitlines())
-        self.assertEqual("Custom architect prompt", git(self.bare, "show", f"{published}:architect.md"))
+        self.assertEqual("Custom architect prompt", git(self.bare, "show", f"{published}:architect/prompt.md"))
         self.assertEqual('{"owner_supplied":true}', git(self.bare, "show", f"{published}:github-app.yaml"))
         self.assertEqual(published, git(self.workflow, "rev-parse", "HEAD"))
         self.assertEqual(self.workflow, self.publish(BRANCH))
@@ -200,11 +201,12 @@ class WorkspaceSetupTest(unittest.TestCase):
         self.push_origin()
         workspace_setup.clone_workprompts(self.workflow, URL)
         before = git(self.bare, "rev-parse", "main")
-        path = self.workflow / "architect.md"
+        path = self.workflow / "architect/prompt.md"
+        path.parent.mkdir()
         path.write_text("Unfinished architecture guidance")
         with self.assertRaisesRegex(ValueError, "Commit or stash"):
             self.publish()
-        git(self.workflow, "add", "architect.md")
+        git(self.workflow, "add", "architect/prompt.md")
         git(self.workflow, "commit", "-m", "Unpublished operator guidance")
         local = git(self.workflow, "rev-parse", "HEAD")
         with self.assertRaisesRegex(ValueError, "outside the remote history"):
@@ -223,8 +225,9 @@ class WorkspaceSetupTest(unittest.TestCase):
             if args[0] == "push":
                 pushed.append(args)
                 if len(pushed) == 1:
-                    (source / "architect.md").write_text("Written by the operator during setup.\n")
-                    git(source, "add", "architect.md")
+                    (source / "architect").mkdir()
+                    (source / "architect/prompt.md").write_text("Written by the operator during setup.\n")
+                    git(source, "add", "architect/prompt.md")
                     git(source, "commit", "-m", "Concurrent operator update")
                     git(source, "push", str(self.bare), "main")
             return run(directory, *args)
@@ -234,7 +237,7 @@ class WorkspaceSetupTest(unittest.TestCase):
         self.assertEqual(2, len(pushed))
         self.assertTrue(all("--force" not in invocation for invocation in pushed))
         self.assertEqual(git(source, "rev-parse", "HEAD"), git(self.bare, "rev-parse", "main^"))
-        self.assertEqual("Written by the operator during setup.\n", (self.workflow / "architect.md").read_text())
+        self.assertEqual("Written by the operator during setup.\n", (self.workflow / "architect/prompt.md").read_text())
 
     def test_push_denials_are_explained_without_leaking_diagnostics_or_changing_checkout(self):
         self.push_origin()

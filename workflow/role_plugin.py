@@ -110,26 +110,26 @@ def register(context):
             return {"status": "blocked", "reason": "The workflow did not return a project document receipt"}
         return value
 
-    def register_document(name, document, description, *, toolset):
+    def register_document(name, document, description, *, toolset, fields):
+        commit_fields = {*fields, "expected_revision"}
+
         def edit(args, **_):
             action = args.get("action")
             if action == "read" and set(args) == {"action"}:
                 value = read_document(document)
                 value.pop("context", None)
-            elif (action == "commit" and set(args) == {"action", "content", "expected_revision"}
-                  and isinstance(args["content"], str) and isinstance(args["expected_revision"], str)):
-                value = invoke(f"{document}-commit", data={key: args[key] for key in ("content", "expected_revision")})
+            elif action == "commit" and set(args) == commit_fields | {"action"}:
+                value = invoke(f"{document}-commit", data={key: args[key] for key in commit_fields})
             else:
-                value = {"status": "blocked", "reason": "Read this profile's document or supply its revision and replacement text"}
+                value = {"status": "blocked", "reason": "Read this profile's document or supply its revision and changes"}
             return json.dumps(value, ensure_ascii=False)
 
         schema = {"name": name, "description": description + (
-            " Use read to obtain the committed text and revision. To save an update as a Git commit, "
-            "supply the replacement content and expected_revision. Managed role instructions and permissions stay in force."
+            " Use read to obtain the committed state and revision. Pass expected_revision from read when committing."
         ), "parameters": {
             "type": "object", "additionalProperties": False, "required": ["action"],
             "properties": {"action": {"type": "string", "enum": ["read", "commit"]},
-                           "content": {"type": "string"}, "expected_revision": {"type": "string"}}}}
+                           "expected_revision": {"type": "string"}, **fields}}}
         context.register_tool(name=name, toolset=toolset, schema=schema, handler=edit)
 
     def load_workprompt(**_):
@@ -141,11 +141,15 @@ def register(context):
         return None
 
     register_document(WORKPROMPT, "workprompt", "Read or update project instructions for this profile.",
-                      toolset=WORKPROMPT)
+                      toolset=WORKPROMPT, fields={"content": {"type": "string"}})
     register_document(MEMORY, "memory", (
-        "Read or update this profile's durable project facts and lessons. Keep notes concise and grounded in evidence. "
-        "Keep secrets, personal details, and card status out of the notes."
-    ), toolset=MEMORY_TOOLSET)
+        "Read or update this profile's durable facts and escalations together. On commit supply both objects. "
+        "In facts, map each changed fact name to its Markdown or null to remove it. In escalations, map each "
+        "changed name to an object with optional summary (Markdown) and occurrences (event ID to evidence), "
+        "or null to resolve the problem and remove both active files. Use the same name for repeated problems. "
+        "Use a stable card/run or event ID per distinct occurrence so a retry does not add another record. "
+        "Omit unchanged names and use {} for an unchanged category. Keep secrets and personal details out."
+    ), toolset=MEMORY_TOOLSET, fields={"facts": {"type": "object"}, "escalations": {"type": "object"}})
     context.register_hook("pre_llm_call", load_workprompt)
 
     if role == "developer":

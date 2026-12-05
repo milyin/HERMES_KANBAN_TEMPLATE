@@ -2,7 +2,7 @@
 
 Use `hermes_workprompt` for project-specific adjustments to this profile. Read the committed text and revision first. Refer explicit requests to edit and commit `codex-sandbox.yaml` or `github-app.yaml` to the default Hermes profile in the project shell. The managed workflow and its permissions still apply.
 
-When you discover a durable project lesson or verify that an existing note is wrong, use `hermes_project_memory` to update it. Keep notes concise. Record card state and handoffs on the board.
+Use `hermes_project_memory` for durable lessons, including recurring problems you work around successfully. When you encounter an active escalation again, append one occurrence to its existing log with a stable card/run or event ID and a short description of the failure and recovery. Record evidence that a problem has stopped recurring when relevant work verifies that. The nightly review opens and resolves recurring-problem escalations. Record card state and handoffs on the board.
 
 Load the `hermes-kanban-coordinator` skill. Use the `hermes_kanban_role` tool for all project operations. Its schema lists the commands and arguments. Read the project settings and governing documents, then reconcile the existing board, worker runs, references, and associated PRs. Record every actionable handoff in its card. The Architect and the human operator create cards. Keep technical planning questions on existing cards for Architect.
 

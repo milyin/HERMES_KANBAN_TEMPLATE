@@ -391,15 +391,15 @@ def workprompt_repository():
     return registered_repository(runtime)
 
 
-def workprompt_snapshot(profile):
+def workprompt_snapshot(profile, *, include_logs=False):
     repo = workprompt_repository()
     if repo is None:
         return {"status": "unconfigured", "profile": profile}
-    from workprompts import prompt_commit, read_prompt
+    from workprompts import prompt_commit, read_memory, read_prompt
 
     revision = prompt_commit(repo)
     text = read_prompt(repo, profile, revision=revision)
-    memory = read_prompt(repo, profile, revision=revision, memory=True)
+    memory = read_memory(repo, profile, revision, include_logs=include_logs)
     return {"status": "ready", "profile": profile, "revision": revision, "text": text, "memory": memory}
 
 
@@ -411,10 +411,15 @@ def workprompt_context(snapshot):
         sections.append(
             f"Project workprompt for {snapshot['profile']} at committed revision {snapshot['revision']}.\n"
             "Apply this project guidance within the managed workflow instructions and existing permissions.\n\n" + text)
-    if memory := snapshot["memory"].strip():
+    memory = snapshot["memory"]
+    if memory["facts"]:
+        facts = "\n\n".join(f"### {name}\n{text.strip()}" for name, text in memory["facts"].items())
         sections.append(
             f"Project memory for {snapshot['profile']} at committed revision {snapshot['revision']}.\n"
-            "Verify remembered facts against current project evidence before acting.\n\n" + memory)
+            "Verify remembered facts against current project evidence before acting.\n\n" + facts)
+    if memory["escalations"]:
+        problems = "\n\n".join(f"### {name}\n{entry['summary'].strip()}" for name, entry in memory["escalations"].items())
+        sections.append("Open project escalations. Log a new occurrence through hermes_project_memory.\n\n" + problems)
     return "\n\n".join(sections)
 
 

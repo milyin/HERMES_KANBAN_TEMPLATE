@@ -176,9 +176,11 @@ class PlainWorktreeTest(unittest.TestCase):
         workprompts.initialize(prompts, templates={
             "developer": "  Run the extra parser checks.\n\nAsk the Coordinator on the card.\n",
         })
-        workprompts.edit_prompt(prompts, "developer", "The parser fixtures also exercise UTF-8 paths.\n", memory=True)
+        workprompts.edit_memory(prompts, "developer", expected_commit=workprompts.prompt_commit(prompts),
+                                facts={"parser-fixtures": "The parser fixtures also exercise UTF-8 paths.\n"},
+                                escalations={})
         workprompts.register(self.runtime, prompts)
-        (prompts / "developer.md").write_text("Uncommitted draft\n")
+        (prompts / "developer/prompt.md").write_text("Uncommitted draft\n")
         result = self.run_developer(excerpt="Project guidance\n\n  Run the extra parser checks.\n",
                                     excluded=("Ask the Coordinator", "parser fixtures", "Uncommitted draft"))
         self.assertEqual("ready", result["status"])

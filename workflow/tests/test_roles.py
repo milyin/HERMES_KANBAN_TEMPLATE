@@ -338,7 +338,7 @@ class RolesTest(unittest.TestCase):
                 self.assertEqual(roles.MEMORY_TOOLSET, argv[argv.index("--toolsets") + 1])
                 self.assertIn("--oneshot", argv)
                 self.assertTrue({"--resume", "--continue", "--skills"}.isdisjoint(argv))
-                self.assertIn("Consolidate duplicates", argv[-1])
+                self.assertIn("Commit memory edits, new escalations, and resolutions together", argv[-1])
                 launches[profile] = cwd
                 if profile == "developer":
                     raise WorkflowError("Model unavailable")

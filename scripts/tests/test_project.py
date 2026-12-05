@@ -180,8 +180,8 @@ class InstallerWizardTest(unittest.TestCase):
         self.assertEqual("workflow", git(self.workflow, "branch", "--show-current"))
         self.assertEqual(before, git(origin, "rev-parse", "refs/heads/main"))
         self.assertEqual(git(self.workflow, "rev-parse", "HEAD"), git(origin, "rev-parse", "refs/heads/workflow"))
-        self.assertEqual({"codex-sandbox.yaml", *(f"{role}.md" for role in install.ROLES)},
-                         set(git(origin, "ls-tree", "--name-only", "refs/heads/workflow").splitlines()))
+        self.assertEqual({"codex-sandbox.yaml", *(f"{role}/prompt.md" for role in install.ROLES)},
+                         set(git(origin, "ls-tree", "-r", "--name-only", "refs/heads/workflow").splitlines()))
 
     def test_fresh_setup_rejects_positional_local_workspace_and_file_repo_before_cloning(self):
         local = self.root / "local repository"
@@ -682,8 +682,8 @@ class InstallRootLauncherTest(unittest.TestCase):
         self.assertEqual(before, binding.read_bytes())
         prompts = workprompts.registered_repository(self.home)
         self.assertEqual(self.root / install.WORKPROMPTS_NAME, prompts)
-        self.assertEqual(sorted(["codex-sandbox.yaml", *(f"{role}.md" for role in install.ROLES)]),
-                         git(prompts, "ls-tree", "--name-only", "HEAD").splitlines())
+        self.assertEqual(sorted(["codex-sandbox.yaml", *(f"{role}/prompt.md" for role in install.ROLES)]),
+                         git(prompts, "ls-tree", "-r", "--name-only", "HEAD").splitlines())
         self.assertEqual("", git(self.workspace, "status", "--porcelain"))
 
     def test_check_requires_existing_workflow_binding(self):
