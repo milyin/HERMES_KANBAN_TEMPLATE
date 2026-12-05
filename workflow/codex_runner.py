@@ -502,6 +502,19 @@ def run_evidence(args, run_dir, request, card, instruction, model, log_path, lea
     return result
 
 
+def developer_request(args, intake_path):
+    checkout = {"repository": args.repository, "branch": args.branch, "pr": args.pr}
+    options = {name: value for name, value in checkout.items() if value is not None}
+    if args.new_pr:
+        options["deliverable"] = "pr"
+    if args.instruction_file is not None:
+        instruction = args.instruction_file.read_bytes().decode("utf-8")
+        return {"instruction": instruction, **options}
+    if options:
+        raise WorkflowError("Use --instruction-file with repository, branch, or PR flags")
+    return load(args.input or intake_path)
+
+
 def cmd_run(args):
     directory = card_dir(args)
     run_dir = files_for_run(directory, args.run_id)
@@ -525,7 +538,7 @@ def cmd_run(args):
             default_model = (hermes_home() / "kanban-workflow" / CODEX_MODEL_FILE).read_text().strip()
             model = codex_model(card, comments, default_model)
             intake_path = run_dir / "intake.json"
-            supplied = load(args.input or intake_path)
+            supplied = developer_request(args, intake_path)
             if not isinstance(supplied, dict) or not isinstance(supplied.get("instruction"), str):
                 raise WorkflowError("Supply an instruction string in the input JSON")
             if request := evidence_for_run(args, directory, card, args.run_id):
@@ -722,7 +735,14 @@ def main():
         if name in ("run", "session"):
             sub.add_argument("run_id", type=int)
         if name == "run":
-            sub.add_argument("--input", type=Path, help="JSON file with the Developer's request")
+            request = sub.add_mutually_exclusive_group()
+            request.add_argument("--instruction-file", type=Path, help="UTF-8 Markdown file with the task instructions")
+            request.add_argument("--input", type=Path, help="JSON file with a structured request")
+            publication = sub.add_mutually_exclusive_group()
+            publication.add_argument("--new-pr", action="store_true", help="ask Codex to open a new pull request")
+            publication.add_argument("--pr", metavar="URL", help="ask Codex to update an existing pull request")
+            sub.add_argument("--repository", help="repository for a standalone checkout")
+            sub.add_argument("--branch", help="new PR base for a native worktree, or starting branch for a standalone checkout")
         sub.add_argument("--board", default=os.environ.get("HERMES_KANBAN_BOARD") or "default")
         sub.set_defaults(handler=handler)
     args = parser.parse_args()

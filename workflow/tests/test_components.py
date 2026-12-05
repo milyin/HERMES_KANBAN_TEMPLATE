@@ -141,12 +141,10 @@ class ProjectHandoffTest(unittest.TestCase):
             raise repository.WorkflowError(result.stderr)
         return result.stdout.strip()
 
-    def invoke(self, subcommand, with_run=True, *, input_path=None):
+    def invoke(self, subcommand, with_run=True, *, request_args=()):
         output = io.StringIO()
         launcher = codex_runner if subcommand == "run" else kanban
-        args = [launcher.__file__, subcommand, CARD, *([self.run_id] if with_run else []), "--board", BOARD]
-        if input_path is not None:
-            args.extend(["--input", str(input_path)])
+        args = [launcher.__file__, subcommand, CARD, *([self.run_id] if with_run else []), "--board", BOARD, *request_args]
         with patch.object(sys, "argv", args), contextlib.redirect_stdout(output):
             code = launcher.main()
         return code, json.loads(output.getvalue())
@@ -161,11 +159,15 @@ class ProjectHandoffTest(unittest.TestCase):
             item.update((overrides or {}).get(item["name"], {}))
         specs += [{"name": name, "repository": f"example/{name}", "revision": self.revisions[name]}
                   for name in pins]
-        request = {"instruction": excerpt}
-        if not reuse_plan:
-            request["components"] = specs
-        input_path = self.run_dir / "request.json"
-        kanban.save(input_path, request)
+        if reuse_plan:
+            task_file = self.run_dir / "task.md"
+            task_file.parent.mkdir(parents=True, exist_ok=True)
+            task_file.write_text(excerpt, encoding="utf-8")
+            request_args = ["--instruction-file", str(task_file)]
+        else:
+            input_path = self.run_dir / "request.json"
+            kanban.save(input_path, {"instruction": excerpt, "components": specs})
+            request_args = ["--input", str(input_path)]
         client = MagicMock()
         client.completed = {"turn": {"status": "completed"}}
         client.messages = {}
@@ -224,7 +226,7 @@ class ProjectHandoffTest(unittest.TestCase):
                 patch.object(github_app, "developer_tokens", side_effect=lambda config, repos: dict.fromkeys(repos, "fixture")), \
                 patch.object(codex_runner, "app_server", return_value=contextlib.nullcontext((client, None))), \
                 patch.object(codex_runner, "wait_for_handoff", return_value=False):
-            code, result = self.invoke("run", input_path=input_path)
+            code, result = self.invoke("run", request_args=request_args)
         self.assertEqual(code, 0)
         if client.start_turn.called:
             if previous and not restarting:
@@ -555,12 +557,12 @@ class ProjectHandoffTest(unittest.TestCase):
         client.start_turn.side_effect = test_turn
         with patch.object(codex_runner, "app_server", side_effect=app), patch.object(codex_runner, "wait_for_handoff", return_value=False):
             client.request.return_value = {"data": [{"tools": {"external_write": {}}}]}
-            _, denied = self.invoke("run", input_path=input_path)
+            _, denied = self.invoke("run", request_args=["--input", str(input_path)])
             self.assertIn("exposed external MCP tools", denied["reason"])
             client.start_turn.assert_not_called()
             (self.run_dir / "result.json").unlink()
             client.request.return_value = {"data": [], "nextCursor": None}
-            _, result = self.invoke("run", input_path=input_path)
+            _, result = self.invoke("run", request_args=["--input", str(input_path)])
         self.assertEqual("ready", result["status"])
         self.assertEqual(head, result["metadata"]["evidence_draft"]["head"])
         self.assertEqual([], result["metadata"]["pull_requests"])

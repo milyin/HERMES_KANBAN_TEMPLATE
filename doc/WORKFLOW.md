@@ -23,7 +23,7 @@ The developer uses its configured Hermes model to manage Codex. When launching a
 
 In a standalone deployment, the operator creates a free-form card in the Kanban dashboard or CLI and assigns a developer. The developer reads the card and checks that it contains a clear task or issue link and enough context to act. Repository work needs an identifiable repository and branch. For a GitHub issue card, the developer identifies the repository from the issue path and checks its default branch if the card gives no starting branch. If the card asks to update a PR, the developer verifies the PR and its actual head repository and branch, including forks. If anything essential is missing, ambiguous, or conflicting, the developer blocks the card with a specific question before starting Codex. The operator can clarify the card and unblock it.
 
-The Developer passes a JSON request directly to `codex_runner.py run CARD_ID RUN_ID --input REQUEST_FILE`. A local task needs only `instruction`. Add `"deliverable": "pr"` for a new PR or provide the existing URL as `pr`. On a native worktree, the launcher uses the checkout's origin. New PRs use the default branch unless the request specifies a base. The launcher saves the effective input, result, and logs in the card's local run directory. Keep the card focused on the task, decisions, and relevant links.
+For a single repository, the Developer runs `codex_runner.py run CARD_ID RUN_ID --instruction-file TASK_FILE`, with the task and relevant excerpts in a Markdown file. Add `--new-pr` for a new PR or `--pr URL` to update one. On a native worktree, the launcher uses the checkout's origin and targets the repository’s default branch for a new PR. Use `--branch` to specify another base. The launcher saves the effective input, result, and logs in the card's local run directory. Keep the card focused on the task, decisions, and relevant links.
 
 Use the native Hermes worktree when the card has one. Otherwise, use the Hermes scratch directory and clone the repository there if needed. Hermes owns workspace cleanup. Store Codex session state outside the workspace and preserve deliverables as card attachments or durable links before completion.
 
@@ -33,7 +33,7 @@ The Architect creates unassigned Triage cards from the profile that owns the Her
 
 The project workspace checkout contains the governing documents. A card's component checkouts are separate from the operator's working trees. Preserve the sibling directory layout for builds that use relative dependencies, and retain artifacts with the card. A multi-repository card must account for each required PR and every tested read-only revision in its handoff.
 
-For example, one card can change a generator and run a binding compatibility test in a pinned SDK. The Developer supplies the launcher with a component list like the following. Substitute the GitHub repositories and tested SDK commit. The template uses the project's approved base for the new PR.
+For example, one card can change a generator and run a binding compatibility test in a pinned SDK. The Developer passes a JSON request such as the following with `--input REQUEST_FILE`. Substitute the GitHub repositories and tested SDK commit. The template uses the project's approved base for the new PR.
 
 ```json
 {
@@ -49,7 +49,7 @@ When the SDK also requires a change, declare it as a second PR component. The re
 
 ## Codex session and operator access
 
-The launcher starts a Codex app server on a private Unix socket for each Developer run and reopens the card’s saved thread when it exists. The Developer selects verbatim excerpts from the task, governing documents, and feedback. For ordinary rework and session recovery, the launcher reuses the saved plan when the request contains only `instruction`. A resumed turn receives only new or changed excerpts and any updated checkout instructions. Codex implements, verifies, and publishes the work, then returns the evidence to the Developer for the Kanban handoff.
+The launcher starts a Codex app server on a private Unix socket for each Developer run and reopens the card’s saved thread when it exists. The Developer selects verbatim excerpts from the task, governing documents, and feedback. For ordinary rework and session recovery, the launcher reuses the saved plan when the Developer supplies only a Markdown instruction file or a JSON `instruction`. A resumed turn receives only new or changed excerpts and any updated checkout instructions. Codex implements, verifies, and publishes the work, then returns the evidence to the Developer for the Kanban handoff.
 
 The Coordinator diagnoses stalled runs using card and launcher evidence. It corrects verified configuration problems within project authority, retries temporary failures once the cause has cleared, and uses `hermes_restart_codex_session` when a fresh Developer session can resolve the failure. The Developer supplies the relevant task context, keeps the saved plan and checkout, and verifies the exact candidate before publishing to any existing draft. The original thread and run evidence remain available for inspection.
 

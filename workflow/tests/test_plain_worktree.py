@@ -94,14 +94,13 @@ class PlainWorktreeTest(unittest.TestCase):
             "workspace_kind": "worktree", "workspace_path": str(self.workspace), "branch_name": self.branch,
         }, "runs": [], "comments": []})
 
-    def invoke(self, subcommand, *, input_path=None):
+    def invoke(self, subcommand, *options):
         output = StringIO()
         launcher = codex_runner if subcommand in ("run", "session") else kanban
         args = [launcher.__file__, subcommand, CARD]
         if subcommand in ("run", "session"):
             args.append(str(WORKER_RUN))
-        if input_path is not None:
-            args.extend(["--input", str(input_path)])
+        args.extend(options)
         with patch.object(sys, "argv", args), redirect_stdout(output):
             code = launcher.main()
         self.assertEqual(0, code, output.getvalue())
@@ -112,15 +111,16 @@ class PlainWorktreeTest(unittest.TestCase):
         self.git(self.source, "update-ref", "refs/remotes/origin/main", self.start)
         self.git(self.source, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
 
-    def run_developer(self, *, deliverable=None, pr_url=None, verification_checkout=None,
+    def run_developer(self, *, new_pr=False, pr_url=None, verification_checkout=None,
                       excerpt="Implement the test change.", excluded=(), existing_pr=None):
-        input_path = self.run_dir / "request.json"
-        request = {"instruction": excerpt}
-        if deliverable is not None:
-            request["deliverable"] = deliverable
+        task_file = self.run_dir / "task excerpts.md"
+        task_file.parent.mkdir(parents=True, exist_ok=True)
+        task_file.write_bytes(excerpt.encode("utf-8"))
+        options = ["--instruction-file", str(task_file)]
+        if new_pr:
+            options.append("--new-pr")
         if existing_pr is not None:
-            request["pr"] = existing_pr
-        kanban.save(input_path, request)
+            options.extend(["--pr", existing_pr])
         client = MagicMock()
         client.completed = {"turn": {"status": "completed"}}
         client.messages = {}
@@ -153,7 +153,7 @@ class PlainWorktreeTest(unittest.TestCase):
         client.open_thread.side_effect = open_thread
         with patch.object(codex_runner, "app_server", return_value=nullcontext((client, None))) as server, \
                 patch.object(codex_runner, "wait_for_handoff", return_value=False):
-            result = self.invoke("run", input_path=input_path)
+            result = self.invoke("run", *options)
         self.worker_environment = server.call_args.args[1] if server.called else {}
         return result
 
@@ -190,9 +190,10 @@ class PlainWorktreeTest(unittest.TestCase):
                                 escalations={})
         workprompts.register(self.runtime, prompts)
         (prompts / "developer/prompt.md").write_text("Uncommitted draft\n")
-        result = self.run_developer(excerpt="Project guidance\n\n  Run the extra parser checks.\n",
-                                    excluded=("Ask the Coordinator", "parser fixtures", "Uncommitted draft"))
+        excerpt = 'Project guidance\r\n\r\n  Run the extra parser checks.\r\n  Test the "${input}" case.\r\n'
+        result = self.run_developer(excerpt=excerpt, excluded=("Ask the Coordinator", "parser fixtures", "Uncommitted draft"))
         self.assertEqual("ready", result["status"])
+        self.assertEqual(excerpt, kanban.load(self.run_dir / "intake.json")["instruction"])
         self.assertEqual(original_body, self.card_body())
         self.assertEqual(result, kanban.load(self.run_dir / "result.json"))
         self.assertEqual("thread", kanban.load(self.run_dir.parent.parent / "thread.json")["thread_id"])
@@ -216,7 +217,7 @@ class PlainWorktreeTest(unittest.TestCase):
         self.git(self.workspace, "switch", "-c", "card/custom-branch")
         self.branch = "card/custom-branch"
         with patch.object(repository, "read_pr", side_effect=self.github_pr):
-            result = self.run_developer(deliverable="pr", pr_url=PR_URL)
+            result = self.run_developer(new_pr=True, pr_url=PR_URL)
             reviewer = self.invoke("inspect")
         self.assertEqual("ready", result["status"])
         self.assertEqual("verified", result["references_writeback"]["status"])
@@ -247,7 +248,7 @@ class PlainWorktreeTest(unittest.TestCase):
     def test_single_repository_cards_reject_nested_verification_checkout(self):
         self.setup_pr_origin()
         with patch.object(repository, "read_pr", side_effect=self.github_pr):
-            result = self.run_developer(deliverable="pr", pr_url=PR_URL, verification_checkout="nested")
+            result = self.run_developer(new_pr=True, pr_url=PR_URL, verification_checkout="nested")
         self.assertEqual("blocked", result["status"])
         self.assertIn("native Hermes card worktree", result["reason"])
         self.assertNotIn(PR_URL, self.card_body())
