@@ -1,4 +1,4 @@
-"""Manage committed role prompts and memory in the project workflow repository."""
+"""Manage committed profile prompts and memory in the project workflow repository."""
 # Copyright (c) 2026
 
 from contextlib import contextmanager
@@ -11,6 +11,10 @@ import subprocess
 import tempfile
 
 
+from profile_names import profile_name
+
+
+# Profiles with initial guidance seeded by the installer.
 PROFILES = ("architect", "coordinator", "developer", "reviewer")
 WORKPROMPTS_ROOT_FILE = Path("kanban-workflow/workprompts-root")
 COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -18,15 +22,13 @@ FACT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
 OCCURRENCE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,159}")
 DEFAULT_PROMPTS = {
     profile: f"# {profile.title()} work prompt\n\n"
-             "Add project-specific guidance for this role here.\n"
+             "Add project-specific guidance for this profile here.\n"
     for profile in PROFILES
 }
 
 
 def filename(profile):
-    if profile not in PROFILES:
-        raise ValueError(f"Choose one of these work prompt profiles: {', '.join(PROFILES)}")
-    return f"{profile}/prompt.md"
+    return f"{profile_name(profile)}/prompt.md"
 
 
 def _git_args(path, *args):
@@ -100,7 +102,7 @@ def _read_text(path, name, entry):
     return text
 
 
-def read_prompt(path, profile, *, revision=None):
+def read_prompt(path, profile, *, revision=None, required=True):
     name = filename(profile)
     path = _checkout(path)
     revision = _head(path) if revision is None else revision
@@ -110,11 +112,13 @@ def read_prompt(path, profile, *, revision=None):
         raise ValueError("The specified project workflow prompts revision is unavailable")
     if entry := _entry(path, revision, name):
         return _read_text(path, name, entry)
-    raise ValueError(f"No committed work prompt for {profile} at {revision}")
+    if required:
+        raise ValueError(f"No committed work prompt for {profile} at {revision}")
+    return ""
 
 
 def read_memory(path, profile, revision, *, include_logs=False):
-    filename(profile)
+    profile_name(profile)
     facts, escalations = {}, {}
     memory_dir, escalation_dir = f"{profile}/memory/", f"{profile}/escalate/"
     entries = _git(path, "ls-tree", "-r", "-z", revision, "--", memory_dir, escalation_dir).stdout
@@ -292,7 +296,7 @@ def _escalation_changes(path, head, profile, name, edit):
 
 
 def edit_memory(path, profile, *, expected_commit, facts, escalations):
-    filename(profile)
+    profile_name(profile)
     if not isinstance(facts, dict) or not isinstance(escalations, dict):
         raise ValueError("Supply facts and escalations as objects keyed by fact name")
     if any(not FACT_NAME.fullmatch(name) for name in (*facts, *escalations)):

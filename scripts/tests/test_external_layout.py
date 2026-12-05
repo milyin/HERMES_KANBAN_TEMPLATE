@@ -75,19 +75,15 @@ class ExternalLayoutTest(unittest.TestCase):
         self.assertFalse((self.home / project.WORKSPACE_ROOT_FILE).exists())
 
     @unittest.skipUnless(os.environ.get("TEST_HERMES_PROJECT_CLI") == "1", "requires installed Hermes CLI")
-    def test_native_architect_card_uses_the_bound_workspace_and_external_board(self):
+    def test_native_card_uses_the_bound_workspace_and_external_board(self):
         self.initialize_external()
-        architect = self.home / "profiles" / "architect"
-        architect.mkdir(parents=True)
-        settings = "security:\n  allow_lazy_installs: false\n"
-        (self.home / "config.yaml").write_text(settings)
-        (architect / "config.yaml").write_text(settings)
+        (self.home / "config.yaml").write_text("security:\n  allow_lazy_installs: false\n")
         project_id = project.register(self.workspace, self.policy)
         self.assertEqual(project_id, project.verify_registration(self.workspace, self.policy))
         card = json.loads(project.hermes(
             self.workspace, "kanban", "--board", self.policy["board"], "create",
             "--json", "--triage", "--assignee", "coordinator", "Verify external project linkage",
-            profile="architect", capture=True,
+            profile=project.project_profile(self.workspace, self.policy["board"]), capture=True,
         ))
         self.assertEqual(project_id, card["project_id"])
         self.assertEqual(self.workspace / ".worktrees" / card["id"], Path(card["workspace_path"]))
@@ -139,16 +135,14 @@ class ExternalLayoutTest(unittest.TestCase):
     def test_native_plain_board_uses_repository_for_worktree_card(self):
         workspace = self.setup_plain_workspace(project.WORKSPACE_NAME)
         git(workspace, "remote", "add", "origin", "git@github.com:example/Widget.git")
-        profile = self.home / "profiles" / "architect"
-        profile.mkdir(parents=True)
-        for directory in (self.home, profile):
-            (directory / "config.yaml").write_text("security:\n  allow_lazy_installs: false\n")
+        (self.home / "config.yaml").write_text("security:\n  allow_lazy_installs: false\n")
         project_id = project.register_workspace(workspace)
         self.assertEqual("Widget", project.plain_workspace(workspace)["name"])
         self.assertEqual(project_id, project.verify_workspace_registration(workspace))
         card = json.loads(project.hermes(
             workspace, "kanban", "--board", "default", "create", "--json", "--triage",
-            "--assignee", "coordinator", "Verify plain worktree", profile="architect", capture=True,
+            "--assignee", "coordinator", "Verify plain worktree",
+            profile=project.project_profile(workspace, "default"), capture=True,
         ))
         self.assertEqual(project_id, card["project_id"])
         worktree = workspace / ".worktrees" / card["id"]
@@ -226,7 +220,8 @@ with connect_closing(board="default") as db:
         self.assertEqual([self.policy["board"], str(runtime), "connect", "t_123"], session.stdout.splitlines())
 
     def copy_shell_launch_files(self):
-        for source in ("env.sh", ".hermes-env.sh", "scripts/project.py", "scripts/hermes_dashboard.py", "workflow/session.sh"):
+        for source in ("env.sh", ".hermes-env.sh", "scripts/project.py", "scripts/profile_names.py",
+                       "scripts/hermes_dashboard.py", "workflow/session.sh"):
             destination = self.template / source
             destination.parent.mkdir(exist_ok=True, parents=True)
             shutil.copy(TEMPLATE / source, destination)

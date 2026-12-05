@@ -18,11 +18,11 @@ from websockets.exceptions import WebSocketException
 
 from codex_runner import codex_env
 from codex_session import WorkflowError, app_server
+from profile_names import profile_name
 from project import environment
 from project_policy import read_yaml
 from roles import (WORKFLOW_TOOLSETS, command, fresh_role_chat, hermes_home, load, lock, policy,
                    private_role_directory, save, scheduled_run, workspace, workprompt_repository)
-from workprompts import PROFILES
 
 
 CONFIG = "cron.yaml"
@@ -79,6 +79,8 @@ def effective_jobs(system, project):
     modes = {}
     jobs = {}
     for root in (system, project):
+        if root is None:
+            continue
         data = read_yaml(root / CONFIG)
         if data is None:
             if root == system:
@@ -142,9 +144,11 @@ def effective_jobs(system, project):
             where = f"{name}.{key}"
             if not re.fullmatch(r"[a-z][a-z0-9_-]*", key):
                 raise ValueError(f"Invalid cron element name: {where}")
-            profile, mode = element.get("profile"), element["mode"]
-            if profile not in PROFILES:
-                raise ValueError(f"{where}.profile must name a workflow profile")
+            try:
+                element["profile"] = profile_name(element.get("profile"))
+            except ValueError as error:
+                raise ValueError(f"{where}.profile: {error}") from error
+            mode = element["mode"]
             if mode is not None and not isinstance(mode, str):
                 raise ValueError(f"{where}.mode must be a name or null")
             element["check_quota"] = boolean(element.get("check_quota", check_quota), f"{where}.check_quota")
@@ -222,7 +226,7 @@ def run_element(element, home, root, env):
     profile, prompt, toolsets = (element[key] for key in ("profile", "prompt", "toolsets"))
     if element["check_quota"] and not read_quota()["admitted"]:
         return "Codex quota paused this scheduled run. The proxy will check again on the next scheduled pass."
-    if profile in {"architect", "coordinator"} and (toolsets is None or BOARD_TOOLSET in toolsets.split(",")):
+    if toolsets is None or BOARD_TOOLSET in toolsets.split(","):
         return scheduled_run(profile, prompt, toolsets=toolsets)["summary"]
     with private_role_directory(home, root) as folder:
         return fresh_role_chat(profile, Path(folder), prompt, env, toolsets=toolsets, timeout=300)

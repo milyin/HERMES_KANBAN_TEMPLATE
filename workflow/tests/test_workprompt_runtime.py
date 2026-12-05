@@ -31,19 +31,20 @@ class KanbanConflictReopenTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as area, patch.dict(os.environ, {"HERMES_HOME": area}):
             path = Path(area) / "kanban.db"
             with kanban_db_connect.connect_closing(db_path=path) as connection:
-                card = board.create_task(connection, title="Published draft", assignee="developer")
+                card = board.create_task(connection, title="Published draft", assignee="build-local")
                 run = board.claim_task(connection, card).current_run_id
                 self.assertTrue(board.block_task(connection, card, kind="capability", expected_run_id=run))
                 connection.execute("UPDATE tasks SET status = 'triage' WHERE id = ?", (card,))
                 pull = {"pr_url": "https://github.com/example/project/pull/42", "head_sha": "a" * 40}
                 verification = {"card": card, "run_id": run, "database": str(path), "summary": "Repaired receipts",
+                                "profile": "build-local", "reviewer": "review-local",
                                 "metadata": {"publication_repair_run": run, "pull_requests": [pull]}}
                 self.assertEqual("review", role_plugin.review_repaired_publication(verification)["status"])
                 task = board.get_task(connection, card)
-                self.assertEqual(("review", "reviewer"), (task.status, task.assignee))
+                self.assertEqual(("review", "review-local"), (task.status, task.assignee))
                 self.assertEqual("review_requested", board.latest_run(connection, card).outcome)
 
-    def test_evidence_dispatch_cli_uses_the_deployment_default_profile(self):
+    def test_evidence_dispatch_cli_uses_the_deployment_home(self):
         with tempfile.TemporaryDirectory() as area:
             env = {**os.environ, "HERMES_HOME": area, "HERMES_KANBAN_HOME": area,
                    "HERMES_ENABLE_PROJECT_PLUGINS": "0"}
@@ -60,7 +61,7 @@ class KanbanConflictReopenTest(unittest.TestCase):
             home = Path(area)
             with kanban_db_connect.connect_closing(db_path=home / "kanban.db") as connection:
                 workspace = str(home / "card-worktree")
-                card = board.create_task(connection, title="Test a draft", assignee="developer",
+                card = board.create_task(connection, title="Test a draft", assignee="build-local",
                                          workspace_kind="scratch", workspace_path=workspace)
                 run = board.claim_task(connection, card).current_run_id
                 self.assertTrue(board.block_task(connection, card, kind="capability", expected_run_id=run))
@@ -86,7 +87,7 @@ class KanbanConflictReopenTest(unittest.TestCase):
                 self.assertEqual("rate_limit_cooldown", admit_evidence_only(
                     lambda *args, **kwargs: "rate_limit_cooldown", home, "default", connection, card, lane="ready"))
 
-    def test_coordinator_requeues_session_restart_without_editing_the_original_specification(self):
+    def test_requeues_session_restart_without_editing_the_original_specification(self):
         from hermes_cli import kanban_db as board, kanban_db_connect
 
         with tempfile.TemporaryDirectory() as area, patch.dict(os.environ, {"HERMES_HOME": area}):
@@ -95,24 +96,24 @@ class KanbanConflictReopenTest(unittest.TestCase):
                 for lane in ("blocked", "triage"):
                     with self.subTest(lane=lane):
                         card = board.create_task(connection, title="Preserve title", body="Preserve specification",
-                                                 assignee="developer")
+                                                 assignee="build-local")
                         run = board.claim_task(connection, card).current_run_id
                         self.assertTrue(board.block_task(connection, card, kind="capability", expected_run_id=run))
                         if lane == "triage":
                             connection.execute("UPDATE tasks SET status = 'triage' WHERE id = ?", (card,))
                             board.add_comment(connection, card, "operator", "https://github.com/example/project/pull/42")
                         args = {"card": card, "run_id": run, "thread_id": "old", "database": str(path),
-                                "outcome": "blocked", "first_request": True, "reason": "Saved conversation is unreadable."}
+                                "profile": "build-local", "outcome": "blocked", "first_request": True, "reason": "Saved conversation is unreadable."}
                         result = role_plugin.requeue_session_restart(args)
                         self.assertEqual("restart", result["codex_session"])
                         self.assertIn(result["status"], {"ready", "todo"})
                         self.assertEqual("active_pr" if lane == "triage" else None, result.get("dispatch_hold"))
                         task = board.get_task(connection, card)
-                        self.assertEqual(("Preserve title", "Preserve specification", "developer"),
+                        self.assertEqual(("Preserve title", "Preserve specification", "build-local"),
                                          (task.title, task.body, task.assignee))
                         self.assertEqual("blocked", board.latest_run(connection, card).outcome)
 
-    def test_completed_review_returns_to_developer_and_invalidates_dependents(self):
+    def test_completed_review_returns_to_implementer_and_invalidates_dependents(self):
         from hermes_cli import kanban_db as board, kanban_db_connect
 
         with tempfile.TemporaryDirectory() as area:
@@ -121,25 +122,25 @@ class KanbanConflictReopenTest(unittest.TestCase):
             self.addCleanup(environment.stop)
             path = Path(area) / "kanban.db"
             with kanban_db_connect.connect_closing(db_path=path) as connection:
-                parent = board.create_task(connection, title="Generator change", assignee="developer")
-                self.assertTrue(board.request_review(connection, parent, reviewer="reviewer", summary="Draft tested"))
+                parent = board.create_task(connection, title="Generator change", assignee="build-local")
+                self.assertTrue(board.request_review(connection, parent, reviewer="review-local", summary="Draft tested"))
                 review_run = board.claim_review_task(connection, parent)
-                self.assertEqual((True, "developer"), board.request_changes(
+                self.assertEqual((True, "build-local"), board.request_changes(
                     connection, parent, reason="Cover the missing case", expected_run_id=review_run.current_run_id,
                 ))
-                self.assertEqual("developer", board.get_task(connection, parent).assignee)
-                self.assertTrue(board.request_review(connection, parent, reviewer="reviewer", summary="Case added"))
+                self.assertEqual("build-local", board.get_task(connection, parent).assignee)
+                self.assertTrue(board.request_review(connection, parent, reviewer="review-local", summary="Case added"))
                 self.assertTrue(board.complete_task(connection, parent, result="Accepted"))
                 completion = next(event for event in board.list_events(connection, parent) if event.kind == "completed")
                 child = board.create_task(connection, title="Consumer change", parents=[parent])
                 self.assertTrue(board.complete_task(connection, child, result="Accepted"))
-                receipt = {"card": parent, "review_run_id": completion.run_id, "developer": "developer",
+                receipt = {"card": parent, "review_run_id": completion.run_id, "implementer": "build-local",
                            "database": str(path), "reason": "Resolve conflict in example/project#42"}
 
             self.assertEqual("ready", role_plugin.reopen_conflicted_card(receipt)["status"])
             with kanban_db_connect.connect_closing(db_path=path) as connection:
                 task = board.get_task(connection, parent)
-                self.assertEqual(("ready", "developer", None), (task.status, task.assignee, task.completed_at))
+                self.assertEqual(("ready", "build-local", None), (task.status, task.assignee, task.completed_at))
                 self.assertEqual("todo", board.get_task(connection, child).status)
                 self.assertEqual(receipt["reason"], board.list_comments(connection, parent)[-1].body)
                 self.assertIn("review_reopened", [event.kind for event in board.list_events(connection, parent)])
@@ -170,7 +171,8 @@ class WorkpromptRuntimeTest(unittest.TestCase):
         root = Path(area.name).resolve()
         self.runtime = root / ".hermes-local"
         self.repo = root / "workprompts"
-        self.initial = {role: f"Committed guidance for {role}.\n" for role in workprompts.PROFILES}
+        self.initial = {role: f"Committed guidance for {role}.\n"
+                        for role in (*workprompts.PROFILES, "qa-checker", "default")}
         workprompts.initialize(self.repo, templates=self.initial)
         workprompts.register(self.runtime, self.repo)
         deploy(prepare(WORKFLOW.parent, self.runtime))
@@ -181,7 +183,8 @@ class WorkpromptRuntimeTest(unittest.TestCase):
 
     def plugin(self, role):
         fixture = PluginFixture()
-        location = self.runtime / "profiles" / role / "plugins" / "hermes-kanban-role" / "__init__.py"
+        home = self.runtime if role == "default" else self.runtime / "profiles" / role
+        location = home / "plugins" / "hermes-kanban-role" / "__init__.py"
         with patch.object(role_plugin, "__file__", str(location)):
             role_plugin.register(fixture)
         return fixture
@@ -194,7 +197,7 @@ class WorkpromptRuntimeTest(unittest.TestCase):
             complete(task_id="t_a", run_id=3)
             run.assert_not_called()
             complete(task_id="t_a", run_id=2)
-            self.assertEqual(["--role", "reviewer", "finish-review", "t_a", "2"], run.call_args.args[0][-5:])
+            self.assertEqual(["--profile", "reviewer", "finish-review", "t_a", "2"], run.call_args.args[0][-5:])
 
     def test_developer_records_pending_references_before_reviewing_its_card(self):
         before_review = self.plugin("developer").hooks["pre_tool_call"]
@@ -227,7 +230,7 @@ class WorkpromptRuntimeTest(unittest.TestCase):
             run.assert_not_called()
 
     @unittest.skipUnless(os.environ.get("TEST_HERMES_PROJECT_CLI") == "1", "requires native Hermes")
-    def test_developer_hook_writes_references_on_a_native_board(self):
+    def test_implementation_hook_writes_references_on_a_native_board(self):
         from hermes_cli import kanban_db as board, kanban_db_connect
 
         home = self.runtime
@@ -238,7 +241,7 @@ class WorkpromptRuntimeTest(unittest.TestCase):
                "HERMES_KANBAN_BOARD": "default", "HERMES_KANBAN_DB": str(database)}
         with patch.dict(os.environ, env), kanban_db_connect.connect_closing(db_path=database) as connection:
             card = board.create_task(connection, title="Fixture development card", body="Keep this specification.",
-                                     assignee="developer", workspace_kind="scratch", workspace_path=str(workspace))
+                                     assignee="build-local", workspace_kind="scratch", workspace_path=str(workspace))
             run = board.claim_task(connection, card).current_run_id
             result_path = home / f"kanban-workflow/cards/default/{card}/runs/{run}/result.json"
             url = "https://github.com/example/project/pull/42"
@@ -246,18 +249,18 @@ class WorkpromptRuntimeTest(unittest.TestCase):
             kanban.save(result_path, {"status": "ready", "metadata": {
                 "pull_requests": [{"pr_url": url, "head_sha": sha, "published_head_sha": sha}],
             }, "references_writeback": {"status": "pending", "urls": [url]}})
-            before_review = self.plugin("developer").hooks["pre_tool_call"]
+            before_review = self.plugin("build-local").hooks["pre_tool_call"]
             with patch.dict(os.environ, {"HERMES_KANBAN_TASK": card, "HERMES_KANBAN_RUN_ID": str(run)}):
-                self.assertIsNone(before_review(tool_name="kanban_request_review", args={"reviewer": "reviewer"}))
+                self.assertIsNone(before_review(tool_name="kanban_request_review", args={"reviewer": "review-local"}))
                 self.assertEqual("verified", kanban.load(result_path)["references_writeback"]["status"])
                 self.assertIn(f"Keep this specification.\n\n## References\n\n- <{url}>",
                               board.get_task(connection, card).body)
-                self.assertTrue(board.request_review(connection, card, reviewer="reviewer", summary="Fixture verified",
+                self.assertTrue(board.request_review(connection, card, reviewer="review-local", summary="Fixture verified",
                                                      expected_run_id=run))
                 self.assertEqual("review", board.get_task(connection, card).status)
 
     def test_all_profiles_get_current_committed_context_under_the_managed_rules(self):
-        for role in workprompts.PROFILES:
+        for role in self.initial:
             with self.subTest(role=role):
                 plugin = self.plugin(role)
                 self.assertNotIn("hermes_workprompt", plugin.tools)
@@ -269,16 +272,13 @@ class WorkpromptRuntimeTest(unittest.TestCase):
                 self.assertIn(self.initial[role].strip(), plugin.hooks["pre_llm_call"]()["context"])
                 self.assertIn("managed workflow instructions and existing permissions",
                               plugin.hooks["pre_llm_call"]()["context"])
-                if role == "coordinator":
-                    self.assertNotIn("pre_tool_call", plugin.hooks)
-                    self.assertEqual({"hermes_restart_codex_session", "hermes_merge_reviewed_pr",
-                                      "hermes_return_merge_conflict", "hermes_archive_delivered_card"},
-                                     {name for name, tool in plugin.tools.items()
-                                      if tool["toolset"] == role_plugin.DELIVERY_TOOLSET})
-                    self.assertNotIn("hermes_kanban_role", plugin.tools)
-                else:
-                    self.assertEqual({role_plugin.MEMORY}, set(plugin.tools))
-                    self.assertEqual(role == "developer", "pre_tool_call" in plugin.hooks)
+                self.assertIn("pre_tool_call", plugin.hooks)
+                self.assertIn("kanban_task_completed", plugin.hooks)
+                self.assertEqual({"hermes_restart_codex_session", "hermes_merge_reviewed_pr",
+                                  "hermes_return_merge_conflict", "hermes_archive_delivered_card"},
+                                 {name for name, tool in plugin.tools.items()
+                                  if tool["toolset"] == role_plugin.DELIVERY_TOOLSET})
+                self.assertNotIn("hermes_kanban_role", plugin.tools)
 
     def test_operator_prompt_commit_is_loaded_and_profiles_cannot_commit_prompts(self):
         plugin = self.plugin("coordinator")
@@ -300,15 +300,16 @@ class WorkpromptRuntimeTest(unittest.TestCase):
         self.assertIn(updated.strip(), hook()["context"])
         self.assertNotIn(self.initial["coordinator"].strip(), hook()["context"])
 
-    def test_unconfigured_runtime_has_no_injected_context(self):
+    def test_unconfigured_runtime_injects_only_the_shipped_review_target(self):
         (self.runtime / workprompts.WORKPROMPTS_ROOT_FILE).unlink()
         plugin = self.plugin("developer")
-        self.assertIsNone(plugin.hooks["pre_llm_call"]())
+        self.assertEqual({"context": "Default review target for new work: reviewer."},
+                         plugin.hooks["pre_llm_call"]())
         tool = plugin.tools[role_plugin.MEMORY]["handler"]
         self.assertEqual("unconfigured", json.loads(tool({"action": "read"}))["status"])
 
     def test_all_profiles_commit_and_load_only_their_own_memory(self):
-        profiles = workprompts.PROFILES
+        profiles = tuple(self.initial)
         initial = workprompts.prompt_commit(self.repo)
         for role in profiles:
             with self.subTest(role=role):
@@ -358,45 +359,34 @@ class WorkpromptRuntimeTest(unittest.TestCase):
         self.assertEqual({}, json.loads(handler({"action": "read"}))["escalations"])
         self.assertTrue(workprompts._git_text(self.repo, "show", f"{resolved}^:coordinator/escalate/{name}.log"))
 
-    def test_managed_refresh_enables_worker_plugin_without_replacing_worker_toolsets(self):
+    def test_managed_refresh_enables_plugins_without_replacing_profile_tools(self):
         safeguards = {}
-        for role in workprompts.PROFILES:
-            profile = self.runtime / "profiles" / role
-            profile.mkdir(parents=True, exist_ok=True)
-            settings = profile / "config.yaml"
+        for profile in self.initial:
+            home = self.runtime if profile == "default" else self.runtime / "profiles" / profile
+            home.mkdir(parents=True, exist_ok=True)
+            settings = home / "config.yaml"
             settings.write_text("model:\n  default: operator-selected\nplatform_toolsets:\n  cli: [terminal, file]\n")
-            safeguards[settings] = settings.read_bytes()
-        args = SimpleNamespace(refresh=True, provider=None, codex_model=None, developer_model=None, reviewer_model=None,
-                               reviewer_provider=None, coordinator_model=None, architect_model=None)
+            safeguards[profile] = (settings, settings.read_bytes())
+        args = SimpleNamespace(refresh=True, provider=None, codex_model=None, profile_model=None)
         with patch.object(kanban, "hermes_home", return_value=self.runtime), \
                 patch.object(kanban.shutil, "which", return_value="/test/bin/tool"), \
                 patch.object(kanban, "managed_skill_locked", return_value=True), \
                 patch.object(kanban, "command") as command, patch("builtins.print"):
             kanban.cmd_install(args)
         commands = [call.args[0] for call in command.call_args_list]
-        for role in ("developer", "reviewer"):
-            with self.subTest(role=role):
-                plugin = self.runtime / "profiles" / role / "plugins" / "hermes-kanban-role"
+        for profile, (settings, original) in safeguards.items():
+            with self.subTest(profile=profile):
+                plugin = settings.parent / "plugins" / "hermes-kanban-role"
                 self.assertIn("pre_llm_call", (plugin / "plugin.yaml").read_text())
-                self.assertIn(["hermes", "-p", role, "plugins", "enable", "hermes-kanban-role"], commands)
-        for role in workprompts.PROFILES:
-            changes = [args[5:] for args in commands if args[:5] == ["hermes", "-p", role, "config", "set"]]
-            expected = [["memory.memory_enabled", "false"], ["memory.user_profile_enabled", "false"]]
-            if role in ("architect", "coordinator"):
-                changes = [args for args in changes if not args[0].startswith("platform_toolsets.")]
-                expected.append(["tools.tool_search.enabled", "off"])
-            else:
-                expected.append(["platform_toolsets.cli",
-                                 json.dumps(["terminal", "file", "hermes_kanban_memory", "skills"])])
-            self.assertEqual(expected, changes)
-        for config, original in safeguards.items():
-            self.assertEqual(original, config.read_bytes())
-        runner = self.runtime / "scripts" / "hermes-kanban-memory-refresh.sh"
-        self.assertEqual(["exec", sys.executable, str(self.runtime / "kanban-workflow" / "roles.py"), "refresh-memory"],
-                         shlex.split(runner.read_text().splitlines()[-1]))
+                self.assertIn(["hermes", "-p", profile, "plugins", "enable", "hermes-kanban-role"], commands)
+                self.assertEqual(original, settings.read_bytes())
+                changes = [args[5:] for args in commands if args[:5] == ["hermes", "-p", profile, "config", "set"]]
+                self.assertEqual([["platform_toolsets.cli",
+                                   json.dumps(["terminal", "file", "skills", "hermes_kanban_memory"])]], changes)
+        self.assertTrue((self.runtime / "scripts" / "hermes-kanban-proxy.sh").is_file())
 
     def test_dedicated_tools_use_fixed_commands_and_typed_arguments(self):
-        plugin = self.plugin("coordinator")
+        plugin = self.plugin("qa-checker")
         url = "https://github.com/example/project/pull/42"
         cases = [
             ("hermes_restart_codex_session", {"reason": "Saved thread is broken"},
@@ -413,7 +403,7 @@ class WorkpromptRuntimeTest(unittest.TestCase):
                 args = {"task_id": "t_a", **arguments}
                 self.assertEqual(set(args), set(tool["schema"]["parameters"]["required"]))
                 self.assertEqual("blocked", json.loads(tool["handler"](args))["status"])
-                self.assertEqual(["--role", "coordinator", *command], run.call_args.args[0][2:])
+                self.assertEqual(["--profile", "qa-checker", *command], run.call_args.args[0][2:])
 
 
 if __name__ == "__main__":

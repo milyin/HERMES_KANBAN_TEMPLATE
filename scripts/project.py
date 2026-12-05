@@ -12,6 +12,8 @@ import subprocess
 import sys
 import tempfile
 
+from profile_names import installed_profile_names, profile_directory
+
 
 MANIFEST_FILE = "hermes-project.json"
 HOME_NAME = ".hermes-local"
@@ -151,7 +153,7 @@ def approved_manifest(workspace, *, ref=None):
             raise ValueError(f"Trusted project origin must remain {expected_source}")
     if (home / PROJECT_REF_FILE).is_file() and (adoption := project_adoption(home)) is not None:
         settings = adoption["previous_settings"]
-        registered, _ = registry(workspace, settings["slug"])
+        registered, _ = registry(workspace, settings["slug"], project_id=adoption["project_id"])
         if (expected_source != adoption["source"] or ref != adoption["ref"]
                 or manifest["slug"] != adoption["manifest_slug"] or manifest["board"] != settings["board"]
                 or not registered or registered["id"] != adoption["project_id"] or registered["archived"]
@@ -400,17 +402,41 @@ def hermes(workspace, *args, profile="default", capture=False):
     return result.stdout
 
 
-def registry(workspace, slug):
-    path = deployment_home(workspace) / "profiles" / "architect" / "projects.db"
-    if not path.is_file():
-        return None, set()
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-        db.row_factory = sqlite3.Row
-        project = db.execute("SELECT id, board_slug, primary_path, archived FROM projects WHERE slug = ?", (slug,)).fetchone()
-        if project is None:
-            return None, set()
-        folders = db.execute("SELECT path FROM project_folders WHERE project_id = ?", (project["id"],))
-        return dict(project), {row["path"] for row in folders}
+def registry(workspace, slug=None, *, project_id=None):
+    if slug is None and project_id is None:
+        raise ValueError("Provide a Hermes project slug or ID")
+    home = deployment_home(workspace)
+    matches = []
+    for profile in dict.fromkeys(("default", *installed_profile_names(home))):
+        path = profile_directory(home, profile) / "projects.db"
+        if not path.is_file():
+            continue
+        if path.is_symlink():
+            raise ValueError(f"Project registry must be a regular file inside {home}: {path}")
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            project = db.execute(
+                "SELECT id, board_slug, primary_path, archived FROM projects "
+                "WHERE (? IS NULL OR slug = ?) AND (? IS NULL OR id = ?) "
+                "AND (? IS NOT NULL OR primary_path = ?)",
+                (slug, slug, project_id, project_id, project_id, str(workspace)),
+            ).fetchone()
+            if project is not None:
+                folders = db.execute("SELECT path FROM project_folders WHERE project_id = ?", (project["id"],))
+                matches.append(({**project, "profile": profile}, {row["path"] for row in folders}))
+    if len(matches) > 1:
+        raise ValueError(f"Hermes project {project_id or slug!r} matches more than one profile registry")
+    return matches[0] if matches else (None, set())
+
+
+def project_profile(workspace, board):
+    info = read_board(workspace, board)
+    if info and (identity := info.get("project_id")):
+        project, _ = registry(workspace, project_id=identity)
+        if project is not None and not project["archived"] and project["board_slug"] == board:
+            return project["profile"]
+        raise ValueError(f"Could not find active Hermes project {identity} bound to board {board!r}")
+    return "default"
 
 
 def read_board(workspace, board):
@@ -449,31 +475,34 @@ def write_runtime_json(path, value):
     write_runtime_text(path, json.dumps(value, indent=2, ensure_ascii=False) + "\n")
 
 
-def register_folders(workspace, manifest, folders):
+def register_folders(workspace, manifest, folders, *, profile):
     paths = [workspace, *(workspace / repo["path"] for repo in manifest.get("repositories", []))]
     for path in paths:
         if str(path) not in folders:
-            hermes(workspace, "project", "add-folder", manifest["slug"], path, profile="architect")
+            hermes(workspace, "project", "add-folder", manifest["slug"], path, profile=profile)
 
 
 def register(workspace, manifest):
     slug, board = manifest["slug"], manifest["board"]
-    project, folders = registry(workspace, slug)
     info = read_board(workspace, board)
+    project, folders = registry(workspace, slug, project_id=info.get("project_id") if info else None)
     if project and (project["archived"] or project["board_slug"] not in (None, board)):
-        raise ValueError(f"Architect project {slug!r} is archived or linked to a different board")
+        raise ValueError(f"Hermes project {slug!r} is archived or linked to a different board")
     if info and (info["archived"] or info.get("project_id") not in (None, project and project["id"])):
         raise ValueError(f"Board {board!r} is archived or belongs to another project")
 
+    profile = project["profile"] if project else "default"
+
     def project_command(*args):
-        return hermes(workspace, "project", *args, profile="architect")
+        return hermes(workspace, "project", *args, profile=profile)
+
     if project is None:
         description = [f"--description={manifest['description']}"] if "description" in manifest else []
         project_command("create", manifest["name"], workspace, "--slug", slug, *description)
         project, folders = registry(workspace, slug)
         if project is None:
-            raise RuntimeError(f"Hermes did not register the expected Architect project {slug!r}")
-    register_folders(workspace, manifest, folders)
+            raise RuntimeError(f"Hermes did not register the expected project {slug!r}")
+    register_folders(workspace, manifest, folders, profile=profile)
     if project["primary_path"] != str(workspace):
         project_command("set-primary", slug, workspace)
     if info is None:
@@ -488,15 +517,15 @@ def register(workspace, manifest):
 
 def verify_registration(workspace, manifest):
     slug, board = manifest["slug"], manifest["board"]
-    project, folders = registry(workspace, slug)
     info = read_board(workspace, board)
+    project, folders = registry(workspace, slug, project_id=info.get("project_id") if info else None)
     expected = {str(workspace), *(str(workspace / repo["path"]) for repo in manifest.get("repositories", []))}
     if not project or project["archived"] or project["board_slug"] != board or project["primary_path"] != str(workspace):
-        raise ValueError(f"Architect project {slug!r} must be active with primary root {workspace} and board {board!r}")
+        raise ValueError(f"Hermes project {slug!r} must be active with primary root {workspace} and board {board!r}")
     if not expected.issubset(folders):
-        raise ValueError(f"Architect project {slug!r} is missing folders: {', '.join(sorted(expected - folders))}")
+        raise ValueError(f"Hermes project {slug!r} is missing folders: {', '.join(sorted(expected - folders))}")
     if not info or info["archived"] or info.get("project_id") != project["id"] or info.get("default_workdir") != str(workspace):
-        raise ValueError(f"Board {board!r} must be bound to Architect project {project['id']} at {workspace}")
+        raise ValueError(f"Board {board!r} must be bound to Hermes project {project['id']} at {workspace}")
     return project["id"]
 
 
@@ -578,13 +607,17 @@ def verify_workspace_registration(workspace):
 def quiescent_project(workspace, board):
     home = deployment_home(workspace)
     root = home / "kanban-workflow"
+    schedule_locks = root / "schedule-locks"
+    schedule_locks.mkdir(mode=0o700, exist_ok=True)
+    paths = [root / f"{name}.lock" for name in ("proxy-cron", "dispatch", "release")]
+    paths.extend(schedule_locks / f"{profile}.lock" for profile in installed_profile_names(home))
     with ExitStack() as stack:
-        for name in ("coordinator", "architect", "dispatch", "release"):
-            lease = stack.enter_context((root / f"{name}.lock").open("a"))
+        for path in paths:
+            lease = stack.enter_context(path.open("a"))
             try:
                 fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
-                raise ValueError(f"Wait for the {name} operation to finish before migration") from error
+                raise ValueError(f"Wait for the {path.stem} operation to finish before migration") from error
         setting = hermes(workspace, "config", "get", "kanban.dispatch_in_gateway", "--json", capture=True)
         if setting.strip() != "false":
             raise ValueError("Disable gateway Kanban dispatch and restart any running gateway before migration")
@@ -631,10 +664,10 @@ def migrate_workspace(workspace, requested_ref, *, clone=False):
             raise ValueError("An interrupted migration uses a different trusted policy or Hermes registration")
         prepare_repositories(workspace, manifest, clone=clone)
         effective = {**manifest, "slug": settings["slug"]}
-        registered, folders = registry(workspace, settings["slug"])
+        registered, folders = registry(workspace, settings["slug"], project_id=project_id)
         if not registered or registered["id"] != project_id:
             raise RuntimeError("Registration changed during migration")
-        register_folders(workspace, effective, folders)
+        register_folders(workspace, effective, folders, profile=registered["profile"])
         if verify_registration(workspace, effective) != project_id:
             raise RuntimeError("Registration changed during migration")
         if approved_manifest(workspace, ref=ref)[1] != revision:

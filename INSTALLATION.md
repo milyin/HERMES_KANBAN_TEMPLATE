@@ -79,7 +79,7 @@ For App-authored publication, use the optional App wizard during interactive set
 
 After authenticating, start the workspace gateway with `hermes gateway run` from the project shell if it is stopped. The native **Kanban Schedule Proxy** wakes every five minutes and runs the jobs defined by the layered `cron.yaml` files. Use `hermes -p default cron list` to inspect the native schedule. [Project schedules](doc/PROJECT.md#run-scheduled-workflow-jobs)
 
-Create a card in the dashboard or with `hermes kanban create` and assign it to `developer`. Give a clear goal and expected deliverable. Include the repository and branch for repository work and the PR URL when updating one. For longer tasks or operator sessions, set an appropriate card runtime limit.
+Create a card in the dashboard or with `hermes kanban create` and assign it to the profile that will implement it. Give a clear goal and expected deliverable. Include the repository and branch for repository work and the PR URL when updating one. For longer tasks or operator sessions, set an appropriate card runtime limit.
 
 A worktree card uses its board's configured checkout when no repository path is given. Hermes creates a separate branch and checkout under that repository's `.worktrees/` directory. For a different repository on the same board, pass `--workspace worktree:/absolute/path/to/checkout` when creating the card. For a project covering several repositories on one board, use the [project manifest](doc/PROJECT.md) and its component checkouts. To change an existing board's checkout from the project shell, run `hermes kanban boards set-default-workdir BOARD /absolute/path/to/checkout`.
 
@@ -89,7 +89,7 @@ Add a standalone line such as `model: gpt-6.2-astra` to the card description to 
 hermes kanban comment CARD_ID 'model: gpt-6.2-astra' --author operator
 ```
 
-To create a PR task from a GitHub issue, run the helper below. It assigns `developer` and prints the exact Kanban command it runs. The developer reads the issue path from the card to identify the repository and look up its default branch.
+To create a PR task from a GitHub issue, run the helper below. It prints the exact Kanban command it runs. Project cards enter Triage for routing. On a standalone board, add `--assignee PROFILE` before the issue URL to select an implementer, or let Hermes use the board's default assignment.
 
 ```bash
 ./workflow/create-issue-task.sh https://github.com/owner/repo/issues/123

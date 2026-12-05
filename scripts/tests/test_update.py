@@ -63,6 +63,7 @@ class TemplateUpdateTest(unittest.TestCase):
         self.git(self.source, "init", "-b", "release")
         (self.source / "scripts").mkdir()
         shutil.copyfile(ROOT / "scripts" / "project.py", self.source / "scripts" / "project.py")
+        shutil.copy2(ROOT / "scripts/profile_names.py", self.source / "scripts/profile_names.py")
         shutil.copy2(ROOT / "scripts/template_guard.py", self.source / "scripts/template_guard.py")
         shutil.copy2(ROOT / "scripts/template_update.py", self.source / "scripts/template_update.py")
         shutil.copy2(ROOT / "scripts/workprompts.py", self.source / "scripts/workprompts.py")

@@ -155,6 +155,71 @@ jobs:
                           ("developer", "memory"), ("reviewer", "memory"), ("coordinator", "coordinate")], launches)
         self.assertIn("model unavailable", output.getvalue())
 
+    def test_new_profile_and_existing_profile_use_same_board_mode(self):
+        (self.project / "plan.md").write_text("Review the project plan.")
+        (self.project / "cron.yaml").write_text("""jobs:
+  strategic:
+    elements:
+      plan:
+        prompts: [plan.md]
+      extra-plan:
+        profile: 5_ops-audit
+        mode: plan
+        prompts: [plan.md]
+""")
+        jobs = proxy_cron.effective_jobs(self.system, self.project)
+        elements = jobs["strategic"]["elements"]
+        plan, extra = elements["plan"], elements["extra-plan"]
+        with patch.object(proxy_cron, "scheduled_run", return_value={"summary": "Planned work"}) as run:
+            self.assertEqual("Planned work", proxy_cron.run_element(plan, None, None, {}))
+            self.assertEqual("Planned work", proxy_cron.run_element(extra, None, None, {}))
+        self.assertEqual([
+            call("architect", "Review the project plan.", toolsets=plan["toolsets"]),
+            call("5_ops-audit", "Review the project plan.", toolsets=plan["toolsets"]),
+        ], run.call_args_list)
+
+    def test_missing_profile_does_not_prevent_later_profile_from_running(self):
+        (self.project / "notes.md").write_text("Review project notes.")
+        (self.project / "cron.yaml").write_text("""jobs:
+  strategic: {}
+  tactical: {}
+  operational: {}
+  housekeeping:
+    schedule: "*/5 * * * *"
+    elements:
+      unavailable:
+        profile: missing-profile
+        mode: memory
+        prompts: [notes.md]
+      available:
+        profile: 5_ops-audit
+        mode: memory
+        prompts: [notes.md]
+""")
+        jobs = proxy_cron.effective_jobs(self.system, self.project)
+        first = datetime(2026, 12, 4, 3, 5, tzinfo=timezone.utc).timestamp()
+        completed = json.dumps({"type": "result", "exit_code": 0, "text": "Reviewed notes"})
+        home = self.project.parent / "home"
+        with patch("roles.command", side_effect=[
+                proxy_cron.WorkflowError("hermes: Error: No profile named 'missing-profile'"), completed,
+        ]) as chat, redirect_stdout(StringIO()) as output:
+            result = proxy_cron.run_due(jobs, self.state, first, timezone.utc,
+                                       lambda element: proxy_cron.run_element(element, home, self.project, {}))
+        self.assertEqual(1, result)
+        self.assertEqual([
+            ["hermes", "-p", "missing-profile", "chat"], ["hermes", "-p", "5_ops-audit", "chat"],
+        ], [invocation.args[0][:4] for invocation in chat.call_args_list])
+        self.assertIn("housekeeping/unavailable (missing-profile) failed:", output.getvalue())
+        self.assertIn("housekeeping/available (5_ops-audit)\nReviewed notes", output.getvalue())
+
+    def test_cron_rejects_malformed_profile_names(self):
+        config = self.project / "cron.yaml"
+        for name in (None, 42, [], {}, "../reviewer", "-profile", "Uppercase", "x" * 65, "name\n"):
+            with self.subTest(name=name):
+                config.write_text(json.dumps({"jobs": {"strategic": {"elements": {"plan": {"profile": name}}}}}))
+                with self.assertRaisesRegex(ValueError, r"strategic\.plan\.profile:"):
+                    proxy_cron.effective_jobs(self.system, self.project)
+
     def test_explicit_empty_mappings_clear_inherited_entries(self):
         config = self.project / "cron.yaml"
         config.write_text('''jobs:

@@ -41,7 +41,7 @@ class ProjectMigrationTest(unittest.TestCase):
         self.settings = {"name": "Local Workspace", "slug": "local-workspace", "board": "default"}
         self.project_id = "p_existing"
         self.registered = {"id": self.project_id, "archived": 0, "board_slug": "default",
-                           "primary_path": str(self.workspace)}
+                           "primary_path": str(self.workspace), "profile": "operator-configured"}
         self.folders = {str(self.workspace)}
         self.board = {"archived": False, "project_id": self.project_id, "default_workdir": str(self.workspace)}
         project.write_runtime_json(home / project.PLAIN_REPOSITORY_FILE, self.settings)
@@ -66,7 +66,7 @@ class ProjectMigrationTest(unittest.TestCase):
         self.addCleanup(mocked.stop)
         return command
 
-    def registry(self, workspace, slug):
+    def registry(self, workspace, slug, *, project_id=None):
         self.assertEqual(self.workspace, workspace)
         return (self.registered, self.folders) if slug == self.settings["slug"] else (None, set())
 
@@ -75,7 +75,7 @@ class ProjectMigrationTest(unittest.TestCase):
         if args == ("config", "get", "kanban.dispatch_in_gateway", "--json"):
             return "false\n"
         self.assertEqual(("project", "add-folder", self.settings["slug"], self.workspace / "component"), args)
-        self.assertEqual("architect", kwargs["profile"])
+        self.assertEqual(self.registered["profile"], kwargs["profile"])
         self.folders.add(str(args[-1]))
 
     def test_adopts_separate_trusted_policy_and_preserves_local_identity(self):
@@ -127,12 +127,12 @@ class ProjectMigrationTest(unittest.TestCase):
         command.assert_not_called()
         self.assertIsNone(project.project_adoption(self.home))
 
-    def test_migration_waits_for_active_roles_and_card_claims(self):
+    def test_migration_waits_for_active_cron_and_card_claims(self):
         command = self.mock_registration()
         directory = self.home / "kanban-workflow"
-        with (directory / "coordinator.lock").open("a") as lock:
+        with (directory / "proxy-cron.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            with self.assertRaisesRegex(ValueError, "coordinator operation"):
+            with self.assertRaisesRegex(ValueError, "proxy-cron operation"):
                 project.migrate_workspace(self.workspace, self.ref)
         db_path = self.home / "kanban.db"
         with closing(sqlite3.connect(db_path)) as db, db:
@@ -174,16 +174,19 @@ class ProjectMigrationTest(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("TEST_HERMES_PROJECT_CLI") == "1", "requires installed Hermes CLI")
     def test_native_migration_preserves_existing_card_and_worktree(self):
-        profile = self.home / "profiles" / "architect"
+        profile = self.home / "profiles" / "legacy-project-owner"
         profile.mkdir(parents=True)
         for directory in (self.home, profile):
             (directory / "config.yaml").write_text("security:\n  allow_lazy_installs: false\n")
         with patch.dict(os.environ, {"HERMES_DISABLE_LAZY_INSTALLS": "1"}):
             project.hermes(self.workspace, "config", "set", "kanban.dispatch_in_gateway", "false", capture=True)
+            project.hermes(self.workspace, "project", "create", self.settings["name"], self.workspace,
+                           "--slug", self.settings["slug"], profile=profile.name, capture=True)
             project_id = project.register_workspace(self.workspace)
+            self.assertEqual(profile.name, project.project_profile(self.workspace, "default"))
             card = json.loads(project.hermes(self.workspace, "kanban", "--board", "default", "create", "--json",
                                             "--triage", "--project", project_id, "Existing card",
-                                            profile="architect", capture=True))
+                                            profile=profile.name, capture=True))
             worktree = Path(card["workspace_path"])
             git(self.workspace, "worktree", "add", "-b", card["branch_name"] or f"wt/{card['id']}", str(worktree))
             note = worktree / "local-evidence.txt"

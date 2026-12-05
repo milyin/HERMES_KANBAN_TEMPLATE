@@ -1,11 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 1 || -z ${1:-} || $1 == --help || $1 == -h ]]; then
-    printf 'Usage: %s <GitHub issue URL or path>\n' "$0" >&2
-    if [[ $# -eq 1 && ( $1 == --help || $1 == -h ) ]]; then
-        exit 0
-    fi
+usage() {
+    printf 'Usage: %s [--assignee PROFILE] <GitHub issue URL or path>\n' "$0"
+}
+
+if [[ $# -eq 1 && ( $1 == --help || $1 == -h ) ]]; then
+    usage
+    exit 0
+fi
+assignee=
+if [[ ${1:-} == --assignee && ${2:-} ]]; then
+    assignee=$2
+    shift 2
+fi
+if [[ $# -ne 1 || -z ${1:-} || $1 == -* ]]; then
+    usage >&2
     exit 2
 fi
 
@@ -24,6 +34,10 @@ fi
 issue_path=$1
 printf -v body 'Work on this issue and prepare a pull request.\n\nIssue: %s' "$issue_path"
 if [[ -f "$HERMES_HOME/kanban-workflow/project-ref" || -f "$HERMES_HOME/kanban-workflow/plain-repository.json" ]]; then
+    if [[ -n $assignee ]]; then
+        printf 'Project issue cards start in Triage. Assign the card when routing it for implementation.\n' >&2
+        exit 2
+    fi
     if [[ ! $issue_path =~ ^(https://github\.com/)?([[:alnum:]_.-]+/[[:alnum:]_.-]+)/issues/([1-9][0-9]*)/?$ ]]; then
         printf 'Expected a GitHub issue URL or owner/repository/issues/number.\n' >&2
         exit 2
@@ -35,7 +49,10 @@ if [[ -f "$HERMES_HOME/kanban-workflow/project-ref" || -f "$HERMES_HOME/kanban-w
         --key "github-issue:$(printf '%s' "$repository" | tr '[:upper:]' '[:lower:]'):$issue")
 else
     command=(hermes kanban create "Work on issue $issue_path"
-        --assignee developer --workspace scratch --body "$body")
+        --workspace scratch --body "$body")
+    if [[ -n $assignee ]]; then
+        command+=(--assignee "$assignee")
+    fi
 fi
 
 printf '%q' "${command[0]}"

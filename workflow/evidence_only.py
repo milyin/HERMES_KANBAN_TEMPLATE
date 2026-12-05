@@ -1,6 +1,7 @@
 """Pin evidence-only requests and admit them through native Hermes dispatch."""
 # Copyright (c) 2026
 
+from argparse import Namespace
 from contextlib import contextmanager
 import json
 import os
@@ -95,8 +96,8 @@ def admit_evidence_only(native_guard, home, board_slug, conn, task_id, *, lane):
             return reason
         task = board.get_task(conn, task_id)
         run = board.latest_run(conn, task_id)
-        if (task and task.status == "ready" and task.assignee == "developer" and not task.current_run_id
-                and run and run.profile == "developer" and run.ended_at
+        if (task and task.status == "ready" and task.assignee and not task.current_run_id
+                and run and run.profile == task.assignee and run.ended_at
                 and applies(request, task.workspace_path, run.id)):
             return None
     except (OSError, ValueError, KeyError, TypeError):
@@ -121,13 +122,15 @@ def evidence_dispatch(home, board_slug):
 
 
 def dispatch_main():
-    # One normal Hermes CLI tick, with the evidence admission limited to this process.
+    # Run a normal Hermes dispatch tick against the deployment home.
     board_slug, limit = sys.argv[1:]
-    sys.argv = ["hermes", "-p", "default", "kanban", "--board", board_slug, "dispatch", "--max", limit, "--json"]
-    from hermes_cli.main import main
+    home = Path(os.environ["HERMES_KANBAN_HOME"])
+    os.environ["HERMES_HOME"] = str(home)
+    from hermes_cli.kanban import kanban_command
 
-    with evidence_dispatch(Path(os.environ["HERMES_KANBAN_HOME"]), board_slug):
-        return main()
+    with evidence_dispatch(home, board_slug):
+        return kanban_command(Namespace(kanban_action="dispatch", board=board_slug,
+                                        max=int(limit), dry_run=False, json=True))
 
 
 if __name__ == "__main__":

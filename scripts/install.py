@@ -31,8 +31,10 @@ from project import (
     require_dedicated_install_parent, run_git, validate_git_workspace, validate_workspace, verify_registration,
     verify_workspace_registration, write_runtime_text,
 )
+from profile_names import installed_profile_names
+from runtime_packages import PROFILE_DISTRIBUTIONS
 from template_guard import protect_if_deployed
-from workprompts import prompt_commit, read_prompt, register as register_workprompts
+from workprompts import prompt_commit, register as register_workprompts
 from workprompts import registered_repository
 from workspace_setup import (
     DEPLOYMENT_NAMES, ORIGIN_REFS, TEMPLATE_NAME, WORKPROMPTS_NAME, branch_name, clone_workspace, clone_workprompts,
@@ -42,12 +44,6 @@ from workspace_setup import (
 
 
 FRESH_INSTALL_PENDING = Path("kanban-workflow/fresh-install-pending")
-ROLES = {
-    "developer": "gpt-6.1-terra",
-    "reviewer": "gpt-6.2-sol",
-    "coordinator": "gpt-6.2-sol",
-    "architect": "gpt-6.2-sol",
-}
 MIN_CODEX = (0, 172, 0)
 HERMES_PROVIDER = "openai-codex"
 
@@ -191,12 +187,10 @@ def refresh_workflow(workspace, env, models=None, codex_model=None):
     command = [str(venv_python), str(TEMPLATE / "workflow" / "kanban.py"), "install"]
     if models is None:
         command.extend(("--refresh", "--provider", HERMES_PROVIDER))
-        for role, default in ROLES.items():
-            command.extend((f"--{role}-model", default))
     else:
         command.extend(("--provider", HERMES_PROVIDER, "--codex-model", codex_model))
-        for role, model in models.items():
-            command.extend((f"--{role}-model", model))
+        for profile, model in models.items():
+            command.extend(("--profile-model", profile, model))
     subprocess.run(command, cwd=workspace, env=env, check=True)
 
 
@@ -288,31 +282,28 @@ def show_next_steps(workspace, settings_file, project, launcher=None):
     print("  hermes gateway run")
 
 
-def existing_profiles(home):
-    return {role for role in ROLES if (home / "profiles" / role / "config.yaml").is_file()}
-
-
 def model_settings(home, env, non_interactive):
-    installed = existing_profiles(home)
+    installed = set(installed_profile_names(home))
     model_file = home / "kanban-workflow" / "default-codex-model"
     codex_default = "gpt-6.2-sol"
     saved_codex = model_file.is_file()
     codex = (model_file.read_text().strip() if saved_codex else "") or codex_default
     prompt_codex = not non_interactive and not saved_codex
-    if not non_interactive and (ROLES.keys() - installed or prompt_codex):
+    if not non_interactive and (PROFILE_DISTRIBUTIONS.keys() - installed or prompt_codex):
         print(
-            "A Hermes profile is a named configuration for an agent role with its own model, skills, and memory.\n"
-            "The developer profile sends implementation jobs to a separate Codex agent that uses its own model."
+            "A Hermes profile has its own model, skills, and memory.\n"
+            "Workflow jobs sent to Codex use a separate model."
         )
 
     models = {}
-    for role, default in ROLES.items():
-        if role in installed:
-            models[role] = profile_model(home, role, env) or default
+    for profile, distribution in PROFILE_DISTRIBUTIONS.items():
+        default = distribution.model
+        if profile in installed:
+            models[profile] = profile_model(home, profile, env) or default
         else:
-            models[role] = default if non_interactive else ask(f"Hermes model for the {role} profile", default)
-        if role == "developer" and prompt_codex:
-            codex = ask("Codex agent model for jobs from the developer profile", codex_default, codex_model_id)
+            models[profile] = default if non_interactive else ask(f"Hermes model for the {profile} profile", default)
+    if prompt_codex:
+        codex = ask("Codex agent model for workflow jobs", codex_default, codex_model_id)
     return models, codex
 
 
@@ -320,9 +311,6 @@ def check_managed_runtime(workspace, *, manifest):
     home = deployment_home(workspace)
     if manifest and (not (home / PROJECT_REF_FILE).is_file() or not (home / PROJECT_SOURCE_FILE).is_file()):
         raise ValueError("Trusted project settings are missing. Run ./install.sh init.")
-    missing = set(ROLES) - existing_profiles(home)
-    if missing:
-        raise ValueError(f"Missing Hermes profiles: {', '.join(sorted(missing))}. Run ./install.sh init.")
     for artifact in ("workflow-venv/bin/python", "kanban-workflow/kanban.py"):
         if not (home / artifact).is_file():
             raise ValueError(f"Missing installed workflow file: {home / artifact}. Run ./install.sh init.")
@@ -467,9 +455,7 @@ def check_deployment(workspace, manifest):
     if prompts is None:
         raise ValueError(f"No project workflow checkout is bound to the existing Hermes deployment at {workspace}")
     workprompts_destination(workspace, TEMPLATE, prompts)
-    revision = prompt_commit(prompts)
-    for role in ROLES:
-        read_prompt(prompts, role, revision=revision)
+    prompt_commit(prompts)
     if manifest:
         prepare_repositories(workspace, manifest)
         return verify_registration(workspace, manifest)
@@ -497,7 +483,7 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, 
             raise ValueError(f"No installed project workspace at {workspace}")
         project_id = check_deployment(workspace, manifest)
         board = manifest["board"] if manifest else plain_workspace(workspace)["board"]
-        print(f"Architect project {project_id} is bound to board {board} at {workspace}")
+        print(f"Hermes project {project_id} is bound to board {board} at {workspace}")
         return
     if not external:
         env = check_prerequisites(workspace)
@@ -508,8 +494,7 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, 
             check_hermes_features(env, not legacy)
             if not legacy:
                 check_managed_runtime(workspace, manifest=manifest)
-            elif (not (home / "kanban-workflow/kanban.py").is_file()
-                  or not {"developer", "reviewer"}.issubset(existing_profiles(home))):
+            elif not (home / "kanban-workflow/kanban.py").is_file():
                 raise ValueError(f"No installed standalone workflow at {home}")
             if not legacy:
                 configure_workprompts(workspace, home)
@@ -572,12 +557,12 @@ def install(workspace, manifest, mode, non_interactive, legacy, project_ref, *, 
             if not pin.exists():
                 pin.write_text(project_ref + "\n", encoding="utf-8")
             project_id = register(workspace, manifest)
-            print(f"Architect project {project_id} is bound to board {manifest['board']}")
+            print(f"Hermes project {project_id} is bound to board {manifest['board']}")
         elif not legacy:
             if plain_workspace(workspace) is None:
                 hermes(workspace, "config", "set", "kanban.dispatch_in_gateway", "false")
             project_id = register_workspace(workspace)
-            print(f"Architect project {project_id} is bound to board {plain_workspace(workspace)['board']}")
+            print(f"Hermes project {project_id} is bound to board {plain_workspace(workspace)['board']}")
         if not settings_exist or legacy:
             save_settings(settings_file, settings)
         launcher = install_root_launcher(workspace, home)
@@ -708,8 +693,7 @@ def main(argv=None):
         incomplete = pending.is_file()
         if incomplete and args.mode in ("update", "check", "migrate"):
             raise ValueError(f"Finish the interrupted setup with ./install.sh init at {home.parent} first")
-        legacy_installed = (home.parent == workspace and (home / "kanban-workflow/kanban.py").is_file()
-                            and {"developer", "reviewer"}.issubset(existing_profiles(home)))
+        legacy_installed = home.parent == workspace and (home / "kanban-workflow/kanban.py").is_file()
         registered = not incomplete and ((home / PLAIN_REPOSITORY_FILE).is_file()
                                          or (home / PROJECT_REF_FILE).is_file() or legacy_installed)
         prompts = None
@@ -734,7 +718,7 @@ def main(argv=None):
                         or installed_policy.read_bytes() != (TEMPLATE / "scripts" / "project.py").read_bytes()):
                     raise ValueError("Update the installed workflow from this template before migration")
                 project_id = migrate_workspace(workspace, args.project_ref, clone=args.clone_components)
-            print(f"Architect project {project_id} uses the trusted project definition at {args.project_ref}")
+            print(f"Hermes project {project_id} uses the trusted project definition at {args.project_ref}")
             return 0
         plain = plain_workspace(workspace)
         pin = home / PROJECT_REF_FILE

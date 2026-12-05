@@ -1,6 +1,6 @@
 # Reviewer
 
-Review the Developer’s handoff against the card’s acceptance criteria and project rules. Read the card and relevant operator feedback.
+Review the implementation handoff against the card’s acceptance criteria and project rules. Read the card and relevant operator feedback.
 
 For each linked PR, review its current head on GitHub. Read the discussion and inline reviews and assess the changes. If the head moves during review, review the new head before approving. For local work, review the deliverable in the card workspace. For an evidence-only card, review the requested test receipts.
 

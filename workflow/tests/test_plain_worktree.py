@@ -56,8 +56,10 @@ class PlainWorktreeTest(unittest.TestCase):
         with closing(sqlite3.connect(self.database)) as db, db:
             db.executescript("""
                 CREATE TABLE tasks (id TEXT PRIMARY KEY, body TEXT, status TEXT, assignee TEXT, current_run_id INTEGER);
-                CREATE TABLE task_events (task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER);
-                INSERT INTO tasks VALUES ('t_a192', 'Implement issue', 'running', 'developer', 1);
+                CREATE TABLE task_events (task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER, run_id INTEGER);
+                CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, status TEXT, profile TEXT);
+                INSERT INTO tasks VALUES ('t_a192', 'Implement issue', 'running', 'builder', 1);
+                INSERT INTO task_runs VALUES (1, 't_a192', 'running', 'builder');
             """)
         worker_env = patch.dict(os.environ, {
             "HERMES_HOME": str(self.runtime), "HERMES_KANBAN_HOME": str(self.runtime),
@@ -89,9 +91,11 @@ class PlainWorktreeTest(unittest.TestCase):
         self.assertEqual(args, ["hermes", "kanban", "--board", "default", "show", "--json", "--", CARD])
         return json.dumps({"task": {
             "id": CARD, "title": "Work in the native repository", "body": self.card_body(),
-            "status": "running", "assignee": "developer", "current_run_id": WORKER_RUN,
+            "status": "running", "assignee": "builder",
             "workspace_kind": "worktree", "workspace_path": str(self.workspace), "branch_name": self.branch,
-        }, "runs": [], "comments": []})
+        }, "runs": [{"id": WORKER_RUN, "profile": "builder", "status": "running"}],
+            "events": [{"kind": "claimed", "run_id": WORKER_RUN, "payload": {"source_status": "ready"}}],
+            "comments": []})
 
     def invoke(self, subcommand, *options):
         output = StringIO()

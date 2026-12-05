@@ -20,7 +20,7 @@ class RuntimePackageTest(unittest.TestCase):
         self.home = self.root / "home"
         for path in packages.BUILTINS.values():
             self.write(self.template / path, b"# Managed module\n")
-        for role in packages.ROLES:
+        for role in packages.PROFILE_DISTRIBUTIONS:
             self.write(self.template / "workflow" / "skills" / role / "SKILL.md", b"Managed skill\n")
         self.code = self.home / packages.CODE_ROOT
         self.skill = self.home / packages.SKILL_ROOTS["developer"]
@@ -35,10 +35,7 @@ class RuntimePackageTest(unittest.TestCase):
 
     def legacy_profile(self, role):
         staging = self.home / "kanban-workflow" / "profiles" / role
-        self.write(staging / "distribution.yaml", (
-            f"name: {role}\nversion: 1.0.0\ndescription: {packages.ROLES[role]}\n"
-            "distribution_owned:\n  - SOUL.md\n"
-        ).encode())
+        self.write(staging / "distribution.yaml", packages.distribution_yaml(role).encode())
         self.write(staging / "SOUL.md", b"Managed legacy staging\n")
 
     def test_installs_complete_trees_and_builtins_with_relative_aliases(self):

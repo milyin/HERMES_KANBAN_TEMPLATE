@@ -22,15 +22,15 @@ from kanban import (CODEX_MODEL_FILE, PUBLICATION_EVIDENCE, SESSION_RESTART, SOU
                     cli as kanban_cli, collect_verified_prs, component_specs, emit, hermes_home, load, lock,
                     native_worktree_evidence, pending_session_restart, plain_repository_marker,
                     plain_repository_workspace, project_manifest, project_pin, project_workspace, read_card,
-                    read_card_data, read_intake, references_db, reported_pr_links, save, saved_thread, verified_reference_urls,
-                    validate_intake, verified_stack_base, verify_run, workprompt_repository, writeback_references)
+                    read_card_data, read_intake, read_running_card, references_db, reported_pr_links, save, saved_thread,
+                    validate_intake, verified_reference_urls, verified_stack_base, workprompt_repository,
+                    writeback_references)
 from repository import git_evidence, github_repo, prepare_native_workspace, prepare_workspace, verify_pr_checkout
 from worker_github import developer_environment
 from worker_sandbox import DEFAULT_POLICY, POLICY_PATH, launch_configuration, validate_policy
 
 
 NEXT_NETWORK_PROXY = "network-proxy.next.json"
-OPERATOR_COMMENT_AUTHORS = {"dashboard", "desktop", "default", "user", "operator"}
 DESCRIPTION_MODEL = re.compile(r"^model:[ \t]*(\S+)[ \t\r]*$", re.MULTILINE)
 NETWORK_DENIAL = re.compile(
     r'''Network access to \\?["']([a-z0-9][a-z0-9.-]*)\\?["'] was blocked: domain is not on the allowlist''',
@@ -84,8 +84,11 @@ def evidence_for_run(args, directory, card, run_id):
     request = load_request(directory)
     if not request:
         return None
-    previous = max((run["id"] for run in read_card_data(args)["runs"] if run["id"] < run_id), default=None)
-    if applies(request, card["workspace_path"], previous):
+    previous = max((run for run in read_card_data(args)["runs"] if run["id"] < run_id),
+                   key=lambda run: run["id"], default=None)
+    if previous and applies(request, card["workspace_path"], previous["id"]):
+        if not previous.get("ended_at") or previous["profile"] != card["assignee"]:
+            raise WorkflowError("The evidence request is pinned to a different implementation run")
         if (request["board"], request["card"]) != (args.board, args.card):
             raise WorkflowError("The evidence request does not match the current board and card")
         return request
@@ -115,8 +118,11 @@ def operator_session_command(args):
 def codex_model(card, comments, default):
     if selection := DESCRIPTION_MODEL.search(card.get("body") or ""):
         return selection.group(1)
+    from board_settings import board_settings
+
+    authors = board_settings(workprompt_repository()).get("model_override_comment_authors", ())
     for comment in reversed(comments):
-        if comment["author"] not in OPERATOR_COMMENT_AUTHORS:
+        if comment["author"] not in authors:
             continue
         body = comment["body"].strip()
         if not body.startswith("model:") or len(body.splitlines()) != 1:
@@ -135,16 +141,16 @@ def take_network_proxy_override(path):
 
 def cmd_network_proxy(args):
     if os.environ.get("HERMES_KANBAN_TASK"):
-        raise WorkflowError("Only the coordinator or operator may set the next developer launch policy")
+        raise WorkflowError("Set the next Codex launch policy from outside a dispatched worker")
     if args.mode != "inherit" and worker_sandbox_policy() is not None:
-        raise WorkflowError("Edit the project Codex sandbox settings before relaunching the developer")
+        raise WorkflowError("Edit the project Codex sandbox settings before relaunching the card")
     directory = card_dir(args)
     with lock(directory / "run.lock", blocking=False) as lease:
         if lease is None:
             raise WorkflowError("The card has a live or cleaning-up Codex session")
         card, _ = read_card(args)
         if card["status"] not in ("blocked", "triage", "todo", "ready"):
-            raise WorkflowError("Set the network policy before dispatching a developer run")
+            raise WorkflowError("Set the network policy before dispatching a card run")
         path = directory / NEXT_NETWORK_PROXY
         if args.mode == "inherit":
             path.unlink(missing_ok=True)
@@ -236,7 +242,7 @@ def codex_workspace_context(work):
 
 def codex_instruction(card, intake, workspace_context, thread, *, restarting=False):
     task = "Continue the task from this conversation." if thread else f"Implement the task {card['title']}."
-    sections = [task + " Work and verify in the current workspace. Return the result to the Developer, who handles "
+    sections = [task + " Work and verify in the current workspace. The calling worker handles "
                 "the Kanban card and review handoff. Report what changed, the PR URLs, and verification evidence. "
                 "Use blocked if the task cannot be completed. List deliverable files relative to the workspace."]
     if not thread or thread.get("workspace_context") != workspace_context:
@@ -380,14 +386,13 @@ def verify_codex_publication(args, directory, work, report, candidates, declarat
 
     if not report or report["status"] != "ready" or not report["verification"].strip():
         raise WorkflowError("Report the published draft PRs and exact-head test evidence")
-    card, _ = read_card(args)
-    verify_run(args, card)
+    card, _ = read_running_card(args)
     if os.environ.get("HERMES_KANBAN_TASK"):
         references_db(args)
     path = directory / "runs" / str(args.run_id) / PUBLICATION_EVIDENCE
     manifest = project_manifest(args)
     if not manifest or Path(work["cwd"]) != Path(card["workspace_path"]).resolve():
-        raise WorkflowError("The approved project or the Developer workspace changed")
+        raise WorkflowError("The approved project or the card workspace changed")
     plans = component_plans(component_specs(read_intake(path.with_name("intake.json")), manifest), manifest)
     if plans != work["component_plans"]:
         raise WorkflowError("The approved project component policy changed since this run")
@@ -607,8 +612,7 @@ def cmd_run(args):
         sandbox = None
         thread = None
         try:
-            card, comments = read_card(args)
-            verify_run(args, card)
+            card, comments = read_running_card(args)
             sandbox = worker_sandbox_policy()
             default_model = (hermes_home() / "kanban-workflow" / CODEX_MODEL_FILE).read_text().strip()
             model = codex_model(card, comments, default_model)
@@ -713,8 +717,8 @@ def cmd_run(args):
                 "status": "pending", "urls": urls,
                 "retry_command": kanban_cli("references", args.card, args.run_id, "--board", args.board),
             }
-            # A Developer terminal descendant can publish to GitHub. Hermes
-            # leaves the card write to the Developer's native review handoff.
+            # Terminal descendants can publish to GitHub. Hermes leaves
+            # the card write to the active worker's native review handoff.
             if not os.environ.get("HERMES_DELEGATED_CHILD_CONTEXT"):
                 save(result_path, result)
                 result = writeback_references(args, result, initial=True)
@@ -803,7 +807,7 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
-    proxy = subcommands.add_parser("network-proxy", help="set the next developer Codex launch's proxy policy")
+    proxy = subcommands.add_parser("network-proxy", help="set the next Codex launch's proxy policy")
     proxy.add_argument("card")
     proxy.add_argument("mode", choices=("on", "off", "inherit"))
     proxy.add_argument("--board", default=os.environ.get("HERMES_KANBAN_BOARD") or "default")
