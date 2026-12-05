@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -17,12 +18,56 @@ sys.path.insert(0, str(WORKFLOW))
 
 import role_plugin
 import kanban
+from evidence_only import REQUEST_FILE, admit_evidence_only, evidence_dispatch
 from runtime_packages import deploy, prepare
 import workprompts
 
 
 @unittest.skipUnless(os.environ.get("TEST_HERMES_PROJECT_CLI") == "1", "requires native Hermes")
 class KanbanConflictReopenTest(unittest.TestCase):
+    def test_evidence_dispatch_cli_uses_the_deployment_default_profile(self):
+        with tempfile.TemporaryDirectory() as area:
+            env = {**os.environ, "HERMES_HOME": area, "HERMES_KANBAN_HOME": area,
+                   "HERMES_ENABLE_PROJECT_PLUGINS": "0"}
+            result = subprocess.run([sys.executable, "-B", str(WORKFLOW / "evidence_only.py"), "default", "1"],
+                                    capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual([], json.loads(result.stdout)["spawned"])
+
+    def test_native_dispatch_waives_only_active_pr_for_the_exact_evidence_request(self):
+        from hermes_cli import kanban_db as board, kanban_db_connect
+        from hermes_cli import kanban_db_dispatch as dispatcher
+
+        with tempfile.TemporaryDirectory() as area, patch.dict(os.environ, {"HERMES_HOME": area}):
+            home = Path(area)
+            with kanban_db_connect.connect_closing(db_path=home / "kanban.db") as connection:
+                workspace = str(home / "card-worktree")
+                card = board.create_task(connection, title="Test a draft", assignee="developer",
+                                         workspace_kind="scratch", workspace_path=workspace)
+                run = board.claim_task(connection, card).current_run_id
+                self.assertTrue(board.block_task(connection, card, kind="capability", expected_run_id=run))
+                board.add_comment(connection, card, "operator", "https://github.com/example/project/pull/42")
+                self.assertTrue(board.unblock_task(connection, card))
+                workspace = board.get_task(connection, card).workspace_path
+                self.assertEqual("active_pr", dispatcher.check_respawn_guard(connection, card))
+                receipt = home / "kanban-workflow" / "cards" / "default" / card / REQUEST_FILE
+                data = {"card": card, "board": "default", "after_run": run, "workspace": workspace,
+                        "url": "https://github.com/example/project/pull/42", "head": "a" * 40,
+                        "components": [{"mode": "read_only"}]}
+                for change in ({"card": "t_wrong"}, {"workspace": "/wrong-workspace"}, {"after_run": run + 1}):
+                    kanban.save(receipt, {**data, **change})
+                    self.assertEqual("active_pr", admit_evidence_only(dispatcher.check_respawn_guard, home, "default",
+                                                                      connection, card, lane="ready"))
+                kanban.save(receipt, data)
+                with patch.object(dispatcher, "_profile_exists_fn", return_value=lambda _: True):
+                    ordinary = dispatcher.dispatch_once(connection, dry_run=True, max_spawn=1, board="default")
+                    self.assertEqual([(card, "active_pr")], ordinary.respawn_guarded)
+                    with evidence_dispatch(home, "default"):
+                        evidence = dispatcher.dispatch_once(connection, dry_run=True, max_spawn=1, board="default")
+                    self.assertEqual([card], [item[0] for item in evidence.spawned])
+                self.assertEqual("rate_limit_cooldown", admit_evidence_only(
+                    lambda *args, **kwargs: "rate_limit_cooldown", home, "default", connection, card, lane="ready"))
+
     def test_coordinator_requeues_session_restart_without_editing_the_original_specification(self):
         from hermes_cli import kanban_db as board, kanban_db_connect
 
@@ -145,6 +190,19 @@ class WorkpromptRuntimeTest(unittest.TestCase):
             run.return_value.stdout = '{"references_writeback":{"status":"verified"}}'
             self.assertIsNone(before_review(tool_name="kanban_request_review", args={}))
             self.assertEqual(["references", "t_a", "2", "--board", "default"], run.call_args.args[0][-5:])
+
+    def test_evidence_handoff_requires_pinned_receipts_and_no_publication_metadata(self):
+        before_review = self.plugin("developer").hooks["pre_tool_call"]
+        path = self.runtime / "kanban-workflow/cards/default/t_a/runs/2/result.json"
+        draft = {"url": "https://github.com/example/project/pull/42", "head": "a" * 40, "base": "main"}
+        kanban.save(path, {"status": "ready", "metadata": {"evidence_draft": draft}})
+        worker = {"HERMES_KANBAN_TASK": "t_a", "HERMES_KANBAN_RUN_ID": "2", "HERMES_KANBAN_BOARD": "default"}
+        with patch.dict(os.environ, worker), patch.object(role_plugin.subprocess, "run") as run:
+            data = {"evidence_draft": draft, "artifact_attachment_ids": ["attachment-1"]}
+            rejected = before_review(tool_name="kanban_request_review", args={"metadata": {**data, "pr_url": draft["url"]}})
+            self.assertEqual("block", rejected["action"])
+            self.assertIsNone(before_review(tool_name="kanban_request_review", args={"metadata": data}))
+            run.assert_not_called()
 
     @unittest.skipUnless(os.environ.get("TEST_HERMES_PROJECT_CLI") == "1", "requires native Hermes")
     def test_developer_hook_writes_references_on_a_native_board(self):

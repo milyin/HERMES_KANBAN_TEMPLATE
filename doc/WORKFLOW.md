@@ -58,6 +58,8 @@ A live connection lets the operator watch, steer, or continue the conversation i
 
 ## Handoff and review
 
+The Coordinator can use `evidence-only CARD DRAFT_URL EXACT_HEAD` on a settled managed project card with a saved component plan. The request keeps the card's original worktree and dependency pins. The tests run in a separate workspace with detached, read-only checkouts and offline commands. Build output goes in a separate writable directory when project permissions allow it. The worker hands the receipts to independent review, and inspection checks that the draft still points at the tested head.
+
 In a project deployment, Codex calls `github_app_publish` during the Developer run to open or update draft PRs for the tested commits. The launcher returns the verified links. The Developer’s native `kanban_request_review` records them in References before handing the card to the Reviewer. The Reviewer checks every published head and uses native `kanban_request_changes` to return a revision directly to the Developer. Reviewer completion marks the accepted drafts ready for the human operator.
 
 A coordinator merge requires authorization for the repository and final branch, current human approval for the exact reviewed head, mergeability and passing checks. A verified merge conflict on a Done card can be returned to its Developer with `rework-conflict`. After merge, the Coordinator verifies that each accepted PR landed on its intended final branch before archiving the card. An operator merge follows the same archive reconciliation. Genuinely local deliverables can finish at review with their evidence attached.

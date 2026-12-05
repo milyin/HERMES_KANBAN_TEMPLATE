@@ -91,6 +91,7 @@ class ProjectHandoffTest(unittest.TestCase):
                 INSERT INTO tasks VALUES ('{CARD}', 'Task text', 'running', 'developer', {RUN});
             """)
         self.published = {}
+        self.worker_runs = []
         self.predecessors = {}
         self.parent_cards = {}
         self.parents = []
@@ -123,7 +124,7 @@ class ProjectHandoffTest(unittest.TestCase):
         self.assertEqual(args[4:7], ["show", "--json", "--"])
         if args[7] != CARD:
             return json.dumps(self.parent_cards[args[7]])
-        return json.dumps({"task": self.card(), "runs": [], "comments": [], "parents": self.parents})
+        return json.dumps({"task": self.card(), "runs": self.worker_runs, "comments": [], "parents": self.parents})
 
     def github(self, args, **kwargs):
         if args[:3] == ["gh", "pr", "list"]:
@@ -484,6 +485,75 @@ class ProjectHandoffTest(unittest.TestCase):
         self.assertEqual("ready", local["status"])
         self.assertEqual("replacement", local["metadata"]["codex_thread_id"])
         self.assertEqual([], local["metadata"]["pull_requests"])
+
+    def test_evidence_run_uses_the_linked_exact_head_without_publication(self):
+        url = "https://github.com/example/client/pull/42"
+        head = self.revisions["client"]
+        draft = dict(url=url, state="OPEN", headRefName="draft", baseRefName="main", isDraft=True,
+                     headRefOid=head, headRepository={"nameWithOwner": "example/client"})
+        self.published["example/client"] = draft
+        self.worker_runs = [{"id": 1, "profile": "developer", "outcome": "blocked", "ended_at": 1}]
+        kanban.save(self.run_dir / "intake.json", {"instruction": "Find the failing test", "deliverable": "other", "components": [
+            {"name": name, "repository": f"example/{name}", "mode": "read_only", "revision": self.revisions[name]}
+            for name in ("client", "shared")
+        ]})
+        with contextlib.closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE tasks SET body = ?", (f"Test the existing draft {url}",))
+        settled = {**self.card(), "status": "triage", "current_run_id": None}
+        show = {"task": settled, "runs": self.worker_runs, "comments": []}
+        parser = roles.parser()
+        with patch.object(roles, "policy", return_value=self.manifest), patch.object(roles, "show", return_value=show):
+            for bad_url, bad_head in ((url.replace("42", "43"), head), (url, "a" * 40)):
+                args = parser.parse_args(["--role", "coordinator", "evidence-only", CARD, bad_url, bad_head])
+                with self.assertRaises(kanban.WorkflowError):
+                    roles.perform(args)
+            args = parser.parse_args(["--role", "coordinator", "evidence-only", CARD, url, head])
+            self.assertEqual("evidence_pending", roles.perform(args)["status"])
+
+        self.next_run()
+        self.assertEqual("evidence-only", self.invoke("prepare", with_run=False)[1]["codex_session"])
+        kanban.save(self.run_dir / "intake.json", {"instruction": "Run the test and save a receipt"})
+        client = MagicMock()
+        client.tools, client.completed, client.messages = {}, {"turn": {"status": "completed"}}, {}
+        client.open_thread.return_value = "diagnostic-thread"
+        client.request.return_value = {"data": [], "nextCursor": None}
+
+        def app(cwd, env, path, **options):
+            overrides = options["config_overrides"]
+            self.assertIn("features.network_proxy=false", overrides)
+            self.assertIn("features.apps=false", overrides)
+            self.assertIn("features.plugins=false", overrides)
+            self.assertTrue(any(f'"{cwd}/repos/client" = "read"' in rule for rule in overrides))
+            client.permission_profile = json.loads(overrides[0].partition("=")[2])
+            return contextlib.nullcontext((client, None))
+
+        def test_turn(cwd, model, instruction):
+            self.assertEqual(head, self.git(cwd / "repos/client", "rev-parse", "HEAD"))
+            self.assertEqual(self.revisions["shared"], self.git(cwd / "repos/shared", "rev-parse", "HEAD"))
+            self.assertEqual({}, client.tools)
+            (cwd / "receipt.log").write_text(f"Tests passed at {head}")
+            client.messages["turn"] = json.dumps({"status": "ready", "summary": "Tested", "verification": head,
+                                                  "pr_url": None, "verification_checkout": None,
+                                                  "pull_requests": [], "artifacts": ["receipt.log"]})
+            return "turn"
+
+        client.start_turn.side_effect = test_turn
+        with patch.object(kanban, "app_server", side_effect=app), patch.object(kanban, "wait_for_handoff", return_value=False):
+            client.request.return_value = {"data": [{"tools": {"external_write": {}}}]}
+            _, denied = self.invoke("run")
+            self.assertIn("exposed external MCP tools", denied["reason"])
+            client.start_turn.assert_not_called()
+            (self.run_dir / "result.json").unlink()
+            client.request.return_value = {"data": [], "nextCursor": None}
+            _, result = self.invoke("run")
+        self.assertEqual("ready", result["status"])
+        self.assertEqual(head, result["metadata"]["evidence_draft"]["head"])
+        self.assertEqual([], result["metadata"]["pull_requests"])
+        self.assertFalse((self.directory / "work.json").exists())
+        self.worker_runs.append({"id": 2, "profile": "developer", "outcome": "review_requested", "ended_at": 2})
+        self.assertEqual(head, self.invoke("inspect", with_run=False)[1]["evidence_draft"]["head"])
+        draft["headRefOid"] = "b" * 40
+        self.assertIn("no longer matches", self.invoke("inspect", with_run=False)[1]["pr_problem"])
 
     def test_merge_conflict_rework_restores_cleaned_checkout_and_fetches_current_base(self):
         first = self.run_candidate(pins=(), legacy=True)

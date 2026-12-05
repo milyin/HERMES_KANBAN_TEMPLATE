@@ -3,6 +3,7 @@
 
 from hashlib import sha256
 import json
+from pathlib import Path
 import re
 
 
@@ -52,17 +53,18 @@ def toml_table(fields):
     ) for key, value in fields.items()) + "}"
 
 
-def launch_configuration(policy, home, workspace, *, inspect_only=False, previous_profile=None):
+def launch_configuration(policy, home, workspace, *, inspect_only=False, previous_profile=None, evidence_paths=()):
     policy = validate_policy(policy)
     filesystem = "read-only" if inspect_only else policy["filesystem"]
     network = {**policy["network"], "allow_upstream_proxy": False}
-    if inspect_only:
+    if inspect_only or evidence_paths:
         network["enabled"] = False
     private = ("kanban-workflow", "config.yaml", ".env", "auth.json", "credentials", "state.db",
                "profiles", "scripts", "cron", "project-state", "codex/auth.json", "codex/config.toml")
     permissions = {
         "extends": ":" + filesystem,
-        "filesystem": {str((home / path).resolve()): "deny" for path in private},
+        "filesystem": {**{str(Path(path).resolve()): "read" for path in evidence_paths},
+                       **{str((home / path).resolve()): "deny" for path in private}},
         "network": network,
     }
     encoded = toml_table(permissions)
@@ -75,6 +77,8 @@ def launch_configuration(policy, home, workspace, *, inspect_only=False, previou
         'approval_policy="never"',
         "features.network_proxy=" + ("true" if network["enabled"] else "false"),
     )
+    if evidence_paths:
+        overrides += ("features.apps=false", "features.plugins=false")
     # The standalone TUI can restore the recorded ID without selecting named permissions.
     if previous_profile and previous_profile != profile and re.fullmatch(r"hermes_kanban_[0-9a-f]{20}", previous_profile):
         overrides += (f"permissions.{previous_profile}={encoded}",)

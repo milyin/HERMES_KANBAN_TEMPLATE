@@ -23,6 +23,7 @@ from websockets.exceptions import WebSocketException
 from codex_session import Cancelled, RpcError, WorkflowError, app_server, read_report, saved_dynamic_tools
 from components import (COMMIT, check_component_stack, check_components, component_plans, intake_components,
                         prepare_components, project_final, save_verified_components)
+from evidence_only import applies, approved_base, check_draft, load_request
 from references import add_references, reference_url, write_references
 from repository import (PR_PATTERN, command, git_evidence, github_repo, head_repository, prepare_native_workspace,
                         prepare_workspace, read_pr, verify_native_worktree, verify_pr_checkout)
@@ -537,6 +538,18 @@ def pending_session_restart(directory, thread):
     return restart if thread and restart.get("thread_id") == thread["thread_id"] else None
 
 
+def evidence_for_run(args, directory, card, run_id):
+    request = load_request(directory)
+    if not request:
+        return None
+    previous = max((run["id"] for run in read_card_data(args)["runs"] if run["id"] < run_id), default=None)
+    if applies(request, card["workspace_path"], previous):
+        if (request["board"], request["card"]) != (args.board, args.card):
+            raise WorkflowError("The evidence request does not match the current board and card")
+        return request
+    return None
+
+
 def operator_session_command(args):
     if project_pin().is_file() or plain_repository_marker().is_file():
         from project import WORKSPACE_ROOT_FILE
@@ -577,6 +590,12 @@ def cmd_prepare(args):
         "result_path": str(run_dir / "result.json"),
         "codex_session": "new",
     }
+    if request := evidence_for_run(args, directory, card, run_id):
+        prepared.update(codex_session="evidence-only", operator_command=None, evidence_only={
+            key: request[key] for key in ("url", "head", "base")
+        })
+        emit(prepared)
+        return
     if thread := saved_thread(directory):
         restart = pending_session_restart(directory, thread)
         prepared["codex_session"] = "restart" if restart else "resume"
@@ -991,7 +1010,7 @@ def allowlist_block(log_path, error="", *, sandbox=None):
 
 
 def run_codex(directory, run_id, work, instruction, model, log_path, lease, *, network_proxy="inherit", sandbox=None,
-              publication_args=None, thread=None, restarting=False):
+              publication_args=None, thread=None, restarting=False, evidence_paths=()):
     cwd = Path(work["cwd"])
     if thread and Path(thread["cwd"]).resolve() != cwd:
         raise WorkflowError("The saved Codex thread belongs to a different workspace")
@@ -1000,7 +1019,7 @@ def run_codex(directory, run_id, work, instruction, model, log_path, lease, *, n
     if sandbox:
         if network_proxy != "inherit":
             raise WorkflowError("Clear the pending card proxy override and use the project sandbox settings")
-        profile, options["config_overrides"] = launch_configuration(sandbox, hermes_home(), cwd)
+        profile, options["config_overrides"] = launch_configuration(sandbox, hermes_home(), cwd, evidence_paths=evidence_paths)
     published = None
 
     def publish(arguments):
@@ -1018,6 +1037,10 @@ def run_codex(directory, run_id, work, instruction, model, log_path, lease, *, n
             thread_id = client.open_thread(cwd, model, permissions=profile)
         if profile and client.permission_profile != profile:
             raise WorkflowError("Codex did not report the configured sandbox profile for this thread")
+        if evidence_paths:
+            tools = client.request("mcpServerStatus/list", {"threadId": thread_id, "limit": 100, "detail": "toolsAndAuthOnly"})
+            if tools.get("nextCursor") or any(server.get("tools") for server in tools["data"]):
+                raise WorkflowError("The evidence-only session exposed external MCP tools")
         tool_names = thread.get("dynamic_tools") if thread else list(client.tools)
         current = {"thread_id": thread_id, "cwd": str(cwd), "dynamic_tools": tool_names}
         if profile:
@@ -1049,6 +1072,43 @@ def run_codex(directory, run_id, work, instruction, model, log_path, lease, *, n
     )
 
 
+def run_evidence(args, run_dir, request, card, model, log_path, lease, sandbox):
+    intake = load(run_dir / "intake.json", {})
+    if set(intake) != {"instruction"} or not isinstance(intake["instruction"], str) or not intake["instruction"].strip():
+        raise WorkflowError("Evidence-only intake requires only a nonempty instruction")
+    manifest = project_manifest(args)
+    if not manifest or approved_base(manifest, request["repository"]) != request["base"]:
+        raise WorkflowError("The draft base no longer matches approved project policy")
+    pins = intake_components(request["components"], "other")
+    if not any(github_repo(pin["repository"]).lower() == request["repository"] and pin["revision"] == request["head"]
+               for pin in pins):
+        raise WorkflowError("The evidence plan must pin the requested draft's exact head")
+    check_draft(request)
+    workspace = hermes_home() / "kanban" / "evidence" / args.board / args.card / str(args.run_id)
+    workspace.mkdir(parents=True, mode=0o700, exist_ok=True)
+    evidence_directory = run_dir / "evidence"
+    state = evidence_directory / "work.json"
+    work = prepare_components(workspace, args.card, pins, load(state), manifest,
+                              lambda value: save(state, value))
+    work = {**work, "title": card["title"], "evidence_draft": {key: request[key] for key in ("url", "repository", "base", "head")}}
+    save(state, work)
+    details = ("Test the pinned draft commit and dependencies. Keep pinned checkouts unchanged. Use cached dependencies "
+               "and write build output or logs in a separate directory under this workspace. Report the exact head, "
+               "commands, and results. Return test receipts as artifacts.")
+    instruction = codex_instruction(card, {"instruction": details + "\n\n" + intake["instruction"]}, codex_workspace_context(work), None)
+    try:
+        result = run_codex(evidence_directory, args.run_id, work, instruction, model, log_path, lease,
+                           sandbox=sandbox or DEFAULT_POLICY, evidence_paths=[item["cwd"] for item in work["components"]])
+    finally:
+        (evidence_directory / "live.json").unlink(missing_ok=True)
+    check_draft(request)
+    if result["status"] == "ready":
+        if not result.get("artifacts") or not (result.get("verification") or "").strip():
+            raise WorkflowError("Evidence-only handoff requires test receipts and verification details")
+        result["metadata"]["evidence_draft"] = work["evidence_draft"]
+    return result
+
+
 def cmd_run(args):
     directory = card_dir(args)
     run_dir = files_for_run(directory, args.run_id)
@@ -1071,6 +1131,11 @@ def cmd_run(args):
             sandbox = worker_sandbox_policy()
             default_model = (hermes_home() / "kanban-workflow" / CODEX_MODEL_FILE).read_text().strip()
             model = codex_model(card, comments, default_model)
+            if request := evidence_for_run(args, directory, card, args.run_id):
+                result = run_evidence(args, run_dir, request, card, model, log_path, lease, sandbox)
+                save(run_dir / "result.json", result)
+                emit(result)
+                return
             kind = card["workspace_kind"]
             if kind not in ("scratch", "worktree"):
                 raise WorkflowError("Choose a Hermes scratch or worktree workspace for this card")
@@ -1251,6 +1316,15 @@ def cmd_connect(args):
 def cmd_inspect(args):
     directory = card_dir(args)
     work = load(directory / "work.json")
+    if load_request(directory):
+        runs = read_card_data(args)["runs"]
+        handoff = max((run["id"] for run in runs if run["profile"] == "developer"
+                       and run["outcome"] == "review_requested"), default=None)
+        if handoff:
+            run = directory / "runs" / str(handoff)
+            receipt = load(run / "result.json", {})
+            if receipt.get("metadata", {}).get("evidence_draft"):
+                work = load(run / "evidence" / "work.json")
     if not work:
         raise WorkflowError("The developer has not prepared this card's workspace")
     workspace = Path(work["cwd"])
@@ -1261,6 +1335,9 @@ def cmd_inspect(args):
         declarations = {item["name"]: {"verification_checkout": item.get("verification_checkout")}
                         for item in work["components"] if item.get("verification_checkout")}
         try:
+            if draft := work.get("evidence_draft"):
+                evidence["evidence_draft"] = draft
+                check_draft(draft)
             for component in work["components"]:
                 check_component_stack(component, lambda *pos, **kw: verified_stack_base(args, *pos, **kw))
             verify_published = not work["host_publication"] or any(
