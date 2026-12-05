@@ -288,6 +288,7 @@ class RolesTest(unittest.TestCase):
             roles.save(state, {"session_id": "old-gateway-session", "cwd": str(workspace)})
 
             launches = []
+            prompts = []
 
             def launch(argv, *, cwd, env, timeout):
                 self.assertFalse(cwd.is_relative_to(workspace))
@@ -303,6 +304,7 @@ class RolesTest(unittest.TestCase):
                 self.assertNotIn(cwd, launches)
                 self.assertTrue({"--resume", "--continue", "--create-if-missing"}.isdisjoint(argv))
                 launches.append(cwd)
+                prompts.append(argv[argv.index("-q") + 1])
                 self.assertEqual(env["TERMINAL_CWD"], str(cwd))
                 self.assertEqual(env["HERMES_KANBAN_HOME"], str(home))
                 self.assertEqual(env["HERMES_KANBAN_WORKSPACE"], str(workspace))
@@ -316,9 +318,11 @@ class RolesTest(unittest.TestCase):
                     patch.object(roles, "git", side_effect=["https://github.com/example/project.git", ""] * 3) as git, \
                     patch.object(roles, "command", side_effect=launch):
                 self.assertEqual(roles.scheduled_run("coordinator")["status"], "reconciled")
-                self.assertEqual(roles.scheduled_run("coordinator")["status"], "reconciled")
+                self.assertEqual(roles.scheduled_run("coordinator", "Project coordination prompt.")["status"], "reconciled")
                 self.assertEqual(roles.scheduled_run("architect")["status"], "reconciled")
             self.assertEqual(3, len(launches))
+            flow = Path(roles.__file__).parent / "code/cron-prompts/flow.md"
+            self.assertEqual([flow.read_text(encoding="utf-8"), "Project coordination prompt."], prompts[:2])
             self.assertTrue(all(not path.exists() for path in launches))
             self.assertEqual("old-gateway-session", roles.load(state)["session_id"])
             self.assertFalse((home / "kanban-workflow" / "coordinator-scheduled-revision.json").exists())

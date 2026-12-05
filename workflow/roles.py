@@ -1014,6 +1014,13 @@ def fresh_role_chat(role, context, instructions, env, *, toolsets, timeout=900):
     return final["text"].strip() + "\n"
 
 
+def default_cron_prompt(filename):
+    prompts = Path(__file__).resolve().with_name("cron-prompts")
+    if not prompts.is_dir():
+        prompts = prompts.parent / "code" / "cron-prompts"
+    return (prompts / filename).read_text(encoding="utf-8")
+
+
 def refresh_memory():
     from project import environment
 
@@ -1024,10 +1031,7 @@ def refresh_memory():
     env = {**environment(root, home=home), "HERMES_ENABLE_PROJECT_PLUGINS": "0"}
     for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME"):
         env.pop(name, None)
-    code = Path(__file__).resolve().parent
-    if (code / "code").is_dir():
-        code = code / "code"
-    instructions = (code / "cron-prompts" / "memory.md").read_text(encoding="utf-8")
+    instructions = default_cron_prompt("memory.md")
     results = {}
     with lock(home / "kanban-workflow" / "memory-refresh.lock", blocking=False) as lease:
         if lease is None:
@@ -1063,23 +1067,21 @@ def scheduled_run(role, prompt=None, *, toolsets=ROLE_TOOLSETS):
                 git(root, "fetch", "--no-tags", "--no-recurse-submodules", "origin",
                     f"refs/heads/{branch}:{ref}")
                 policy()
-        instructions = {
-            "architect": ("Read the approved project documents and the live board. "
-                          "Record actionable direction on verified cards and summarize the next priorities. "
-                          "During rework, keep the PR link in References and cite the draft in comments as "
-                          "owner/repo#NUMBER with its exact head SHA."),
-            "coordinator": ("Reconcile the current board and review every parked card. "
-                            "Dispatch eligible work and resolve or escalate blockers. Check Done cards for authorized final merges "
-                            "or merge conflicts that require Developer rework. Summarize actual changes and operator requests."),
-        }
         env = {**environment(root, home=home), "HERMES_ENABLE_PROJECT_PLUGINS": "0"}
         for name in ("HERMES_PROFILE", "HERMES_PROFILE_NAME"):
             env.pop(name, None)
-        task = prompt or instructions[role]
         if role == "architect":
-            task = f"Project checkout: {root}\n\n{task}"
+            instructions = prompt or (
+                "Read the approved project documents and the live board. "
+                "Record actionable direction on verified cards and summarize the next priorities. "
+                "During rework, keep the PR link in References and cite the draft in comments as "
+                "owner/repo#NUMBER with its exact head SHA."
+            )
+            task = f"Project checkout: {root}\n\n{instructions}"
             if prompt is None and toolsets == ROLE_TOOLSETS:
                 toolsets += ",terminal,file"
+        else:
+            task = prompt or default_cron_prompt("flow.md")
         with private_role_directory(home, root) as directory:
             content = fresh_role_chat(role, Path(directory), task, env, toolsets=toolsets)
         return {"status": "reconciled", "summary": content}
